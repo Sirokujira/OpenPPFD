@@ -832,7 +832,7 @@ int input_data(FILE *fp, ppfd_t *p)
 	p->Lx = p->Ly = p->Lz = 1.0;
 	p->ndivu = p->ndivv = 6;
 	p->photoperiod = 16.0;
-	p->maxiter = 200;
+	p->maxiter = 20000;   /* 上限。ふつうは数十〜数百回で収束して抜ける (実際の回数はログ) */
 	p->converg = 1e-6;
 	p->canopy.k0 = 0.5;
 	p->canopy.nlayer = 8;
@@ -1439,6 +1439,113 @@ int input_data(FILE *fp, ppfd_t *p)
 			 || (c.z < -tol) || (c.z > p->Lz + tol)) {
 				fprintf(stderr, "*** sensor \"%s\" sticks out of the chamber "
 					"(corner %g %g %g)\n", t->name, c.x, c.y, c.z);
+				return 1;
+			}
+		}
+	}
+
+	/*
+	物理的にありえない入力を弾く (以前は黙って計算していた) :
+	  - 反射率・透過率が 0..1 の外、ρd + ρs + ρg > 1 (エネルギーを生む : 壁の
+	    反射率 1.2 で収支 +11.8%)
+	  - 葉の ρ + τ > 1 (散乱係数 ω > 1)、負の LAI・G (負の LAI で PPFD 3e94)
+	  - 負の放射束
+	  - チャンバの外の測定面 (外の値を読むか 0 になる)、同じ名前の測定面
+	    (分布の CSV が上書きされて片方が消える)
+	  - 光を吸収する面が無いキャビティ (全面が ρ = 1 や完全鏡面 : 光が
+	    いつまでも残り、反復が収束しない)
+	*/
+	{
+		const double tol = 1e-9 * (p->Lx + p->Ly + p->Lz);
+		int im, il, k;
+		for (im = 0; im < p->nmat; im++) {
+			const pmat_t *m = &p->mat[im];
+			for (il = 0; il < p->nlam; il++) {
+				if ((m->rho[il] < -1e-12) || (m->rho[il] > 1.0 + 1e-12)
+				 || (m->tau[il] < -1e-12) || (m->tau[il] > 1.0 + 1e-12)) {
+					fprintf(stderr, "*** material \"%s\" : reflectance / transmittance outside 0..1 "
+						"(%g / %g at %g nm)\n", m->name, m->rho[il], m->tau[il], p->lam[il]);
+					return 1;
+				}
+				if (m->rho[il] + m->rhos + m->rhog > 1.0 + 1e-12) {
+					fprintf(stderr, "*** material \"%s\" : rho_d + rho_s + rho_g = %g > 1 at %g nm\n",
+						m->name, m->rho[il] + m->rhos + m->rhog, p->lam[il]);
+					return 1;
+				}
+			}
+		}
+		for (k = 0; k < p->nslab; k++) {
+			const cslab_t *c = &p->slab[k];
+			const pmat_t *m = &p->mat[c->imat];
+			if ((c->lai < 0.0) || (c->k0 < 0.0)) {
+				fprintf(stderr, "*** canopy z = %g..%g : negative LAI or G (%g, %g)\n", c->zbot, c->ztop, c->lai, c->k0);
+				return 1;
+			}
+			for (il = 0; il < p->nlam; il++) {
+				if (m->rho[il] + m->tau[il] > 1.0 + 1e-12) {
+					fprintf(stderr, "*** leaf material \"%s\" : rho + tau = %g > 1 at %g nm\n",
+						m->name, m->rho[il] + m->tau[il], p->lam[il]);
+					return 1;
+				}
+			}
+		}
+		for (k = 0; k < p->nemit; k++) {
+			if (p->emit[k].flux < 0.0) {
+				fprintf(stderr, "*** light source %d : negative radiant flux (%g W)\n", k + 1, p->emit[k].flux);
+				return 1;
+			}
+		}
+		for (k = 0; k < p->ntarget; k++) {
+			const target_t *t = &p->target[k];
+			int j;
+			for (j = 0; j < k; j++) {
+				if (!strcmp(p->target[j].name, t->name)) {
+					fprintf(stderr, "*** two target / sensor planes are named \"%s\" (the map CSV would be overwritten)\n",
+						t->name);
+					return 1;
+				}
+			}
+			if (t->sensor) continue;
+			if ((t->z < -tol) || (t->z > p->Lz + tol)) {
+				fprintf(stderr, "*** target \"%s\" : z = %g is outside the chamber (0..%g)\n", t->name, t->z, p->Lz);
+				return 1;
+			}
+			if (t->x1 >= t->x0) {
+				if ((t->x1 - t->x0 <= 0.0) || (t->y1 - t->y0 <= 0.0)
+				 || (t->x0 < -tol) || (t->x1 > p->Lx + tol) || (t->y0 < -tol) || (t->y1 > p->Ly + tol)) {
+					fprintf(stderr, "*** target \"%s\" : extent x %g..%g, y %g..%g is empty or outside the chamber\n",
+						t->name, t->x0, t->x1, t->y0, t->y1);
+					return 1;
+				}
+			}
+		}
+		/* どこかの面 (または葉) が光を吸収するか : 光源が光を出す波長ごとに */
+		for (il = 0; il < p->nlam; il++) {
+			int used = 0, absorbs = 0, f;
+			for (k = 0; k < p->nspec; k++) {
+				if (p->spec[k].w[il] > 0.0) used = 1;
+			}
+			if (!used) continue;
+			for (f = 0; f < 6; f++) {
+				const pmat_t *m = &p->mat[p->wallmat[f]];
+				if (1.0 - m->rho[il] - m->rhos - m->rhog > 1e-9) absorbs = 1;
+			}
+			for (k = 0; k < p->nocc; k++) {
+				const pmat_t *m = &p->mat[p->occ[k].imat];
+				if (1.0 - m->rho[il] - m->rhos - m->rhog > 1e-9) absorbs = 1;
+			}
+			for (k = 0; k < p->npanel; k++) {
+				const pmat_t *m = &p->mat[p->panel[k].imat];
+				if (1.0 - m->rho[il] - m->rhos - m->rhog > 1e-9) absorbs = 1;
+			}
+			for (k = 0; k < p->nslab; k++) {
+				const pmat_t *m = &p->mat[p->slab[k].imat];
+				if ((p->slab[k].lai > 0.0) && (p->slab[k].k0 > 0.0) && (1.0 - m->rho[il] - m->tau[il] > 1e-9)) absorbs = 1;
+			}
+			if (!absorbs) {
+				fprintf(stderr, "*** no surface or leaf absorbs light at %g nm : the light never leaves the chamber\n",
+					p->lam[il]);
+				fprintf(stderr, "    (give some surface a reflectance below 1)\n");
 				return 1;
 			}
 		}

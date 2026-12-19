@@ -361,6 +361,14 @@ void solve(ppfd_t *p)
 	solve_radiosity(p);
 	plog(p, "radiosity : %d iterations, residual = %.3e  (%.2f s)\n",
 		p->niter, p->resid, cputime() - t0);
+	if (p->nonconv > 0) {
+		/* 収束していない解を黙って出さない (反射率の高いキャビティで数 % 〜 数十 % 低く出る) */
+		plog(p, "  * WARNING : radiosity did not converge in %d iterations for %d wavelength bins "
+			"(estimated remaining error %.2e); results are too low. Raise the limit : solver = <maxiter> <tol>\n",
+			p->maxiter, p->nonconv, p->resid);
+		fprintf(stderr, "*** warning : radiosity did not converge (%d bins, remaining error %.2e); "
+			"raise solver = <maxiter>\n", p->nonconv, p->resid);
+	}
 
 	t0 = cputime();
 	gather_target(p);

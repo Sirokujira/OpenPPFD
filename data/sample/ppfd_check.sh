@@ -1325,6 +1325,47 @@ else
 	status=1
 fi
 
+echo "== (ai) highly reflective cavities (convergence) and physically invalid inputs =="
+# cavity.ppfd を白いフィルム ρ = 0.99 に : 壁の平均入射放射照度 = Φ / (A (1 - ρ))。
+# 以前は反復の 1 回の変化だけで止め (上限 200 回)、残りの誤差 1/(1 - ρ) 倍を
+# 見落として -13% のまま黙って出していた。いまは残りの誤差で判定する
+sed 's/gray 0\.9$/gray 0.99/' "$SRC/cavity.ppfd" > "$WORK/cavity99.ppfd"
+run cavity99.ppfd
+chk "conv: rho 0.99 mean wall irradiance" "$(logval 'mean wall irrad.')" \
+	"$(awk 'BEGIN {a = 2 * (1.2 * 0.6 + 1.2 * 0.5 + 0.6 * 0.5); printf "%.9g", 1.0 / (a * (1 - 0.99))}')" 1e-4
+chkabs "conv: rho 0.99 closure" "$(logval 'closure error')" 1e-5
+# 反復の上限で止まったら警告する (収束していない解を黙って出さない)
+sed 's/^photoperiod/solver = 200 1e-6\nphotoperiod/' "$WORK/cavity99.ppfd" > "$WORK/cavity99cap.ppfd"
+run cavity99cap.ppfd
+if grep -q 'WARNING : radiosity did not converge' "$WORK/ppfd.log"; then
+	echo "conv: non-convergence warned -> OK"
+else
+	echo "conv: non-convergence warned -> NG" >&2
+	status=1
+fi
+# 物理的にありえない入力は弾く : 反射率 > 1 / < 0、葉の ρ + τ > 1、負の LAI、
+# 負の放射束、チャンバの外の測定面、同じ名前の測定面、光を吸収する面が無いキャビティ
+for v in rho neg leaf lai flux tout tz dup lossless; do
+	case $v in
+	rho)      e='s/gray 0\.9$/gray 1.2/' ;;
+	neg)      e='s/gray 0\.9$/gray -0.1/' ;;
+	leaf)     e='s/^photoperiod/material = leaf gray 0.7 0.6\ncanopy = 0.2 0.0 2.0 0.5 leaf\nphotoperiod/' ;;
+	lai)      e='s/^photoperiod/material = leaf gray 0.1 0.1\ncanopy = 0.2 0.0 -2.0 0.5 leaf\nphotoperiod/' ;;
+	flux)     e='s/^led = 0.6 0.3 0.25 1.0/led = 0.6 0.3 0.25 -1.0/' ;;
+	tout)     e='s/^target      = mid 0.25 5 5/target = mid 0.25 5 5 0.5 1.5 0 0.6/' ;;
+	tz)       e='s/^target      = mid 0.25 5 5/target = mid 0.75 5 5/' ;;
+	dup)      e='s/^target      = mid 0.25 5 5/&\ntarget = mid 0.1 5 5/' ;;
+	lossless) e='s/gray 0\.9$/gray 1.0/' ;;
+	esac
+	sed "$e" "$SRC/cavity.ppfd" > "$WORK/invalid_$v.ppfd"
+	if (cd "$WORK" && "$OPPFD" "invalid_$v.ppfd" > /dev/null 2>&1); then
+		echo "invalid: $v rejected -> NG (accepted)" >&2
+		status=1
+	else
+		echo "invalid: $v rejected -> OK"
+	fi
+done
+
 echo
 if [ "$status" -ne 0 ]; then
 	echo "*** PPFD validation FAILED" >&2

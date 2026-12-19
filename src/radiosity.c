@@ -27,6 +27,7 @@ void solve_radiosity(ppfd_t *p)
 	const int scat = p->canopy.on && p->canopy.scatter;
 	int      il;
 	int      itermax = 0;
+	int      nonconv = 0;
 	double   residmax = 0.0;
 
 	p->B = (double *)xcalloc((size_t)n * nl, sizeof(double));
@@ -109,6 +110,15 @@ void solve_radiosity(ppfd_t *p)
 			Bold[i] = p->mat[p->patch[i].imat].rho[il] * p->Ed[((size_t)i * nl) + il];
 		}
 
+		/*
+		収束判定は「残りの誤差」で行う。Jacobi 反復の 1 回の変化 r_k は優勢な
+		固有値 λ で幾何級数的に減るので、真の解までの残りは r_k λ / (1 - λ) 程度
+		ある。λ は反射率に近く、反射率の高いキャビティ (白いフィルム 0.95〜0.99)
+		では r_k だけで止めると残りが 1/(1 - λ) 倍大きい (ρ = 0.99 で PPFD が
+		-13% のまま「収束」していた)。λ を連続する r の比で見積もり、
+		r_k / (1 - λ) が判定値を下回るまで回す。
+		*/
+		double rprev = -1.0;
 		for (iter = 0; iter < p->maxiter; iter++) {
 			double dmax = 0.0, bmax = 0.0, cdmax = 0.0, cmax = 0.0;
 			if (scat) {
@@ -167,24 +177,32 @@ void solve_radiosity(ppfd_t *p)
 			}
 
 			if (iter + 1 > itermax) itermax = iter + 1;
-			if (scat && (p->nslab > 1)) {
-				const double rb = (bmax > 0.0) ? (dmax / bmax) : 0.0;
-				const double rc = (cmax > 0.0) ? (cdmax / cmax) : 0.0;
-				const double r = (rb > rc) ? rb : rc;
-				if ((bmax <= 0.0) && (cmax <= 0.0)) break;
-				if ((r < p->converg) || (iter == p->maxiter - 1)) {
-					if (r > residmax) residmax = r;
+			{
+				double r, lam, reff;
+				if (scat && (p->nslab > 1)) {
+					const double rb = (bmax > 0.0) ? (dmax / bmax) : 0.0;
+					const double rc = (cmax > 0.0) ? (cdmax / cmax) : 0.0;
+					if ((bmax <= 0.0) && (cmax <= 0.0)) break;
+					r = (rb > rc) ? rb : rc;
+				}
+				else {
+					if (bmax <= 0.0) break;
+					r = dmax / bmax;
+				}
+				/* 減衰率の見積もり (はじめの数回は揺れるので 1 未満に切り詰めるだけ) */
+				lam = ((rprev > 0.0) && (iter >= 2)) ? (r / rprev) : 0.0;
+				if (lam < 0.0) lam = 0.0;
+				if (lam > 0.999999) lam = 0.999999;
+				reff = r / (1.0 - lam);
+				rprev = r;
+				if (reff < p->converg) {
+					if (reff > residmax) residmax = reff;
 					break;
 				}
-				continue;
-			}
-			if (bmax <= 0.0) break;
-			if ((dmax / bmax) < p->converg) {
-				if ((dmax / bmax) > residmax) residmax = dmax / bmax;
-				break;
-			}
-			if (iter == p->maxiter - 1) {
-				if ((dmax / bmax) > residmax) residmax = dmax / bmax;
+				if (iter == p->maxiter - 1) {
+					if (reff > residmax) residmax = reff;
+					nonconv++;
+				}
 			}
 		}
 
@@ -220,6 +238,7 @@ void solve_radiosity(ppfd_t *p)
 
 	p->niter = itermax;
 	p->resid = residmax;
+	p->nonconv = nonconv;
 
 	free(Bold);
 	free(Bnew);
