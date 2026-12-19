@@ -302,6 +302,7 @@ static int build_spectrum(ppfd_t *p, spec_t *s, char **tok, int ntok, int k)
 		double f;
 		int    i0;
 		if (k + 1 >= ntok) return 1;
+		s->mono = atof(tok[k + 1]);
 		f = (atof(tok[k + 1]) - p->lam0) / p->dlam;
 		if ((f < -EPS) || (f > (p->nlam - 1) + EPS)) return 2;   /* グリッド外 */
 		i0 = (int)f;

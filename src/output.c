@@ -151,6 +151,30 @@ void output_log(ppfd_t *p)
 					p->lam0 - (0.5 * p->dlam), p->lam[p->nlam - 1] + (0.5 * p->dlam));
 			}
 		}
+		/*
+		単色光は隣り合う 2 ビンへ線形に配る (光量子数は厳密)。ビンの中は一様と
+		みなして帯域の割合を数えるので、配った 2 ビンが PAR の端 (400 / 700 nm)
+		をまたぐと、帯域の中の線が一部しか数えられない (5 nm 刻みで 402.5 nm の
+		線は 75%、10 nm 刻みで 405 nm の線は 75%)。黙って欠けさせず示す。
+		*/
+		for (is = 0; is < p->nspec; is++) {
+			const spec_t *sc = &p->spec[is];
+			double cnt = 0.0, truth;
+			int    i2;
+			if (sc->mono <= 0.0) continue;
+			truth = ((sc->mono > 400.0) && (sc->mono < 700.0)) ? 1.0
+			      : (((fabs(sc->mono - 400.0) < 1e-9) || (fabs(sc->mono - 700.0) < 1e-9)) ? 0.5 : 0.0);
+			for (i2 = 0; i2 < p->nlam; i2++) cnt += sc->w[i2] * band_weight(p, i2, 400.0, 700.0);
+			if (fabs(cnt - truth) > 1e-9) {
+				plog(p, "  * warning : the %g nm line of spectrum \"%s\" is split across bins that straddle "
+					"the PAR edge; PPF counts %.1f %% of it (should be %.0f %%). Use a wavelength step that puts "
+					"the line on a bin centre\n", sc->mono, sc->name, 100.0 * cnt, 100.0 * truth);
+			}
+		}
+		if (p->dlam > 10.0 + 1e-9) {
+			plog(p, "  * warning : the wavelength step %g nm is coarser than the 10 nm R:FR bands "
+				"(655-665 / 725-735 nm); R:FR is not resolved\n", p->dlam);
+		}
 		if ((p->lam0 - (0.5 * p->dlam) > 400.0 + 1e-9) || (p->lam[p->nlam - 1] + (0.5 * p->dlam) < 700.0 - 1e-9)) {
 			plog(p, "  * warning : the wavelength range does not cover 400 - 700 nm; PPF / PPFD count only "
 				"the computed part of PAR\n");

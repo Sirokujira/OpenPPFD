@@ -1315,6 +1315,34 @@ done
 sed 's/^led = .*/led = 0.5 0.5 0.9 1.0 bb iso ppf 10/' "$SRC/range.ppfd" > "$WORK/range_ppf.ppfd"
 run range_ppf.ppfd
 chk "range: ppf-rated source" "$(logval 'PPF (400-700nm)')" 10 1e-9
+# 単色光が PAR の端をまたぐ 2 ビンに配られると一部しか数えられないので警告する
+# (5 nm 刻みで 402.5 nm の線は 75% : PPF 2.53 umol/s、正しくは 3.3646)。ビンの中心に乗る線は警告しない
+sed -e 's/^spectrum = .*/spectrum = bb mono 402.5/' "$SRC/range.ppfd" > "$WORK/range_mono.ppfd"
+run range_mono.ppfd
+if grep -q 'line of spectrum "bb" is split across bins that straddle the PAR edge; PPF counts 75.0 %' "$WORK/ppfd.log"; then
+	echo "range: mono line at PAR edge warned -> OK"
+else
+	echo "range: mono line at PAR edge warned -> NG" >&2
+	status=1
+fi
+sed -e 's/^spectrum = .*/spectrum = bb mono 405/' "$SRC/range.ppfd" > "$WORK/range_mono2.ppfd"
+run range_mono2.ppfd
+chk "range: mono 405 nm on a bin centre" "$(logval 'PPF (400-700nm)')" "$(awk 'BEGIN {printf "%.9g", 405e-3 / (6.62607015e-34 * 299792458 * 6.02214076e23)}')" 1e-5
+if grep -q 'straddle the PAR edge' "$WORK/ppfd.log"; then
+	echo "range: no warning on a bin centre -> NG" >&2
+	status=1
+else
+	echo "range: no warning on a bin centre -> OK"
+fi
+# R:FR の 10 nm 帯より粗い刻みは警告する
+sed 's/^wavelength = .*/wavelength = 380 780 20/' "$SRC/range.ppfd" > "$WORK/range_coarse.ppfd"
+run range_coarse.ppfd
+if grep -q 'coarser than the 10 nm R:FR bands' "$WORK/ppfd.log"; then
+	echo "range: coarse step warned -> OK"
+else
+	echo "range: coarse step warned -> NG" >&2
+	status=1
+fi
 # 400-700 nm を覆わない範囲は警告する (PPF は計算した部分だけ)
 sed 's/^wavelength = .*/wavelength = 450 650 5/' "$SRC/range.ppfd" > "$WORK/range_narrow.ppfd"
 run range_narrow.ppfd
