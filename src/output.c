@@ -73,6 +73,12 @@ void output_log(ppfd_t *p)
 	plog(p, "chamber      : %g x %g x %g m\n", p->Lx, p->Ly, p->Lz);
 	plog(p, "wavelength   : %g - %g nm, %g nm step (%d bins)\n",
 		p->lam0, p->lam0 + ((nl - 1) * p->dlam), p->dlam, nl);
+	if (p->ninwarn > 0) {
+		/* 読み飛ばしたキー・行 (綴りの誤りなら意図した設定が効いていない) */
+		int k;
+		for (k = 0; (k < p->ninwarn) && (k < 16); k++) plog(p, "* input warning : %s\n", p->inwarn[k]);
+		if (p->ninwarn > 16) plog(p, "* input warning : ... and %d more\n", p->ninwarn - 16);
+	}
 	plog(p, "sources      : %d\n", p->nemit - p->nimage);
 	if (p->nimage > 0) {
 		plog(p, "specular     : %d mirror images, %d bounces, truncated %.3e W\n",

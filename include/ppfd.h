@@ -264,6 +264,8 @@ typedef struct {
 
 	/* 導出量 */
 	int       npatch;
+	char      inwarn[16][200];      /* 入力の警告 (知らないキー・読めない行)。ログの先頭に出す */
+	int       ninwarn;              /* 警告の数 (16 を超えた分は数だけ数える) */
 	int       nonconv;              /* 反復の上限で止まった (収束しなかった) 波長ビンの数 */
 	int       nsnap_moved, nsnap_ins; /* 接触線にそろえた格子線 (動かした / 挿入した本数) */
 	int       nsnap_diag;           /* 格子の軸に平行でない接触線の数 (そろえられない) */

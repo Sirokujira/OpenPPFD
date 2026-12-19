@@ -12,6 +12,7 @@ input_data.c
 */
 
 #include "ppfd.h"
+#include <ctype.h>
 
 #define MAXTOKEN 512
 #define K_BOLTZ (1.380649e-23)
@@ -63,10 +64,11 @@ static int faceid(const char *s)
 }
 
 /* 行を 1 本読んで正規化する。EOF / "end" で 0 を返す */
-static int readline_norm(FILE *fp, char *buf, size_t sz)
+static int readline_norm(FILE *fp, char *buf, size_t sz, int *lineno)
 {
 	while (fgets(buf, (int)sz, fp) != NULL) {
 		size_t n;
+		(*lineno)++;                /* ファイル上の行番号 (警告に使う) */
 		if (strlen(buf) <= 1) continue;
 		if (buf[0] == '#') continue;
 		n = strlen(buf);
@@ -813,9 +815,72 @@ static double panel_box_area(const panel_t *pn, const double *lo, const double *
 	return area;
 }
 
+/*
+知らないキー・読めない行の警告。前方互換のため計算は止めない (読み飛ばす) が、
+綴りの誤り (leafscater, photoperoid, actionspektrum) を黙って読み飛ばすと、
+意図した設定 (散乱、日長、作用曲線) が既定値のまま計算されて気づけない
+(photoperiod の綴りの誤りで DLI が 33% ずれる)。標準エラーとログに出す。
+*/
+static void input_warn(ppfd_t *p, const char *msg)
+{
+	fprintf(stderr, "*** warning : %s\n", msg);
+	if (p->ninwarn < 16) {
+		size_t n = strlen(msg);
+		if (n > sizeof(p->inwarn[0]) - 1) n = sizeof(p->inwarn[0]) - 1;
+		memcpy(p->inwarn[p->ninwarn], msg, n);
+		p->inwarn[p->ninwarn][n] = '\0';
+	}
+	p->ninwarn++;
+}
+
+/* 2 つの短い文字列の編集距離 (Levenshtein、大文字小文字を区別しない、64 文字まで) */
+static int edit_distance(const char *a, const char *b)
+{
+	int d[65][65];
+	int la = (int)strlen(a), lb = (int)strlen(b), i, j;
+	if (la > 64) la = 64;
+	if (lb > 64) lb = 64;
+	for (i = 0; i <= la; i++) d[i][0] = i;
+	for (j = 0; j <= lb; j++) d[0][j] = j;
+	for (i = 1; i <= la; i++) {
+		for (j = 1; j <= lb; j++) {
+			const int c = (tolower((unsigned char)a[i - 1]) == tolower((unsigned char)b[j - 1])) ? 0 : 1;
+			int m = d[i - 1][j] + 1;
+			if (d[i][j - 1] + 1 < m) m = d[i][j - 1] + 1;
+			if (d[i - 1][j - 1] + c < m) m = d[i - 1][j - 1] + c;
+			d[i][j] = m;
+		}
+	}
+	return d[la][lb];
+}
+
+static void warn_unknown_key(ppfd_t *p, const char *key, int line)
+{
+	static const char *known[] = {
+		"title", "wavelength", "chamber", "patchdiv", "photoperiod", "solver", "quadrature",
+		"specbounce", "actionspectrum", "montecarlo", "material", "spectrum", "led", "array",
+		"wall", "occluder", "panel", "cylinder", "canopy", "leafscatter", "leaflayers",
+		"target", "sensor", "band"
+	};
+	const int nk = (int)(sizeof(known) / sizeof(known[0]));
+	char msg[200];
+	int  k, best = -1, bd = 1000;
+	for (k = 0; k < nk; k++) {
+		const int dd = edit_distance(key, known[k]);
+		if (dd < bd) { bd = dd; best = k; }
+	}
+	if ((best >= 0) && (bd <= 3)) {
+		sprintf(msg, "line %d : unknown key \"%.40s\" ignored (did you mean \"%s\"?)", line, key, known[best]);
+	}
+	else {
+		sprintf(msg, "line %d : unknown key \"%.40s\" ignored", line, key);
+	}
+	input_warn(p, msg);
+}
+
 int input_data(FILE *fp, ppfd_t *p)
 {
-	int    nline = 0, ierr = 0;
+	int    nline = 0, ierr = 0, lineno = 0;
 	char   strline[BUFSIZ], strsave[BUFSIZ];
 	char  *token[MAXTOKEN];
 	const char sep[] = " \t";
@@ -841,7 +906,7 @@ int input_data(FILE *fp, ppfd_t *p)
 	p->specbounce = 2;
 
 	/* ---- 1 回目 : 分光グリッドと作用曲線を確定する ---------------- */
-	while (readline_norm(fp, strline, sizeof(strline))) {
+	while (readline_norm(fp, strline, sizeof(strline), &lineno)) {
 		int ntok;
 		strcpy(strsave, strline);
 		ntok = tokenize(strline, sep, token, MAXTOKEN);
@@ -896,7 +961,8 @@ int input_data(FILE *fp, ppfd_t *p)
 	/* ---- 2 回目 : 本体 -------------------------------------------- */
 	rewind(fp);
 	nline = 0;
-	while (readline_norm(fp, strline, sizeof(strline))) {
+	lineno = 0;
+	while (readline_norm(fp, strline, sizeof(strline), &lineno)) {
 		int ntok;
 		strcpy(strsave, strline);
 		ntok = tokenize(strline, sep, token, MAXTOKEN);
@@ -905,8 +971,14 @@ int input_data(FILE *fp, ppfd_t *p)
 			continue;
 		}
 		nline++;
-		if (ntok < 3) continue;
-		if (strcmp(token[1], "=")) continue;
+		if ((ntok < 3) || strcmp(token[1], "=")) {
+			/* "key = value" の形でない行 (= や値が抜けた行) */
+			char msg[200];
+			if (ntok == 0) continue;
+			sprintf(msg, "line %d : not of the form \"key = value\", ignored : %.120s", lineno, strsave);
+			input_warn(p, msg);
+			continue;
+		}
 
 		if (!strcmp(token[0], "title")) {
 			const char *q = strstr(strsave, "=");
@@ -1398,7 +1470,10 @@ int input_data(FILE *fp, ppfd_t *p)
 			p->msub = atoi(token[2]);
 			if (p->msub < 0) p->msub = 0;
 		}
-		/* 未知のキーは黙って無視 (前方互換) */
+		else {
+			/* 未知のキーは読み飛ばす (前方互換) が、綴りの誤りに気づけるよう警告する */
+			warn_unknown_key(p, token[0], lineno);
+		}
 	}
 	if (ierr) return ierr;
 

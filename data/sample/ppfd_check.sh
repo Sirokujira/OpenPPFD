@@ -1412,6 +1412,32 @@ for v in rho neg leaf lai flux tout tz dup lossless; do
 	fi
 done
 
+echo "== (aj) misspelled keys and malformed lines are warned (not silently ignored) =="
+# 知らないキーは前方互換のため読み飛ばすが、綴りの誤りで意図した設定が既定値のまま
+# 計算されないよう、行番号と近いキーをログに出す (photoperiod の誤りで DLI が 33% ずれる)
+sed -e 's/^photoperiod/photoperoid/' -e 's/^target      = mid 0.25 5 5/&\nleafscatter on/' "$SRC/cavity.ppfd" > "$WORK/typo.ppfd"
+run typo.ppfd
+if grep -q 'unknown key "photoperoid" ignored (did you mean "photoperiod"?)' "$WORK/ppfd.log"; then
+	echo "typo: misspelled key warned -> OK"
+else
+	echo "typo: misspelled key warned -> NG" >&2
+	status=1
+fi
+if grep -q 'not of the form "key = value", ignored : leafscatter on' "$WORK/ppfd.log"; then
+	echo "typo: malformed line warned -> OK"
+else
+	echo "typo: malformed line warned -> NG" >&2
+	status=1
+fi
+# 正しい入力では警告しない
+run cavity.ppfd
+if grep -q 'input warning' "$WORK/ppfd.log"; then
+	echo "typo: no warning on a valid input -> NG" >&2
+	status=1
+else
+	echo "typo: no warning on a valid input -> OK"
+fi
+
 echo
 if [ "$status" -ne 0 ]; then
 	echo "*** PPFD validation FAILED" >&2
