@@ -224,6 +224,24 @@ sed 's/ies iso\.ies/ies asym.ies rot 90/' "$SRC/photometry.ppfd" > "$WORK/phot_r
 run phot_rot.ppfd
 chkabs "rot 90 transposes map"   "$(maxdiff map_asym.csv ppfd_map_floor.csv 1)" 1e-6
 
+# IES の水平角が 90..270 なら 90-270 の面について左右対称 (LM-63)。同じ配光を
+# 0..360 で書いたものと一致する (以前は 0..90 と 270..360 を埋めず左右で 1.88 / 2.22
+# に割れていた)。90..270 以外で 0 から始まらない水平角は読めないものとして弾く
+sed 's/ies iso\.ies/ies sym360.ies/' "$SRC/photometry.ppfd" > "$WORK/phot_sym360.ppfd"
+run phot_sym360.ppfd
+cp "$WORK/ppfd_map_floor.csv" "$WORK/map_sym360.csv"
+sed 's/ies iso\.ies/ies sym90.ies/' "$SRC/photometry.ppfd" > "$WORK/phot_sym90.ppfd"
+run phot_sym90.ppfd
+chkabs "IES 90-270 == 0-360"  "$(maxdiff map_sym360.csv ppfd_map_floor.csv)" 1e-6
+sed 's/^90 100 110 /45 100 110 /' "$SRC/sym90.ies" > "$WORK/symbad.ies"
+sed 's/ies iso\.ies/ies symbad.ies/' "$SRC/photometry.ppfd" > "$WORK/phot_symbad.ppfd"
+if (cd "$WORK" && "$OPPFD" phot_symbad.ppfd > /dev/null 2>&1); then
+	echo "IES odd horizontal angles rejected -> NG (accepted)" >&2
+	status=1
+else
+	echo "IES odd horizontal angles rejected -> OK"
+fi
+
 # カタログ値 (PPF [umol/s] / 光束 [lm]) からの放射束換算。
 # 555 nm 単色なら lumens 683 がちょうど 1 W。
 sed 's/input 1\.0/input 1.0 ppf 10/' "$SRC/unit.ppfd" > "$WORK/unit_ppf.ppfd"

@@ -204,6 +204,33 @@ static int expand_cplanes(const double *c, int n, double **cout, int **iout)
 	ca = (double *)xmalloc((size_t)(4 * n) * sizeof(double));
 	ia = (int *)xmalloc((size_t)(4 * n) * sizeof(int));
 
+	if ((fabs(c[0] - 90.0) < 1e-6) && (fabs(cmax - 270.0) < 1e-6)) {
+		/*
+		LM-63 : 水平角が 90 から 270 までなら 90-270 の面について左右対称
+		(C -> 180 - C)。0..90 は 180..90 の面から、270..360 は 270..180 の面から
+		鏡像で埋める。以前はこの形を「360 で閉じていない全周」として扱い、
+		0..90 と 270..360 を埋めずに読んでいた (床の分布が左右で 1.88 / 2.22
+		に割れた。正しくは対称な 1.41 / 1.41)。180 の面が必要。
+		*/
+		int i180 = -1;
+		for (i = 0; i < n; i++) {
+			if (fabs(c[i] - 180.0) < 1e-6) i180 = i;
+		}
+		if (i180 < 0) { free(ca); free(ia); return 0; }
+		for (i = i180; i >= 1; i--) { ca[m] = 180.0 - c[i]; ia[m] = i; m++; }   /* 0 .. <90 */
+		for (i = 0; i < n; i++)     { ca[m] = c[i];         ia[m] = i; m++; }   /* 90 .. 270 */
+		for (i = n - 2; i >= i180; i--) { ca[m] = 540.0 - c[i]; ia[m] = i; m++; } /* >270 .. 360 */
+		*cout = ca;
+		*iout = ia;
+		return m;
+	}
+	if (fabs(c[0]) > 1e-6) {
+		/* 0 から始まらない水平角 (90-270 以外) は LM-63 の対称性に当てはまらない */
+		free(ca);
+		free(ia);
+		return 0;
+	}
+
 	for (i = 0; i < n; i++) {
 		ca[m] = c[i];
 		ia[m] = i;

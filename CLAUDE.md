@@ -20,7 +20,7 @@ V(λ) ではなく McCree 作用曲線、lm ではなく µmol/m²/s。この 2 
 cmake -B build -DCMAKE_BUILD_TYPE=Release
 cmake --build build -j"$(nproc)"
 
-# 検証 : 解析解・SI 定義値との比較 (全 265 判定)
+# 検証 : 解析解・SI 定義値との比較 (全 267 判定)
 sh data/sample/ppfd_check.sh bin/oppfd /tmp/ppfd-check
 ```
 
@@ -372,6 +372,9 @@ sh data/sample/ppfd_check.sh bin/oppfd /tmp/ppfd-check
   できない。放射束は入力ファイル側 (W 欄 / `ppf` / `lumens`) が決める。
   配光は `∫Î dΩ = 1` へ**厳密に**正規化する (台形則で済ませるとその
   O(Δγ²) 誤差がそのまま放射束の誤差になり `closure error` を汚す)。
+  IES の水平角は LM-63 の 5 形 (1 面 / 0-90 / 0-180 / 0-360 / 90-270) だけを
+  受け付け (`expand_cplanes`)、90-270 は C → 180 − C の鏡像で 0-90 と 270-360 を
+  埋める (以前は「360 で閉じていない全周」として埋めずに読み、左右で 18% 割れた)。
 
 ## CI
 
