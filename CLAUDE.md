@@ -20,7 +20,7 @@ V(λ) ではなく McCree 作用曲線、lm ではなく µmol/m²/s。この 2 
 cmake -B build -DCMAKE_BUILD_TYPE=Release
 cmake --build build -j"$(nproc)"
 
-# 検証 : 解析解・SI 定義値との比較 (全 270 判定)
+# 検証 : 解析解・SI 定義値との比較 (全 286 判定)
 sh data/sample/ppfd_check.sh bin/oppfd /tmp/ppfd-check
 ```
 
@@ -59,6 +59,13 @@ sh data/sample/ppfd_check.sh bin/oppfd /tmp/ppfd-check
   誤りを黙って読み飛ばすと、意図した設定が既定値のまま計算される (photoperiod の
   誤りで DLI が 33% ずれた)。新しいキーを足したら `warn_unknown_key` の一覧にも
   足すこと (足さないと正しいキーが「知らない」と警告される)。
+- **入力の数値に `atof` / `atoi` を使わない**。読めない文字を黙って 0 や途中
+  までの値にする (`100mW` → 100 W、`O.9` → 0、`1e5` 回 → 1 回)。`numf` /
+  `numi` (input_data.c) は最後まで読めなければ行番号つきで `ninbad` に数え、
+  計算しない。値の個数は `check_count` の表で検査する (省略できる組が途中で
+  切れていると以前は組ごと無視していた)。キーを足したらこの表にも足すこと。
+  EULUMDAT は小数点のコンマを点とみなし (`parse_num` の `dec`)、IES では
+  コンマは区切り。
 - 新機能には data/sample/ の**解析解付き**検証ケースを追加し、
   `ppfd_check.sh` に判定を足す (CI 3 OS で自動実行される)。解析解が
   取れない機能は、既存の厳密な性質 (エネルギー収支・単調性・対称性) で

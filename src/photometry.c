@@ -37,8 +37,26 @@ C = 0 が +x 方向、C = 90 が +y 方向 (既定の dir = 0 0 -1 のとき)。
 
 #include "ppfd.h"
 
-/* ---- 数値トークンの読み出し (空白 / 改行 / カンマ区切り) ----------- */
-static int read_num(FILE *fp, double *v)
+/*
+文字列の先頭の数値。小数点のコンマ (ドイツ語圏の EULUMDAT) は dec = 1 のとき
+点とみなす。strict なら最後まで数値でなければ 0 (失敗)。atof は 12,5 を 12 に、
+読めない文字を 0 にして黙って別の配光にするので使わない。
+*/
+static int parse_num(char *s, int dec, int strict, double *v)
+{
+	char *c, *end;
+	if (dec) {
+		for (c = s; *c != '\0'; c++) {
+			if (*c == ',') *c = '.';
+		}
+	}
+	*v = strtod(s, &end);
+	if ((end == s) || !((*v - *v) == 0.0)) return 0;
+	return !strict || (*end == '\0');
+}
+
+/* ---- 数値トークンの読み出し (空白 / 改行区切り。コンマは dec = 0 なら区切り、1 なら小数点) */
+static int read_num(FILE *fp, double *v, int dec)
 {
 	char buf[128];
 	int  n = 0;
@@ -46,7 +64,7 @@ static int read_num(FILE *fp, double *v)
 	for (;;) {
 		const int c = fgetc(fp);
 		if (c == EOF) break;
-		if ((c == ' ') || (c == '\t') || (c == '\r') || (c == '\n') || (c == ',')) {
+		if ((c == ' ') || (c == '\t') || (c == '\r') || (c == '\n') || (!dec && (c == ','))) {
 			if (n > 0) break;
 			continue;
 		}
@@ -54,15 +72,14 @@ static int read_num(FILE *fp, double *v)
 	}
 	if (n == 0) return 0;
 	buf[n] = '\0';
-	*v = atof(buf);
-	return 1;
+	return parse_num(buf, dec, 1, v);
 }
 
-static int read_nums(FILE *fp, double *v, int n)
+static int read_nums(FILE *fp, double *v, int n, int dec)
 {
 	int i;
 	for (i = 0; i < n; i++) {
-		if (!read_num(fp, &v[i])) return 0;
+		if (!read_num(fp, &v[i], dec)) return 0;
 	}
 	return 1;
 }
@@ -281,16 +298,16 @@ static int load_ies(photdist_t *d, const char *path)
 	if ((strstr(buf, "INCLUDE") != NULL) || (strstr(buf, "include") != NULL)) {
 		/* 傾斜補正データ : 本ソルバーは器具を傾けないので読み飛ばす */
 		int nt;
-		if (!read_nums(fp, tilt, 2)) { fclose(fp); return 1; }
+		if (!read_nums(fp, tilt, 2, 0)) { fclose(fp); return 1; }
 		nt = (int)(tilt[1] + 0.5);
 		for (i = 0; i < (2 * nt); i++) {
 			double v;
-			if (!read_num(fp, &v)) { fclose(fp); return 1; }
+			if (!read_num(fp, &v, 0)) { fclose(fp); return 1; }
 		}
 	}
 
-	if (!read_nums(fp, hdr, 10)) { fclose(fp); return 1; }
-	if (!read_nums(fp, hdr + 10, 3)) { fclose(fp); return 1; }
+	if (!read_nums(fp, hdr, 10, 0)) { fclose(fp); return 1; }
+	if (!read_nums(fp, hdr + 10, 3, 0)) { fclose(fp); return 1; }
 
 	ng  = (int)(hdr[3] + 0.5);
 	ncr = (int)(hdr[4] + 0.5);
@@ -304,10 +321,10 @@ static int load_ies(photdist_t *d, const char *path)
 	craw = (double *)xmalloc((size_t)ncr * sizeof(double));
 	iraw = (double *)xmalloc((size_t)ng * ncr * sizeof(double));
 
-	if (read_nums(fp, gam, ng) && read_nums(fp, craw, ncr)) {
+	if (read_nums(fp, gam, ng, 0) && read_nums(fp, craw, ncr, 0)) {
 		ok = 1;
 		for (j = 0; j < ncr; j++) {
-			if (!read_nums(fp, iraw + ((size_t)j * ng), ng)) { ok = 0; break; }
+			if (!read_nums(fp, iraw + ((size_t)j * ng), ng, 0)) { ok = 0; break; }
 		}
 	}
 	fclose(fp);
@@ -412,7 +429,10 @@ static int load_ldt(photdist_t *d, const char *path)
 	if (!skip_line(fp, buf, sizeof(buf))) { fclose(fp); return 1; }   /* 1 : 会社名 */
 	for (i = 1; i < 7; i++) {
 		if (!skip_line(fp, buf, sizeof(buf))) { fclose(fp); return 1; }
-		v[i] = atof(buf);
+		if (!parse_num(buf, 1, 0, &v[i])) {
+			if ((i == 2) || (i == 3) || (i == 5)) { fclose(fp); return 1; }   /* Isym, Mc, Ng */
+			v[i] = 0.0;
+		}
 	}
 	isym = (int)(v[2] + 0.5);
 	mc   = (int)(v[3] + 0.5);
@@ -420,7 +440,8 @@ static int load_ldt(photdist_t *d, const char *path)
 	for (i = 7; i < 26; i++) {
 		if (!skip_line(fp, buf, sizeof(buf))) { fclose(fp); return 1; }
 	}
-	nlamp = (int)(atof(buf) + 0.5);   /* 26 行目 = 標準ランプ組数 */
+	if (!parse_num(buf, 1, 0, &v[7])) v[7] = 1.0;
+	nlamp = (int)(v[7] + 0.5);   /* 26 行目 = 標準ランプ組数 */
 	if (nlamp < 1) nlamp = 1;
 	if ((mc < 1) || (ng < 2) || (mc > 4096) || (ng > 4096)) { fclose(fp); return 1; }
 
@@ -428,14 +449,14 @@ static int load_ldt(photdist_t *d, const char *path)
 	for (i = 0; i < nlamp; i++) {
 		for (j = 0; j < 6; j++) {
 			if (!skip_line(fp, buf, sizeof(buf))) { fclose(fp); return 1; }
-			if ((i == 0) && (j == 2)) lampflux = fabs(atof(buf));
+			if ((i == 0) && (j == 2)) lampflux = parse_num(buf, 1, 0, &v[8]) ? fabs(v[8]) : 0.0;
 		}
 	}
 
 	/* 直接比 DR (10 個) は使わない */
 	for (i = 0; i < 10; i++) {
 		double t;
-		if (!read_num(fp, &t)) { fclose(fp); return 1; }
+		if (!read_num(fp, &t, 1)) { fclose(fp); return 1; }
 	}
 
 	/*
@@ -456,10 +477,10 @@ static int load_ldt(photdist_t *d, const char *path)
 	gam  = (double *)xmalloc((size_t)ng * sizeof(double));
 	iraw = (double *)xmalloc((size_t)mc1 * ng * sizeof(double));
 
-	ok = read_nums(fp, craw, mc) && read_nums(fp, gam, ng);
+	ok = read_nums(fp, craw, mc, 1) && read_nums(fp, gam, ng, 1);
 	if (ok) {
 		for (j = 0; j < mc1; j++) {
-			if (!read_nums(fp, iraw + ((size_t)j * ng), ng)) { ok = 0; break; }
+			if (!read_nums(fp, iraw + ((size_t)j * ng), ng, 1)) { ok = 0; break; }
 		}
 	}
 	fclose(fp);

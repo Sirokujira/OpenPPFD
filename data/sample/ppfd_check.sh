@@ -1438,6 +1438,50 @@ else
 	echo "typo: no warning on a valid input -> OK"
 fi
 
+echo "== (ak) unreadable numbers, wrong value counts and duplicate names are rejected =="
+# 以前は atof / atoi が読めない文字を黙って 0 や途中までの値にしていた
+# (100mW -> 100 W、l.0 -> 0 W、O.9 -> 0)。個数の足りない範囲・div は組ごと無視、
+# 2 つ目の同名の材料も無視、降順の表は全波長が先頭の値になっていた
+sed 's/^photoperiod = 16/photoperiod = 16   # h/' "$SRC/cavity.ppfd" > "$WORK/num_ok.ppfd"
+run num_ok.ppfd
+chk "number: trailing comment accepted" "$(logval 'absorbed by walls')" 1.0 1e-4
+for v in unit letter nan int count div opt dup order pair wl per scat; do
+	case $v in
+	unit)   e='s/^led = 0.6 0.3 0.25 1.0/led = 0.6 0.3 0.25 100mW/' ;;
+	letter) e='s/gray 0\.9$/gray O.9/' ;;
+	nan)    e='s/^led = 0.6 0.3 0.25 1.0/led = 0.6 0.3 0.25 nan/' ;;
+	int)    e='s/mid 0.25 5 5/mid 0.25 5.5 5/' ;;
+	count)  e='s/mid 0.25 5 5/mid 0.25 5 5 0 0.5/' ;;
+	div)    e='s/^wall .*/wall = all white div 8/' ;;
+	opt)    e='s/gray 0\.9$/gray 0.7 specualr 0.2/' ;;
+	dup)    e='s/^wall .*/material = white gray 0.2\n&/' ;;
+	order)  e='s/gray 0\.9$/table 700:0.9 400:0.1/' ;;
+	pair)   e='s/gray 0\.9$/table 400:0.9 700;0.1/' ;;
+	wl)     e='s/^wavelength .*/wavelength = 400 700/' ;;
+	per)    e='s/^photoperiod .*/photoperiod = 30/' ;;
+	scat)   e='s/^photoperiod .*/leafscatter = ture/' ;;
+	esac
+	sed "$e" "$SRC/cavity.ppfd" > "$WORK/num_$v.ppfd"
+	if cmp -s "$SRC/cavity.ppfd" "$WORK/num_$v.ppfd" || (cd "$WORK" && "$OPPFD" "num_$v.ppfd" > /dev/null 2>&1); then
+		echo "number: $v rejected -> NG (accepted)" >&2
+		status=1
+	else
+		echo "number: $v rejected -> OK"
+	fi
+done
+# 組み込みの black を定義し直せる (以前は無視されて 0 のまま)
+sed -e 's/^material = white/material = black/' -e 's/all white/all black/' "$SRC/cavity.ppfd" > "$WORK/num_black.ppfd"
+run num_black.ppfd
+chk "number: black redefined (rho 0.9)" "$(logval 'mean wall irrad.')" "$(awk 'BEGIN {printf "%.9g", 1.0 / (3.24 * 0.1)}')" 1e-4
+# EULUMDAT の小数点のコンマ : 点で書いた同じファイルと一致 (以前は 12,5 を 12 と読み PPFD -30%)
+sed 's/ies iso\.ies/ldt asym.ldt/' "$SRC/photometry.ppfd" > "$WORK/ldt_dot.ppfd"
+run ldt_dot.ppfd
+cp "$WORK/ppfd_map_floor.csv" "$WORK/map_ldtdot.csv"
+sed 's/\./,/g' "$SRC/asym.ldt" > "$WORK/comma.ldt"
+sed 's/ies iso\.ies/ldt comma.ldt/' "$SRC/photometry.ppfd" > "$WORK/ldt_comma.ppfd"
+run ldt_comma.ppfd
+chkabs "LDT decimal comma == point" "$(maxdiff map_ldtdot.csv ppfd_map_floor.csv)" 0
+
 echo
 if [ "$status" -ne 0 ]; then
 	echo "*** PPFD validation FAILED" >&2
