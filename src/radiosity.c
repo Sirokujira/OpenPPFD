@@ -26,6 +26,10 @@ static double canopy_side_irr(const ppfd_t *p, int i, int il)
 	for (m = 0; m < p->cnl; m++) {
 		if (f[m] > 0.0) g += f[m] * p->cside[((size_t)m * p->nlam) + il];
 	}
+	/* 通路に面したベッドの側面から出る光 */
+	for (m = 0; m < p->nsf; m++) {
+		g += p->csfp[((size_t)i * p->nsf) + m] * p->csfm[((size_t)m * p->nlam) + il];
+	}
 	return g;
 }
 
@@ -38,6 +42,7 @@ void solve_radiosity(ppfd_t *p)
 	double  *Bfull = NULL;
 	double  *ctmp = NULL;                   /* [2*nslab] 前の反復の面の流束 (収束判定) */
 	const int scat = p->canopy.on && p->canopy.scatter;
+	const int multi = scat && ((p->nslab > 1) || (p->nsf > 0));  /* 群落どうしのやりとりがある */
 	int      il;
 	int      itermax = 0;
 	int      nonconv = 0;
@@ -144,12 +149,12 @@ void solve_radiosity(ppfd_t *p)
 				*/
 				double aw = 0.0, sw = 0.0;
 				int    js;
-				for (js = 0; (p->nslab > 1) && (js < p->nslab); js++) {
+				for (js = 0; multi && (js < p->nslab); js++) {
 					ctmp[2 * js]       = p->cbtop[((size_t)js * nl) + il];
 					ctmp[(2 * js) + 1] = p->cbbot[((size_t)js * nl) + il];
 				}
 				canopy_field(p, il, Bfull, &aw, &sw);
-				for (js = 0; (p->nslab > 1) && (js < p->nslab); js++) {
+				for (js = 0; multi && (js < p->nslab); js++) {
 					const double et = p->cbtop[((size_t)js * nl) + il];
 					const double eb = p->cbbot[((size_t)js * nl) + il];
 					const double d1 = fabs(et - ctmp[2 * js]), d2 = fabs(eb - ctmp[(2 * js) + 1]);
@@ -193,7 +198,7 @@ void solve_radiosity(ppfd_t *p)
 			if (iter + 1 > itermax) itermax = iter + 1;
 			{
 				double r, lam, reff;
-				if (scat && (p->nslab > 1)) {
+				if (multi) {
 					const double rb = (bmax > 0.0) ? (dmax / bmax) : 0.0;
 					const double rc = (cmax > 0.0) ? (cdmax / cmax) : 0.0;
 					if ((bmax <= 0.0) && (cmax <= 0.0)) break;

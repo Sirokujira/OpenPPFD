@@ -1036,7 +1036,7 @@ sed -e 's/^occluder = plate .*/occluder = plate 0.7 0.9 0.3 0.7 0.57 0.57 mfilm 
 run mcocc.ppfd
 chkabs "mc: specular shelf closure" "$(logval 'closure error')" 1e-12
 # 群落の横方向の散乱 (mclateral.ppfd) : 通路の鉛直面はベッドの側面からの散乱光を
-# 受ける (黒葉より明るい)。決定論の二流 (鉛直 1 次元) は横に出さない (黒葉と同じ)
+# 受ける (黒葉より明るい)
 run mclateral.ppfd
 lat1=$(sumrow aisle 5)
 sed 's/^material = leaf  gray 0.25 0.25/material = leaf  gray 0.0 0.0/' "$SRC/mclateral.ppfd" > "$WORK/mclat0.ppfd"
@@ -1633,6 +1633,39 @@ run sidewall.ppfd
 chk "side walls: below canopy == mc" "$(sumrow below 5)" "$mcb" 6e-2
 chk "side walls: inside canopy == mc" "$(sumrow mid 5)" "$mcm" 6e-2
 chkabs "side walls: closure" "$(logval 'closure error')" 1e-5
+
+echo "== (aq) scattered light leaving the open sides of a bed =="
+# 通路に面したベッドの側面から出る散乱光。以前は数えず、ベッドの横の鉛直な測定面が -14%、
+# 側面に仕切りを付けたベッドの下が +24% だった (R:FR はベッドの横で 7-16% ずれていた)
+cat > "$WORK/bedside.ppfd" <<EOT
+OpenPPFD 1 0
+wavelength = 540 570 15
+chamber    = 1.2 1.0 1.0
+patchdiv   = 8 8
+spectrum = g mono 555
+material = black gray 0
+material = grey  gray 0.5
+material = leaf  gray 0.45 0.4
+wall = all black
+led = 0.35 0.5 0.9 1 g beam 1
+canopy = 0.6 0.2 3 0.5 leaf 0.2 0.5 0.2 0.8
+leafscatter = on
+target = below 0.1 12 10
+sensor = side 0.7 0.2 0.2 0.7 0.2 0.6 0.7 0.8 0.2 8 8
+end
+EOT
+sed 's/^canopy.*/&\noccluder = part 0.5 0.5 0 1 0 1 grey/' "$WORK/bedside.ppfd" > "$WORK/bedpart.ppfd"
+for v in bedside bedpart; do
+	sed 's/^leafscatter .*/montecarlo = 4000000 3/' "$WORK/$v.ppfd" > "$WORK/${v}mc.ppfd"
+	run "${v}mc.ppfd"
+	mcb=$(sumrow below 5); mcs=$(sumrow side 5)
+	run "$v.ppfd"
+	chk "$v: below canopy == mc" "$(sumrow below 5)" "$mcb" 4e-2
+	# 仕切り (側面にぴったり接する厚さ 0 の板) の向こうへは厳密に漏れない
+	if [ "$v" = bedside ]; then chk "$v: beside bed == mc" "$(sumrow side 5)" "$mcs" 4e-2
+	else chkabs "$v: nothing behind the partition" "$(sumrow side 5)" 0; fi
+	chkabs "$v: closure" "$(logval 'closure error')" 1e-5
+done
 
 echo
 if [ "$status" -ne 0 ]; then

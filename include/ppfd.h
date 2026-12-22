@@ -206,6 +206,15 @@ typedef struct {
 	double  gside;                  /* 側壁へ逃げる散乱光の減衰率 [1/m] (接する側壁の長さ / 2 / 床面積、二流) */
 } cslab_t;
 
+/* 通路に面した栽培ベッドの側面の小矩形 (散乱光を放射する面) */
+typedef struct {
+	patch_t q;                      /* 角・外向きの法線・重心・面積 */
+	int     js;                     /* ベッドの番号 */
+	int     m0, m1;                 /* 覆う層 [m0, m1) */
+	double  open;                   /* 開いた面積 [m²] (隣のベッドや板が覆う分を除く) */
+	double  norm;                   /* 放射束を過不足なく配るための係数 */
+} cface_t;
+
 /* ---- 群落 (Beer-Lambert 減衰スラブ + 衝突源二流散乱) ----------------
 先頭スラブ (slab[0]) の諸元をそのまま持つ。散乱モデル (scatter) は
 1 枚のときだけ有効なので、その場合これが唯一のスラブになる。 */
@@ -296,6 +305,11 @@ typedef struct {
 	double   *cbtop, *cbbot;        /* [nslab*nlam] 上面/下面から出る拡散流束 [W/m²] */
 	double   *csfr;                 /* [npatch*cnl] 側壁パッチの面積のうち層 g の側面に接する割合 */
 	double   *cside;                /* [cnl*nlam] 層 g が側壁へ当てる拡散放射照度 [W/m²] */
+	int       nsf;                  /* 通路に面したベッドの側面の小矩形の数 */
+	cface_t  *csf;                  /* [nsf] */
+	double   *csfp;                 /* [npatch*nsf] 側面の放射発散度 1 あたりのパッチの放射照度 */
+	double   *csfd;                 /* [nsf*cnl] 同 層への預け入れ [m²] */
+	double   *csfm, *csfo;          /* [nsf*nlam] 側面の放射発散度 [W/m²] と 1 つ前の反復の値 */
 	double   *cabs;                 /* [nlam] 拡散場が群落内で吸収した放射束 [W] */
 	double    carea;                /* 群落の水平断面積 [m²] */
 	double   *cnorm_up, *cnorm_dn;  /* [nslab] 正規化前の Σ A_i F_i / A_c (1 が理想) */
@@ -420,6 +434,7 @@ void    canopy_field(ppfd_t *, int, const double *, double *, double *);
 double  canopy_interior(const ppfd_t *, int, int, double, double);
 double  canopy_deposit(const ppfd_t *, vec3_t, vec3_t, double, double *, double *);
 double  plen_trans(const float *, double);
+double  canopy_face_point(const ppfd_t *, int, vec3_t, vec3_t, const strans_t *, int);
 double  canopy_plane_ff_point(const ppfd_t *, vec3_t, vec3_t, const vec3_t *, const int *);
 void    canopy_column(const ppfd_t *, int, double, const double *, double, double,
                       double *, double *, double *, double *, double *, double *);

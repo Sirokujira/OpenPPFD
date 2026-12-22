@@ -196,10 +196,17 @@ static void gather_target(ppfd_t *p)
 						for (il = 0; il < nl; il++) E[il] += f * bf[il];
 					}
 					else if ((x.x >= sl->x0) && (x.x <= sl->x1) && (x.y >= sl->y0) && (x.y <= sl->y1)) {
-						/* ベッドの内部 (通路にいる測定面はベッドの側面からの横の光を受けない) */
+						/* ベッドの内部 (通路にいる測定面は下の canopy_face_point で側面の光を受ける) */
 						for (il = 0; il < nl; il++) E[il] += canopy_interior(p, js, il, x.z, nz.z);
 					}
 				}
+			}
+
+			/* 通路に面したベッドの側面から出る散乱光 */
+			for (i2 = 0; i2 < p->nsf; i2++) {
+				const double f = canopy_face_point(p, i2, x, nz, str, nstr);
+				if (f <= 0.0) continue;
+				for (il = 0; il < nl; il++) E[il] += f * p->csfm[((size_t)i2 * nl) + il];
 			}
 
 			for (ip = 0; ip < n; ip++) {
@@ -480,6 +487,18 @@ void solve(ppfd_t *p)
 					js, p->slab[js].zbot, p->slab[js].ztop, p->cnorm_up[js], p->cnorm_dn[js]);
 			}
 		}
+	}
+	if (p->nsf > 0) {
+		double a = 0.0, lo = 0.0, hi = 0.0;
+		int k;
+		for (k = 0; k < p->nsf; k++) {
+			const double c = (p->csf[k].norm > 0.0) ? (1.0 / p->csf[k].norm) : 1.0;
+			if ((k == 0) || (c < lo)) lo = c;
+			if ((k == 0) || (c > hi)) hi = c;
+			a += p->csf[k].open;
+		}
+		plog(p, "canopy scatter : open bed sides = %.4g m2 in %d cells, closure = %.4f .. %.4f\n",
+			a, p->nsf, lo, hi);
 	}
 	if (occ_any(p)) {
 		/* 遮蔽が部分的な対だけは標本化 (= 厳密でない) なので数を出す */
