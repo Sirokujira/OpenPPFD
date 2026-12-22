@@ -20,7 +20,7 @@ V(λ) ではなく McCree 作用曲線、lm ではなく µmol/m²/s。この 2 
 cmake -B build -DCMAKE_BUILD_TYPE=Release
 cmake --build build -j"$(nproc)"
 
-# 検証 : 解析解・SI 定義値との比較 (全 292 判定)
+# 検証 : 解析解・SI 定義値との比較 (全 295 判定)
 sh data/sample/ppfd_check.sh bin/oppfd /tmp/ppfd-check
 ```
 
@@ -378,6 +378,12 @@ sh data/sample/ppfd_check.sh bin/oppfd /tmp/ppfd-check
   光子追跡に対し LAI 3 で +13%、LAI 5・ω 0.5 で +79% だった (収支は閉じるので
   収支では見つからない)。判定 (al) が光子追跡との一致で縛る。√3 にすると群落の
   吸収は合いやすいが、群落の下の誤差が増える。
+- **光源が測定面のマス 1 個より近いときは警告する** (`warn_close_lamps`)。
+  測定面の値はマスの中心の値なので、真下の `1/d²` の山を拾い損ねて平均・最大・
+  均斉度が決まらない (距離がマスの 0.2 倍で平均 -38%)。各点の値は正しいので
+  値は変えず、必要な分割数をログに出す。
+- **ベクトル演算と `spec_axis_map` はヘッダの `static inline` に置く**。遮蔽判定の
+  最内ループで呼ぶので、別の翻訳単位の関数にすると計算時間が 2 倍になる。
 - **IES の光度分布型 A / B は器具の座標で角度を測る** (`photdist_dir`)。
   x = 配光軸、z = 上 (+z を直交させた向き、鉛直なら cx)、y = z × x、`rot` で
   配光軸まわりに回す。型 A : V = asin(z)、H = atan2(y, x)、`dΩ = cos V dV dH`。

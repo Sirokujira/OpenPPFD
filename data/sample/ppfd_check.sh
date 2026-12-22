@@ -1512,6 +1512,40 @@ for v in diffus diffus5; do
 	chkabs "$v: closure" "$(logval 'closure error')" 1e-5
 done
 
+echo "== (am) lamp closer to a target than one cell is warned =="
+# 測定面の値はマスの中心の値なので、光源がマス 1 個より近いと平均が決まらない
+# (20 x 20 で -38%)。警告し、勧める分割にすると細かい分割の平均と一致する
+cat > "$WORK/close.ppfd" <<'EOT'
+OpenPPFD 1 0
+wavelength = 540 570 15
+chamber = 1 1 1
+material = k gray 0
+wall = all k
+spectrum = g mono 555
+led = 0.513 0.487 0.51 1 g beam 1
+target = t 0.5 20 20
+end
+EOT
+run close.ppfd
+if grep -q 'WARNING : target "t" .*use about 150 x 150' "$WORK/ppfd.log"; then
+	echo "close lamp: warned -> OK"
+else
+	echo "close lamp: warned -> NG" >&2
+	status=1
+fi
+sed 's/^target .*/target = t 0.5 500 500/' "$WORK/close.ppfd" > "$WORK/close5.ppfd"
+run close5.ppfd
+fine=$(sumrow t 5)
+sed 's/^target .*/target = t 0.5 150 150/' "$WORK/close.ppfd" > "$WORK/close1.ppfd"
+run close1.ppfd
+chk "close lamp: suggested cells" "$(sumrow t 5)" "$fine" 1e-2
+if grep -q 'WARNING : target' "$WORK/ppfd.log"; then
+	echo "close lamp: no warning when resolved -> NG" >&2
+	status=1
+else
+	echo "close lamp: no warning when resolved -> OK"
+fi
+
 echo
 if [ "$status" -ne 0 ]; then
 	echo "*** PPFD validation FAILED" >&2

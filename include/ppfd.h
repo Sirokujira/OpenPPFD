@@ -331,14 +331,54 @@ double  cputime(void);
 void    plog(ppfd_t *, const char *, ...);
 
 /* vector (utils.c) */
-vec3_t  v_make(double, double, double);
-vec3_t  v_add(vec3_t, vec3_t);
-vec3_t  v_sub(vec3_t, vec3_t);
-vec3_t  v_scale(vec3_t, double);
-double  v_dot(vec3_t, vec3_t);
-vec3_t  v_cross(vec3_t, vec3_t);
-double  v_norm(vec3_t);
-vec3_t  v_unit(vec3_t);
+/* ヘッダに置いて展開させる : 遮蔽判定などの最内ループで毎回呼ぶので、別の
+   翻訳単位の関数にすると呼び出しだけで計算時間の半分を使う */
+static inline vec3_t v_make(double x, double y, double z)
+{
+	vec3_t v;
+	v.x = x;
+	v.y = y;
+	v.z = z;
+	return v;
+}
+
+static inline vec3_t v_add(vec3_t a, vec3_t b)
+{
+	return v_make(a.x + b.x, a.y + b.y, a.z + b.z);
+}
+
+static inline vec3_t v_sub(vec3_t a, vec3_t b)
+{
+	return v_make(a.x - b.x, a.y - b.y, a.z - b.z);
+}
+
+static inline vec3_t v_scale(vec3_t a, double s)
+{
+	return v_make(a.x * s, a.y * s, a.z * s);
+}
+
+static inline double v_dot(vec3_t a, vec3_t b)
+{
+	return (a.x * b.x) + (a.y * b.y) + (a.z * b.z);
+}
+
+static inline vec3_t v_cross(vec3_t a, vec3_t b)
+{
+	return v_make((a.y * b.z) - (a.z * b.y),
+	              (a.z * b.x) - (a.x * b.z),
+	              (a.x * b.y) - (a.y * b.x));
+}
+
+static inline double v_norm(vec3_t a)
+{
+	return sqrt(v_dot(a, a));
+}
+
+static inline vec3_t v_unit(vec3_t a)
+{
+	const double d = v_norm(a);
+	return (d > EPS) ? v_scale(a, 1.0 / d) : v_make(0, 0, 1);
+}
 
 /* spectrum.c */
 void    spectrum_grid(ppfd_t *);
@@ -414,7 +454,12 @@ int     spec_transforms(const ppfd_t *, strans_t *, int);
 vec3_t  spec_apply(const ppfd_t *, const strans_t *, vec3_t);
 vec3_t  spec_apply_dir(const strans_t *, vec3_t);
 int     spec_on_mirror(const ppfd_t *, const strans_t *, const patch_t *);
-double  spec_axis_map(double, double, int);
+/* 展開指数 n における軸の座標写像 (箱の長さ L) */
+static inline double spec_axis_map(double c, double L, int n)
+{
+	/* C の % は負数で符号が残るので、奇数判定はそのまま使える */
+	return ((n % 2) == 0) ? (c + ((double)n * L)) : (((double)(n + 1) * L) - c);
+}
 void    direct_point(const ppfd_t *, vec3_t, vec3_t, double *);
 void    direct_point_ex(const ppfd_t *, vec3_t, vec3_t, double *, double *, double *, unsigned char *);
 

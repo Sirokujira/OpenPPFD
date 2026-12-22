@@ -268,6 +268,53 @@ static void source_totals(ppfd_t *p)
 	free(E);
 }
 
+/*
+測定面の値はマスの中心の値。光源がマス 1 個より近いと、真下の 1/d² の山が
+マスの間に落ちたり中心に乗ったりして、平均・最大・均斉度が当てにならない
+(距離がマスの 0.2 倍で平均 -38%)。各点の値は正しいので、値は変えずに警告する。
+*/
+static void warn_close_lamps(ppfd_t *p)
+{
+	int it, ie, iu, iv;
+
+	for (it = 0; it < p->ntarget; it++) {
+		const target_t *t = &p->target[it];
+		const vec3_t org = t->sensor ? t->org : v_make(t->x0, t->y0, t->z);
+		const vec3_t eu = t->sensor ? t->eu : v_make(t->x1 - t->x0, 0.0, 0.0);
+		const vec3_t ev = t->sensor ? t->ev : v_make(0.0, t->y1 - t->y0, 0.0);
+		const double hu = v_norm(eu) / t->nx, hv = v_norm(ev) / t->ny;
+		const double h = (hu > hv) ? hu : hv;
+		const vec3_t a = v_cross(ev, t->n), b = v_cross(t->n, eu);
+		double dmin = 1e300;
+
+		for (ie = 0; ie < p->nemit; ie++) {
+			const emitter_t *e = &p->emit[ie];
+			for (iv = 0; iv < e->nv; iv++) {
+				for (iu = 0; iu < e->nu; iu++) {
+					const double du = (((iu + 0.5) / e->nu) - 0.5) * e->wsize;
+					const double dv = (((iv + 0.5) / e->nv) - 0.5) * e->hsize;
+					const vec3_t sp = v_add(e->pos, v_add(v_scale(e->ax, du), v_scale(e->ay, dv)));
+					const vec3_t w = v_sub(sp, org);
+					const double d = v_dot(t->n, w);        /* 受光側への距離 */
+					const double u = v_dot(w, a) / v_dot(eu, a), v = v_dot(w, b) / v_dot(ev, b);
+					if ((d <= 0.0) || (d >= dmin)) continue;
+					if ((u * v_norm(eu) < -d) || ((u - 1.0) * v_norm(eu) > d)
+					 || (v * v_norm(ev) < -d) || ((v - 1.0) * v_norm(ev) > d)) continue;   /* 面の外 */
+					dmin = d;
+				}
+			}
+		}
+		if (dmin < h) {
+			const int nx = (int)ceil(1.5 * v_norm(eu) / dmin), ny = (int)ceil(1.5 * v_norm(ev) / dmin);
+			plog(p, "* WARNING : target \"%s\" : a lamp is %.3g m from the plane but the cells are %.3g m wide; "
+				"average / max / uniformity are not resolved (use about %d x %d cells)\n",
+				t->name, dmin, h, (nx > t->nx) ? nx : t->nx, (ny > t->ny) ? ny : t->ny);
+			fprintf(stderr, "*** warning : target \"%s\" : cells are wider than the distance to the nearest lamp; "
+				"average / max / uniformity are not resolved\n", t->name);
+		}
+	}
+}
+
 void solve(ppfd_t *p)
 {
 	double t0;
@@ -288,6 +335,7 @@ void solve(ppfd_t *p)
 	spec_fit_order(p);
 	setup_patch(p);
 	setup_target(p);
+	warn_close_lamps(p);
 	{
 		int f, i, nwall = 0, uniform = 1;
 		for (i = 0; i < p->npatch; i++) {

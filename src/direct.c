@@ -71,13 +71,6 @@ static double axis_weight(const double *rs, int a, int n)
 	return w;
 }
 
-/* 展開指数 n における軸 a の座標写像 (箱の長さ L)。遮蔽判定 (geometry.c) も使う */
-double spec_axis_map(double c, double L, int n)
-{
-	/* C の % は負数で符号が残るので、奇数判定はそのまま使える */
-	return ((n % 2) == 0) ? (c + ((double)n * L)) : (((double)(n + 1) * L) - c);
-}
-
 /*
 鏡面反射の変換を列挙する。
 
