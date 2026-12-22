@@ -637,7 +637,7 @@ double canopy_plane_ff_point(const ppfd_t *p, vec3_t x, vec3_t nz, const vec3_t 
 			sub.area = 0.0;
 			sub.imat = 0;
 			sub.iface = -1;
-			f += fs * vis_point_patch(p, x, &sub, tn, NULL);
+			f += fs * vis_point_patch(p, x, nz, &sub, tn, NULL);
 		}
 	}
 	return f;

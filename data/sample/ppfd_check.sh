@@ -1546,6 +1546,28 @@ else
 	echo "close lamp: no warning when resolved -> OK"
 fi
 
+echo "== (an) box standing on the floor: visibility counts only rays in front of both faces =="
+# 可視率は両方の面の表側にある光線だけで数える。以前は箱の面の裏側へ回った部分を
+# 形態係数と可視率の両方で引き、行和が 4.3% 足りず収支が -0.62% だった
+cat > "$WORK/boxvis.ppfd" <<'EOT'
+OpenPPFD 1 0
+wavelength = 540 570 15
+chamber = 1.19 1.49 1.47
+patchdiv = 8 8
+spectrum = g mono 555
+material = w gray 0.8
+material = f gray 0.4
+wall = all w
+wall = floor f
+led = 0.778 0.651 1.219 1 g beam 1
+occluder = b 0.143 0.54 0.224 1.015 0 0.662 w
+target = up 0.926 12 12
+end
+EOT
+run boxvis.ppfd
+chkabs "box: closure" "$(logval 'closure error')" 1e-3
+chkabs "box: form factor row sums" "$(sed -n 's/.*row sum error = \([^,]*\),.*/\1/p' "$WORK/ppfd.log")" 1.2e-2
+
 echo
 if [ "$status" -ne 0 ]; then
 	echo "*** PPFD validation FAILED" >&2

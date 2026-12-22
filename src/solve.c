@@ -126,7 +126,7 @@ static void gather_target(ppfd_t *p)
 				if (v_dot(q->n, v_sub(x, q->p[0])) <= 0.0) continue;
 				f = ff_point_poly(x, nz, q->p, 4);
 				if (f <= 0.0) continue;
-				f *= vis_point_patch(p, x, q, NULL, NULL);
+				f *= vis_point_patch(p, x, nz, q, NULL, NULL);
 				if (f <= 0.0) continue;
 				pl[1] = 0.0f;
 				if (p->canopy.on) {
@@ -165,7 +165,7 @@ static void gather_target(ppfd_t *p)
 						for (v = 0; v < 4; v++) qm.p[v] = q4[v];
 						qm.n = nj;
 						qm.c = spec_apply(p, &str[i2], q->c);
-						f *= vis_point_patch(p, x, &qm, str[i2].n, NULL);
+						f *= vis_point_patch(p, x, nz, &qm, str[i2].n, NULL);
 						if (f <= 0.0) continue;
 					}
 					/* 鏡像パッチへの直線から実経路の群落内長さを測る

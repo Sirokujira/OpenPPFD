@@ -437,7 +437,7 @@ int     occ_aabb_overlap(const ppfd_t *, vec3_t, vec3_t, const int *);
 /* formfactor.c */
 double  ff_point_poly(vec3_t, vec3_t, const vec3_t *, int);
 double  ff_patch_poly(const patch_t *, const vec3_t *, int, int, vec3_t, vec3_t);
-double  vis_point_patch(const ppfd_t *, vec3_t, const patch_t *, const int *, int *);
+double  vis_point_patch(const ppfd_t *, vec3_t, vec3_t, const patch_t *, const int *, int *);
 double  vis_patch_patch(const ppfd_t *, const patch_t *, const patch_t *, const int *, int *);
 int     canopy_pair_samples(const ppfd_t *, const patch_t *, const vec3_t *, vec3_t,
                             const int *, vec3_t *, vec3_t *, double *);
