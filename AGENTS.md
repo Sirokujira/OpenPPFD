@@ -135,7 +135,7 @@ sh data/sample/ppfd_check.sh bin/oppfd /tmp/ppfd-check
   ログに出す** (`spec_t.fin`、`build_spectrum`)。スペクトルは範囲内のビンで
   総和 1 に正規化するので、範囲外の分を補正しないとその放射束が範囲内へ
   押し込まれる (400-700 nm の計算で 730 nm の LED 1 W が PPF 2000 倍、3000 K の
-  黒体が +56%)。範囲 `[lam0 - dλ/2, lam_end + dλ/2]` の外の割合を解析的に
+  黒体が約 12 倍)。範囲 `[lam0 - dλ/2, lam_end + dλ/2]` の外の割合を解析的に
   求め (ガウス形は erfc、黒体は Planck の全積分 `π⁴/(15 a⁴)` と Simpson、表は
   区分線形)、W 欄の光源にだけ掛ける (`ppf` / `lumens` は範囲内の重みで解く
   ので掛けない)。外れが 1e-4 未満なら 1 (白色 LED の蛍光体の裾で値もログも
