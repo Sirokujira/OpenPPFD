@@ -97,6 +97,7 @@ zmax→xmax は同じ点)。鏡映群は軸ごとの無限二面体群の直積�
    (formfactor.c の説明を参照)。標本数の上限は 4x4 x 4x4。 */
 #define PLEN_N         3
 #define CANOPY_MAXSAMP 256
+#define CANOPY_DIFFUSIVITY 2.0      /* 二流の拡散光の消散係数 / ビームの消散係数 (半球で一様な放射輝度) */
 
 #define MAXSPECT 512                /* 変換数の上限 (超えたらログに出して打ち切る) */
 typedef struct {

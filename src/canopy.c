@@ -35,7 +35,7 @@ v1 の減衰係数 μ = G a √(1-ω) の √(1-ω) は「素の遮断率」で�
 性質を直接縛っている。
 
 ■ 層カーネル (閉形式、ω→1 でも特異にならない形)
-厚さ t (素の遮断の光学厚さ) の層について u = √(1-ω), x = u t,
+厚さ t (拡散光の光学厚さ = 2 G a Δz。canopy_column を参照) の層について u = √(1-ω), x = u t,
 sinhc(x) = sinh(x)/x, f(x) = 2(cosh x - 1)/x² とおくと
 
     D  = 2 cosh(x) + (2-ω) t sinhc(x)
@@ -65,7 +65,7 @@ R は因子 ω を、A は因子 (1-ω) を構造的に持つので、ω = 0 で
 #include "ppfd.h"
 
 /*
-層カーネル。omega = 葉の散乱係数、t = 素の遮断の光学厚さ (= G a Δz)。
+層カーネル。omega = 葉の散乱係数、t = 拡散光の光学厚さ (= 2 G a Δz)。
 R/T/A/E をそれぞれ独立に (1 - 他の 2 つ、という作り方をせずに) 返す。
 
 厚い層で cosh/sinh がオーバーフローしないよう、全体を e^{-x} でスケールした
@@ -1129,7 +1129,15 @@ void canopy_column(const ppfd_t *p, int js, double omega, const double *Q, doubl
 	const cslab_t *sl = &p->slab[js];
 	const int n = c->nlayer;
 	const double h = (sl->ztop - sl->zbot) / n;
-	const double t = sl->k0 * sl->a * h;
+	/*
+	拡散光の光学厚さはビームの 2 倍。二流では各半球の放射輝度が一様 (F = πL)
+	とみなすので、流束 F が厚さ dz で遮られる量は
+	    ∫ L k dz/cosθ · cosθ dΩ = 2π L k dz = 2 k F dz
+	(斜めの光ほど経路が長い)。面の放射 (Lambert) と傾いた測定面の式
+	(canopy_interior) も同じ仮定。以前は係数 1 で、散乱光が群落を抜けすぎて
+	いた (光子追跡に対し群落の下が LAI 3 で +13%、LAI 5・ω 0.5 で +79%)。
+	*/
+	const double t = CANOPY_DIFFUSIVITY * sl->k0 * sl->a * h;
 	double R, T, A, E;
 	double *Rb = (double *)xmalloc((size_t)(n + 1) * sizeof(double));
 	double *Sb = (double *)xmalloc((size_t)(n + 1) * sizeof(double));

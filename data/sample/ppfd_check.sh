@@ -1482,6 +1482,36 @@ sed 's/ies iso\.ies/ldt comma.ldt/' "$SRC/photometry.ppfd" > "$WORK/ldt_comma.pp
 run ldt_comma.ppfd
 chkabs "LDT decimal comma == point" "$(maxdiff map_ldtdot.csv ppfd_map_floor.csv)" 0
 
+echo "== (al) scattered light inside the canopy: two-stream == monte carlo =="
+# 拡散光は斜めにも進むので消散係数はビームの 2 倍 (半球で一様な放射輝度)。以前は係数 1 で
+# 散乱光が抜けすぎ、群落の下が LAI 3 で +12.6%、LAI 5・ω 0.5 で +79% だった (収支は閉じる)
+cat > "$WORK/diffus.ppfd" <<'EOT'
+OpenPPFD 1 0
+wavelength = 540 570 15
+chamber = 1.5 1.5 1.2
+patchdiv = 6 6
+spectrum = g mono 555
+material = w gray 0.7
+material = leaf gray 0.1 0.08
+wall = all w
+led = 0.5 0.7 1.1 1 g beam 1
+canopy = 0.6 0.2 3 0.5 leaf
+leafscatter = on
+target = below 0.1 12 12
+target = above 0.8 12 12
+end
+EOT
+sed -e 's/^canopy .*/canopy = 0.6 0.2 5 0.5 leaf/' -e 's/gray 0.1 0.08/gray 0.25 0.25/' "$WORK/diffus.ppfd" > "$WORK/diffus5.ppfd"
+for v in diffus diffus5; do
+	sed 's/^leafscatter .*/montecarlo = 4000000 3/' "$WORK/$v.ppfd" > "$WORK/${v}mc.ppfd"
+	run "${v}mc.ppfd"
+	mcb=$(sumrow below 5); mca=$(sumrow above 5)
+	run "$v.ppfd"
+	chk "$v: below canopy == mc" "$(sumrow below 5)" "$mcb" 4e-2
+	chk "$v: above canopy == mc" "$(sumrow above 5)" "$mca" 1e-2
+	chkabs "$v: closure" "$(logval 'closure error')" 1e-5
+done
+
 echo
 if [ "$status" -ne 0 ]; then
 	echo "*** PPFD validation FAILED" >&2
