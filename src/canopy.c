@@ -427,12 +427,40 @@ static double deposit_beds(const ppfd_t *p, vec3_t a, vec3_t b, double w, double
 	double t0[BED_MAXSEG], t1[BED_MAXSEG], tr = 1.0;
 	int    gi[BED_MAXSEG];
 	int    n = 0, j, m, i, k;
+	const double pad = 1e-9 * (p->Lx + p->Ly + p->Lz);
 
 	for (j = 0; j < p->nslab; j++) {
 		const cslab_t *sl = &p->slab[j];
 		const double h = (sl->ztop - sl->zbot) / nl;
+		double zlo = 1e300, zhi = -1e300;
+		if (p->nslab > 1) {
+			/*
+			外れる箱と層を先に除く (結果は変えない : 残った層は同じ式で測る)。
+			leafdiv で割った組は、割る前の箱を外れれば組ごと飛ばす。箱は丸めの
+			分だけ広げて調べる。側壁の鏡映は z を保つので、光線が箱の中にいる
+			間の z の範囲だけを見ればよい。
+			*/
+			double v0[64], v1[64];
+			int ni;
+			if (sl->gn > 1) {
+				ni = canopy_box_intervals(p, sl->gx0 - pad, sl->gx1 + pad, sl->gy0 - pad, sl->gy1 + pad,
+				                          sl->zbot - pad, sl->ztop + pad, a, b, v0, v1, 64);
+				if (ni == 0) { j += sl->gn - 1; continue; }
+			}
+			ni = canopy_box_intervals(p, sl->x0 - pad, sl->x1 + pad, sl->y0 - pad, sl->y1 + pad,
+			                          sl->zbot - pad, sl->ztop + pad, a, b, v0, v1, 64);
+			for (k = 0; k < ni; k++) {
+				const double za = a.z + ((b.z - a.z) * v0[k]), zb = a.z + ((b.z - a.z) * v1[k]);
+				if (za < zlo) zlo = za;
+				if (zb < zlo) zlo = zb;
+				if (za > zhi) zhi = za;
+				if (zb > zhi) zhi = zb;
+			}
+			if (ni == 0) continue;
+		}
 		for (m = 0; m < nl; m++) {
 			double u0[64], u1[64];
+			if ((p->nslab > 1) && ((sl->ztop - (m * h) < zlo - pad) || (sl->ztop - ((m + 1) * h) > zhi + pad))) continue;
 			const int ni = canopy_box_intervals(p, sl->x0, sl->x1, sl->y0, sl->y1,
 			                                    sl->ztop - ((m + 1) * h), sl->ztop - (m * h), a, b, u0, u1, 64);
 			for (k = 0; (k < ni) && (n < BED_MAXSEG); k++) {
@@ -538,6 +566,7 @@ static void canopy_plane(const ppfd_t *p, int j, int istop, vec3_t *poly)
 }
 
 static void canopy_sides(ppfd_t *p, const strans_t *tr, int nt);
+static void make_exchange(ppfd_t *p, double eps);
 
 /* スラブの床面積 (栽培ベッドならベッドの範囲) */
 static double slab_area(const cslab_t *sl)
@@ -570,6 +599,15 @@ static double rest_frac(const patch_t *q, const cslab_t *sl, int side, double to
 	return poly_rect_area(q->p, 4, sl->x0, sl->x1, sl->y0, sl->y1) / q->area;
 }
 
+/* 影を調べるときの群落の面の分割数。leafdiv で割った小さい面は壁の格子と同じ細かさで足りる */
+static int face_div(const ppfd_t *p, double w, double L, int n)
+{
+	int k;
+	if ((p->canopy.ndivx * p->canopy.ndivy) <= 1) return n;
+	k = (int)ceil(((w * n) / L) - 1e-9);
+	return (k < 2) ? 2 : ((k > n) ? n : k);
+}
+
 /*
 群落の上面 / 下面 (またはその鏡像) の多角形 poly4 への、パッチ q からの
 形態係数。半空間 gn·(x - gp) > 0 にある求積点だけが見る (gn が零ベクトル
@@ -585,9 +623,9 @@ tn は面が鏡像のときの展開指数 (実在なら NULL)。
 static double plane_ff(const ppfd_t *p, const patch_t *q, const vec3_t *poly4, vec3_t gp,
                        vec3_t gn, const vec3_t *g2, const int *tn)
 {
-	const int nu = p->ndivu, nv = p->ndivv;
 	const vec3_t eu = v_sub(poly4[1], poly4[0]);
 	const vec3_t ev = v_sub(poly4[3], poly4[0]);
+	const int nu = face_div(p, v_norm(eu), p->Lx, p->ndivu), nv = face_div(p, v_norm(ev), p->Ly, p->ndivv);
 	double f = 0.0;
 	int    iu, iv, v;
 
@@ -631,9 +669,9 @@ static double plane_ff(const ppfd_t *p, const patch_t *q, const vec3_t *poly4, v
 */
 double canopy_plane_ff_point(const ppfd_t *p, vec3_t x, vec3_t nz, const vec3_t *poly4, const int *tn)
 {
-	const int nu = p->ndivu, nv = p->ndivv;
 	const vec3_t eu = v_sub(poly4[1], poly4[0]);
 	const vec3_t ev = v_sub(poly4[3], poly4[0]);
+	const int nu = face_div(p, v_norm(eu), p->Lx, p->ndivu), nv = face_div(p, v_norm(ev), p->Ly, p->ndivv);
 	double f = 0.0;
 	int    iu, iv, v;
 
@@ -1318,6 +1356,7 @@ static void canopy_sides(ppfd_t *p, const strans_t *tr, int nt)
 	p->csfr = (double *)xcalloc((size_t)p->npatch * p->cnl, sizeof(double));
 	p->cside = (double *)xcalloc((size_t)p->cnl * p->nlam, sizeof(double));
 	make_faces(p, eps);
+	make_exchange(p, eps);
 	spread_faces(p, tr, nt);
 	for (js = 0; js < p->nslab; js++) {
 		cslab_t *sl = &p->slab[js];
@@ -1348,6 +1387,134 @@ static void canopy_sides(ppfd_t *p, const strans_t *tr, int nt)
 }
 
 /*
+接して並ぶ同じ段のベッドの間の横の拡散。
+
+散乱光の放射照度 (両半球の和) を φ = 2 (F↓ + F↑) とすると、拡散近似の横の流束は
+D (φ_a - φ_b) / Δ、D = 1/(3k)、Δ はベッドの中心の間隔 :
+    J = (φ_a - φ_b) / (3 k Δ)
+片側の流束の上限のつもりで分母に 4 を足すと、分割するほど 4 が積み重なって横へ
+届かなくなる (暗い側の側面が分割の数とともに -85% まで落ちた)。分母の下限
+CANOPY_XMIN は葉がごく薄いときに反復を抑えるためだけのもの。
+差だけを運ぶので、同じ明るさのベッドどうしは厳密に 0 (並べたベッド = 1 枚の
+スラブ)。共有面に仕切り板があれば、覆われた面積は除く。
+*/
+static void make_exchange(ppfd_t *p, double eps)
+{
+	int pass, a, b, i, ax;
+
+	for (pass = 0; pass < 2; pass++) {
+		int n = 0;
+		for (a = 0; a < p->nslab; a++) {
+			for (b = 0; b < p->nslab; b++) {
+				const cslab_t *u = &p->slab[a], *v = &p->slab[b];
+				if ((a == b) || (u->tier != v->tier)) continue;
+				for (ax = 0; ax < 2; ax++) {
+					/* u の max 側の面 = v の min 側の面 */
+					const double H = u->ztop - u->zbot;
+					const double du = 0.5 * (ax ? (u->y1 - u->y0) : (u->x1 - u->x0));
+					const double dv = 0.5 * (ax ? (v->y1 - v->y0) : (v->x1 - v->x0));
+					const double c0 = ax ? ((u->x0 > v->x0) ? u->x0 : v->x0) : ((u->y0 > v->y0) ? u->y0 : v->y0);
+					const double c1 = ax ? ((u->x1 < v->x1) ? u->x1 : v->x1) : ((u->y1 < v->y1) ? u->y1 : v->y1);
+					double area = (c1 - c0) * H;
+					if (fabs(ax ? (u->y1 - v->y0) : (u->x1 - v->x0)) > eps) continue;
+					if (c1 - c0 <= eps) continue;
+					for (i = 0; i < p->npatch; i++) {
+						vec3_t lo, hi;
+						double q0, q1;
+						if (p->pcov[i] || !side_touch(&p->patch[i], u, ax ? 3 : 1, eps, &q0, &q1)) continue;
+						patch_box(&p->patch[i], &lo, &hi);
+						area -= overlap(c0, c1, q0, q1) * overlap(u->zbot, u->ztop, lo.z, hi.z);
+					}
+					if (area <= 1e-9 * (c1 - c0) * H) continue;
+					if (pass == 1) {
+						p->cxs[n].a = a;
+						p->cxs[n].b = b;
+						p->cxs[n].g = ((2.0 * area) / H)
+						            / fmax(CANOPY_XMIN, 3.0 * ((u->k0 * u->a * du) + (v->k0 * v->a * dv)));
+					}
+					n++;
+				}
+			}
+		}
+		if (pass == 0) {
+			p->ncx = n;
+			if (n == 0) return;
+			p->cxs = (cxch_t *)xcalloc((size_t)n, sizeof(cxch_t));
+			p->cxq = (double *)xcalloc((size_t)p->cnl * p->nlam, sizeof(double));
+		}
+	}
+}
+
+/*
+横の拡散を解く。湧き出し QB [nslab*nl] を固定して、やりとり X = -G F(QB + X) の
+不動点を緩和反復で求める (前回の X から始める)。F は各カラムの応答で、固有値は
+[0, A]、A = max_a (Σ 2 g h / 床面積) × (湧き出し 1 に対する流束の最大) で
+押さえられるので、緩和 2/(2 + A) で必ず収束する。X は対ごとに出入りが等しいので、
+打ち切っても放射束は保存する。戻り値は X (層の通し番号)。
+*/
+static void canopy_exchange(ppfd_t *p, int il, const double *QB, const double *din, const double *uin, double *X)
+{
+	const int nl = p->canopy.nlayer, ns = p->nslab;
+	double *sum = (double *)xcalloc((size_t)ns, sizeof(double));
+	double *F = (double *)xcalloc((size_t)ns * nl, sizeof(double));
+	double *Xn = (double *)xmalloc((size_t)ns * nl * sizeof(double));
+	double *Q = (double *)xmalloc((size_t)nl * sizeof(double));
+	double *fd = (double *)xmalloc((size_t)(nl + 1) * sizeof(double));
+	double *fu = (double *)xmalloc((size_t)(nl + 1) * sizeof(double));
+	double et, eb, ab, amax = 0.0, theta;
+	int i, js, m, it;
+
+	for (i = 0; i < p->ncx; i++) {
+		const cxch_t *x = &p->cxs[i];
+		const double h = (p->slab[x->a].ztop - p->slab[x->a].zbot) / nl;
+		sum[x->a] += (2.0 * x->g * h) / slab_area(&p->slab[x->a]);
+		sum[x->b] += (2.0 * x->g * h) / slab_area(&p->slab[x->b]);
+	}
+	for (js = 0; js < ns; js++) {
+		double r = 0.0;
+		if (sum[js] <= 0.0) continue;
+		for (m = 0; m < nl; m++) Q[m] = 1.0;
+		canopy_column(p, js, canopy_omega_slab(p, js, il), Q, 0.0, 0.0, fd, fu, &et, &eb, &ab, NULL);
+		for (m = 0; m <= nl; m++) if (fd[m] + fu[m] > r) r = fd[m] + fu[m];
+		if (sum[js] * r > amax) amax = sum[js] * r;
+	}
+	theta = 2.0 / (2.0 + amax);
+
+	for (it = 0; it < 1000; it++) {
+		double dmax = 0.0, xmax = 0.0;
+		for (js = 0; js < ns; js++) {
+			if (sum[js] <= 0.0) continue;
+			for (m = 0; m < nl; m++) Q[m] = QB[(js * nl) + m] + X[(js * nl) + m];
+			canopy_column(p, js, canopy_omega_slab(p, js, il), Q, din[js], uin[js], fd, fu, &et, &eb, &ab, NULL);
+			for (m = 0; m < nl; m++) F[(js * nl) + m] = 0.5 * (fd[m] + fd[m + 1] + fu[m] + fu[m + 1]);
+		}
+		for (m = 0; m < ns * nl; m++) Xn[m] = 0.0;
+		for (i = 0; i < p->ncx; i++) {
+			const cxch_t *x = &p->cxs[i];
+			const double h = (p->slab[x->a].ztop - p->slab[x->a].zbot) / nl;
+			for (m = 0; m < nl; m++) {
+				const double w = x->g * h * (F[(x->a * nl) + m] - F[(x->b * nl) + m]);
+				Xn[(x->a * nl) + m] -= w / slab_area(&p->slab[x->a]);
+				Xn[(x->b * nl) + m] += w / slab_area(&p->slab[x->b]);
+			}
+		}
+		for (m = 0; m < ns * nl; m++) {
+			const double d = theta * (Xn[m] - X[m]);
+			X[m] += d;
+			if (fabs(d) > dmax) dmax = fabs(d);
+			if (fabs(QB[m]) > xmax) xmax = fabs(QB[m]);
+		}
+		if (dmax <= 1e-10 * xmax) break;
+	}
+	free(sum);
+	free(F);
+	free(Xn);
+	free(Q);
+	free(fd);
+	free(fu);
+}
+
+/*
 波長ビン il について、壁の放射発散度 B[] から群落の拡散場を解き、
 上面 / 下面から出る流束と層界面の流束を更新する。
 *aout に群落が吸収した放射束 [W] を返す。
@@ -1360,6 +1527,11 @@ void canopy_field(ppfd_t *p, int il, const double *B, double *aout, double *sout
 	const int nl = c->nlayer;
 	double *Q = (double *)xcalloc((size_t)nl, sizeof(double));
 	double *eprev = (double *)xcalloc((size_t)(2 * p->nslab), sizeof(double));
+	double *QB = (double *)xcalloc((size_t)p->nslab * nl, sizeof(double));
+	double *dsum = (double *)xcalloc((size_t)p->nslab, sizeof(double));
+	double *din = (double *)xcalloc((size_t)p->nslab, sizeof(double));
+	double *uin = (double *)xcalloc((size_t)p->nslab, sizeof(double));
+	double *X = (p->ncx > 0) ? (double *)xmalloc((size_t)p->cnl * sizeof(double)) : NULL;
 	double *side = (double *)xcalloc((size_t)nl, sizeof(double));
 	double  atot = 0.0, stot = 0.0;
 	int     i, m, js;
@@ -1375,14 +1547,11 @@ void canopy_field(ppfd_t *p, int il, const double *B, double *aout, double *sout
 		p->csfo[((size_t)i * p->nlam) + il] = p->csfm[((size_t)i * p->nlam) + il];
 	}
 
-	/* スラブごとに 1 本のカラム。隣のスラブとは向かい合う面どうしでつながる */
+	/* 湧き出し */
 	for (js = 0; js < p->nslab; js++) {
 		const double omega = canopy_omega_slab(p, js, il);     /* 段ごとの葉 */
 		const double ac = slab_area(&p->slab[js]);             /* カラムの床面積 */
-		double *fdn = &p->cfdn[(((size_t)js * p->nlam) + il) * (nl + 1)];
-		double *fup = &p->cfup[(((size_t)js * p->nlam) + il) * (nl + 1)];
-		double  etop = 0.0, ebot = 0.0, adiff = 0.0, dsum = 0.0;
-
+		const int ju = p->cnup[js], jd = p->cndn[js];
 		for (m = 0; m < nl; m++) {
 			/* 総和の順序を固定する (スレッド数によらず同じ値にするため) */
 			const int g = (js * nl) + m;
@@ -1393,16 +1562,34 @@ void canopy_field(ppfd_t *p, int il, const double *B, double *aout, double *sout
 			for (i = 0; i < p->nsf; i++) {
 				d += p->csfd[((size_t)i * p->cnl) + g] * p->csfo[((size_t)i * p->nlam) + il];
 			}
-			dsum += d;
-			Q[m] = (omega * d) / ac;
+			dsum[js] += d;
+			QB[g] = (omega * d) / ac;
+		}
+		din[js] = (ju >= 0) ? (p->cxdn[ju] * eprev[(2 * ju) + 1]) : 0.0;
+		uin[js] = (jd >= 0) ? (p->cxup[jd] * eprev[2 * jd]) : 0.0;
+	}
+
+	/* 接して並ぶベッドの間の横の拡散 */
+	if (X != NULL) {
+		for (m = 0; m < p->cnl; m++) X[m] = p->cxq[((size_t)m * p->nlam) + il];
+		canopy_exchange(p, il, QB, din, uin, X);
+		for (m = 0; m < p->cnl; m++) p->cxq[((size_t)m * p->nlam) + il] = X[m];
+	}
+
+	/* スラブごとに 1 本のカラム。隣のスラブとは向かい合う面どうしでつながる */
+	for (js = 0; js < p->nslab; js++) {
+		const double omega = canopy_omega_slab(p, js, il);
+		const double ac = slab_area(&p->slab[js]);
+		double *fdn = &p->cfdn[(((size_t)js * p->nlam) + il) * (nl + 1)];
+		double *fup = &p->cfup[(((size_t)js * p->nlam) + il) * (nl + 1)];
+		double  etop = 0.0, ebot = 0.0, adiff = 0.0;
+
+		for (m = 0; m < nl; m++) {
+			Q[m] = QB[(js * nl) + m];
+			if (X != NULL) Q[m] += X[(js * nl) + m];
 		}
 
-		{
-			const int ju = p->cnup[js], jd = p->cndn[js];
-			const double din = (ju >= 0) ? (p->cxdn[ju] * eprev[(2 * ju) + 1]) : 0.0;
-			const double uin = (jd >= 0) ? (p->cxup[jd] * eprev[2 * jd]) : 0.0;
-			canopy_column(p, js, omega, Q, din, uin, fdn, fup, &etop, &ebot, &adiff, side);
-		}
+		canopy_column(p, js, omega, Q, din[js], uin[js], fdn, fup, &etop, &ebot, &adiff, side);
 
 		if (p->slab[js].gside > 0.0) {
 			/* 層の損失 [W/床 m²] を側壁の放射照度へ : 接する側壁の面積 = 2 gside h × 床面積 */
@@ -1417,7 +1604,7 @@ void canopy_field(ppfd_t *p, int il, const double *B, double *aout, double *sout
 		p->cbtop[((size_t)js * p->nlam) + il] = etop;
 		p->cbbot[((size_t)js * p->nlam) + il] = ebot;
 		/* 遮断分の (1-ω) が直接吸収、拡散場の吸収が adiff (どちらも W) */
-		atot += ((1.0 - omega) * dsum) + (adiff * ac);
+		atot += ((1.0 - omega) * dsum[js]) + (adiff * ac);
 		/* キャビティへ返した放射束 : 同じ面へ戻る分と隣のスラブへ入る分を除く */
 		stot += ((etop * (1.0 - p->crtop[js] - p->cxup[js]))
 		       + (ebot * (1.0 - p->crbot[js] - p->cxdn[js]))) * ac;
@@ -1434,6 +1621,11 @@ void canopy_field(ppfd_t *p, int il, const double *B, double *aout, double *sout
 	*aout = atot;
 	*sout = stot;
 
+	free(QB);
+	free(dsum);
+	free(din);
+	free(uin);
+	if (X != NULL) free(X);
 	free(side);
 	free(eprev);
 	free(Q);

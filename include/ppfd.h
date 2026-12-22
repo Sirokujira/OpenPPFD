@@ -98,6 +98,7 @@ zmax→xmax は同じ点)。鏡映群は軸ごとの無限二面体群の直積�
 #define PLEN_N         3
 #define CANOPY_MAXSAMP 256
 #define CANOPY_SIDEDEPL 0.3         /* 側壁際の減光の係数 (拡散理論 3/π² = 0.304。canopy_column) */
+#define CANOPY_XMIN 0.05            /* 横の拡散の光学的な間隔 3 k Δ の下限 (canopy_exchange) */
 #define CANOPY_DIFFUSIVITY 2.0      /* 二流の拡散光の消散係数 / ビームの消散係数 (半球で一様な放射輝度) */
 
 #define MAXSPECT 512                /* 変換数の上限 (超えたらログに出して打ち切る) */
@@ -203,6 +204,8 @@ typedef struct {
 	int     tier;                   /* 段の番号 (同じ高さ範囲に並ぶベッドは同じ段。上から 0) */
 	int     resttop, restbot;       /* 1 : 上面 / 下面が面 (床・天井・棚板・板) に乗っていて、
 	                                   向かい合う同一平面のパッチが面を覆う (leafscatter 用) */
+	int     gn;                     /* leafdiv で割った組の先頭なら組のベッドの数 (割っていなければ 1、先頭以外は 0) */
+	double  gx0, gx1, gy0, gy1;     /* 組の先頭 : 割る前の水平範囲 */
 	double  gside;                  /* 側壁へ逃げる散乱光の減衰率 [1/m] (接する側壁の長さ / 2 / 床面積、二流) */
 } cslab_t;
 
@@ -214,6 +217,12 @@ typedef struct {
 	double  open;                   /* 開いた面積 [m²] (隣のベッドや板が覆う分を除く) */
 	double  norm;                   /* 放射束を過不足なく配るための係数 */
 } cface_t;
+
+/* 接して並ぶベッドの間の横の拡散 (canopy_exchange) */
+typedef struct {
+	int     a, b;                   /* ベッドの番号 */
+	double  g;                      /* 層の平均の流束の差 1 あたりにやりとりする放射束 / 層の厚さ [m] */
+} cxch_t;
 
 /* ---- 群落 (Beer-Lambert 減衰スラブ + 衝突源二流散乱) ----------------
 先頭スラブ (slab[0]) の諸元をそのまま持つ。散乱モデル (scatter) は
@@ -228,6 +237,7 @@ typedef struct {
 	/* 散乱光の還流 (leafscatter キー。既定 off = v1 と完全に同じ挙動) */
 	int     scatter;                /* 1 = 散乱をキャビティへ戻す */
 	int     nlayer;                 /* 二流の層数 (leaflayers、既定 8) */
+	int     ndivx, ndivy;           /* 群落を横に分けるカラムの数 (leafdiv、既定 1 x 1) */
 } canopy_t;
 
 /* ---- 解析コンテキスト --------------------------------------------- */
@@ -310,6 +320,9 @@ typedef struct {
 	double   *csfp;                 /* [npatch*nsf] 側面の放射発散度 1 あたりのパッチの放射照度 */
 	double   *csfd;                 /* [nsf*cnl] 同 層への預け入れ [m²] */
 	double   *csfm, *csfo;          /* [nsf*nlam] 側面の放射発散度 [W/m²] と 1 つ前の反復の値 */
+	int       ncx;                  /* 接するベッドの対の数 */
+	cxch_t   *cxs;                  /* [ncx] */
+	double   *cxq;                  /* [cnl*nlam] 横の拡散で層へ入る正味の流束 [W/床 m²] */
 	double   *cabs;                 /* [nlam] 拡散場が群落内で吸収した放射束 [W] */
 	double    carea;                /* 群落の水平断面積 [m²] */
 	double   *cnorm_up, *cnorm_dn;  /* [nslab] 正規化前の Σ A_i F_i / A_c (1 が理想) */

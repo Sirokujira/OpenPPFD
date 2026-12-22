@@ -946,7 +946,7 @@ static int check_count(ppfd_t *p, const char *key, int ntok)
 	static const struct { const char *key; int n1, n2; } tbl[] = {     /* "key =" の後の個数 */
 		{"wavelength", 3, 3}, {"actionspectrum", 2, 2}, {"chamber", 3, 3}, {"patchdiv", 2, 2},
 		{"photoperiod", 1, 1}, {"solver", 1, 2}, {"quadrature", 1, 1}, {"targetsub", 1, 1}, {"specbounce", 1, 1},
-		{"montecarlo", 1, 2}, {"leafscatter", 1, 1}, {"leaflayers", 1, 1}, {"band", 3, 3},
+		{"montecarlo", 1, 2}, {"leafscatter", 1, 1}, {"leaflayers", 1, 1}, {"leafdiv", 2, 2}, {"band", 3, 3},
 		{"wall", 2, 5}, {"occluder", 8, 11}, {"panel", 11, 14}, {"canopy", 5, 9},
 		{"target", 4, 8}, {"sensor", 12, 12}
 	};
@@ -970,7 +970,7 @@ static void warn_unknown_key(ppfd_t *p, const char *key, int line)
 	static const char *known[] = {
 		"title", "wavelength", "chamber", "patchdiv", "photoperiod", "solver", "quadrature", "targetsub",
 		"specbounce", "actionspectrum", "montecarlo", "material", "spectrum", "led", "array",
-		"wall", "occluder", "panel", "cylinder", "canopy", "leafscatter", "leaflayers",
+		"wall", "occluder", "panel", "cylinder", "canopy", "leafscatter", "leaflayers", "leafdiv",
 		"target", "sensor", "band"
 	};
 	const int nk = (int)(sizeof(known) / sizeof(known[0]));
@@ -1013,6 +1013,8 @@ int input_data(FILE *fp, ppfd_t *p)
 	p->converg = 1e-6;
 	p->canopy.k0 = 0.5;
 	p->canopy.nlayer = 8;
+	p->canopy.ndivx = 1;
+	p->canopy.ndivy = 1;
 	p->targetsub = 1;
 	p->mc_seed = 1;
 	p->specbounce = 2;
@@ -1609,6 +1611,13 @@ int input_data(FILE *fp, ppfd_t *p)
 			if (p->canopy.nlayer < 1) p->canopy.nlayer = 1;
 			if (p->canopy.nlayer > 256) p->canopy.nlayer = 256;
 		}
+		else if (!strcmp(token[0], "leafdiv")) {
+			/* 群落を横に分けて散乱場を解く数 (既定 1 x 1 : 横に一様) */
+			p->canopy.ndivx = numi(p, token[2]);
+			p->canopy.ndivy = numi(p, token[3]);
+			if ((p->canopy.ndivx < 1) || (p->canopy.ndivx > 16)) input_bad(p, "leafdiv outside 1..16", token[2]);
+			if ((p->canopy.ndivy < 1) || (p->canopy.ndivy > 16)) input_bad(p, "leafdiv outside 1..16", token[3]);
+		}
 		else if (!strcmp(token[0], "specbounce")) {
 			/* 上限は変換の数で決める (spec_fit_order が下げたらログに出す) */
 			p->specbounce = numi(p, token[2]);
@@ -1982,6 +1991,37 @@ int input_data(FILE *fp, ppfd_t *p)
 			}
 		}
 		/*
+		leafdiv : 散乱場を横に分けて解く。各スラブを同じ諸元の接するベッドに
+		割るだけで、間の拡散は canopy_exchange が運ぶ。光子追跡は 3 次元で
+		追うので割らない。
+		*/
+		for (j = 0; j < p->nslab; j++) p->slab[j].gn = 1;
+		if (p->canopy.scatter && (p->mc_n <= 0) && ((p->canopy.ndivx * p->canopy.ndivy) > 1)) {
+			const int nx = p->canopy.ndivx, ny = p->canopy.ndivy, n0 = p->nslab;
+			cslab_t *q = (cslab_t *)xmalloc((size_t)n0 * nx * ny * sizeof(cslab_t));
+			int ix, iy, n = 0;
+			for (j = 0; j < n0; j++) {
+				const cslab_t c = p->slab[j];
+				for (iy = 0; iy < ny; iy++) {
+					for (ix = 0; ix < nx; ix++) {
+						cslab_t d = c;
+						d.full = 0;
+						d.gn = ((ix == 0) && (iy == 0)) ? (nx * ny) : 0;
+						d.gx0 = c.x0; d.gx1 = c.x1;
+						d.gy0 = c.y0; d.gy1 = c.y1;
+						if (ix > 0)      d.x0 = c.x0 + (((c.x1 - c.x0) * ix) / nx);
+						if (ix < nx - 1) d.x1 = c.x0 + (((c.x1 - c.x0) * (ix + 1)) / nx);
+						if (iy > 0)      d.y0 = c.y0 + (((c.y1 - c.y0) * iy) / ny);
+						if (iy < ny - 1) d.y1 = c.y0 + (((c.y1 - c.y0) * (iy + 1)) / ny);
+						q[n++] = d;
+					}
+				}
+			}
+			free(p->slab);
+			p->slab = q;
+			p->nslab = n;
+		}
+		/*
 		減衰重み。消散係数は基準スラブの k = G_r a_r √(1-ω) のままにして、
 		段ごとの違いを経路長の側へ寄せる (w_r は厳密に 1.0 なので、スラブが
 		1 枚だけの入力は従来と 1 ビットも変わらない)。基準は G a > 0 の
@@ -2134,7 +2174,7 @@ int input_data(FILE *fp, ppfd_t *p)
 				}
 				if (!bedtier) continue;
 				if (zmir) {
-					fprintf(stderr, "*** leafscatter : canopy beds cannot be combined with a specular floor/ceiling\n");
+					fprintf(stderr, "*** leafscatter : canopy beds (or leafdiv) cannot be combined with a specular floor/ceiling\n");
 					return 1;
 				}
 				/* 隣の段との間の棚板 */
@@ -2153,7 +2193,7 @@ int input_data(FILE *fp, ppfd_t *p)
 						}
 					}
 					if (!shelf) {
-						fprintf(stderr, "*** leafscatter with canopy beds needs a shelf (occluder) covering the "
+						fprintf(stderr, "*** leafscatter with canopy beds (or leafdiv) needs a shelf (occluder) covering the "
 							"whole cross-section between z = %g and %g\n", zlo, zhi);
 						return 1;
 					}

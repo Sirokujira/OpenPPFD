@@ -19,15 +19,22 @@ solve.c
 #include "ppfd.h"
 
 /* 測定面の各セルで直接光 + 壁からの間接光を合成する */
-/* マスの辺の上の k 番目の点 (0..1)。中心について対称で、影の縁がちょうど乗らない
-   よう有理数の格子から少しずらす (n が奇数なら真ん中は 0.5) */
-static double sub_pos(int k, int n)
+/*
+マスの中の点の置き方。k 番目の行 (列) を横 (縦) に frac((k + 1) φ) だけずらす
+(φ は黄金比)。縦横にそろった格子だと、軸に平行な影の縁に対して全部の行が同じ
+向きに外れ、誤差が 1/n になる (棚のすき間の細い明部で targetsub = 8 でも 5%)。
+行ごとにずらせば n 本の行が別々の位置で縁を挟み、誤差は 1/n² 程度まで落ちる。
+マスの中心について点対称 (n が奇数なら真ん中は 0.5)。
+*/
+static double sub_shift(int k, int n)
 {
-	const double o = 0.5 + ((1.4142135623730951 - 1.0) / 40.0);
+	const double g = 0.6180339887498949;
+	double f;
 
 	if ((2 * k) + 1 == n) return 0.5;
-	if (2 * k < n) return (k + o) / n;
-	return 1.0 - (((n - 1 - k) + o) / n);
+	if (2 * k > n - 1) return 1.0 - sub_shift(n - 1 - k, n);
+	f = (k + 1) * g;
+	return f - floor(f);
 }
 
 /*
@@ -45,8 +52,9 @@ static void direct_cell(const ppfd_t *p, const target_t *t, int ix, int iy, int 
 	for (il = 0; il < p->nlam; il++) E[il] = 0.0;
 	for (iv = 0; iv < ns; iv++) {
 		for (iu = 0; iu < ns; iu++) {
-			direct_point(p, v_add(org, v_add(v_scale(eu, (ix + sub_pos(iu, ns)) / t->nx),
-			                                 v_scale(ev, (iy + sub_pos(iv, ns)) / t->ny))), t->n, E);
+			const double u = (iu + sub_shift(iv, ns)) / ns, v = (iv + sub_shift(iu, ns)) / ns;
+			direct_point(p, v_add(org, v_add(v_scale(eu, (ix + u) / t->nx),
+			                                 v_scale(ev, (iy + v) / t->ny))), t->n, E);
 		}
 	}
 	for (il = 0; il < p->nlam; il++) E[il] /= (double)(ns * ns);
@@ -150,7 +158,7 @@ static void gather_target(ppfd_t *p)
 				流束から。遮蔽物があれば面を小矩形に割って可視率を掛ける (棚板の
 				向こうのスラブの面は見えない = 0)。
 				*/
-				int js;
+				int js, inbed = 0;
 				for (js = 0; js < p->nslab; js++) {
 					const cslab_t *sl = &p->slab[js];
 					const double *bt = &p->cbtop[(size_t)js * nl];
@@ -197,6 +205,8 @@ static void gather_target(ppfd_t *p)
 					}
 					else if ((x.x >= sl->x0) && (x.x <= sl->x1) && (x.y >= sl->y0) && (x.y <= sl->y1)) {
 						/* ベッドの内部 (通路にいる測定面は下の canopy_face_point で側面の光を受ける) */
+						if (inbed) continue;    /* 接するベッドの共有面に乗った点は 1 回だけ */
+						inbed = 1;
 						for (il = 0; il < nl; il++) E[il] += canopy_interior(p, js, il, x.z, nz.z);
 					}
 				}
@@ -415,6 +425,71 @@ static void warn_close_lamps(ppfd_t *p)
 	}
 }
 
+/*
+leafscatter のカラムは横に一様とみなすので、群落の一部だけが照らされていると
+(棚の影が落ちる、広い群落の端だけ明るい) 暗い側の側面からも平均の明るさで
+散乱光が出る (ベッドの横の面で最大 3.5 倍の実例)。群落の中ほどの高さで直接光を
+見て、4 つの辺ぎわの平均が全体の平均の 0.7〜1.4 倍を外れたら leafdiv を勧める。
+測定面が群落の高さにかかるときだけ標準エラーにも出す。
+*/
+static void warn_leaf_uniform(ppfd_t *p)
+{
+	enum {NG = 8};
+	double *E;
+	int j, it, sees = 0;
+	double worst = 1.0;
+
+	if (!p->canopy.on || !p->canopy.scatter) return;
+	E = (double *)xmalloc((size_t)p->nlam * sizeof(double));
+	for (j = 0; j < p->nslab; j++) {
+		const cslab_t *c = &p->slab[j];
+		double v[NG * NG], edge[4] = {0.0, 0.0, 0.0, 0.0}, sum = 0.0;
+		int ix, iy, k;
+		if ((c->lai <= 0.0) || (c->k0 <= 0.0)) continue;
+		for (iy = 0; iy < NG; iy++) {
+			for (ix = 0; ix < NG; ix++) {
+				/* 有理数の格子から少しずらす (影の縁に乗らないように) */
+				const vec3_t x = v_make(c->x0 + (((ix + 0.4871) / NG) * (c->x1 - c->x0)),
+				                        c->y0 + (((iy + 0.5113) / NG) * (c->y1 - c->y0)), 0.5 * (c->ztop + c->zbot));
+				double q;
+				memset(E, 0, (size_t)p->nlam * sizeof(double));
+				direct_point(p, x, v_make(0.0, 0.0, 1.0), E);
+				q = calc_ppfd(p, E);
+				v[(iy * NG) + ix] = q;
+				sum += q / (NG * NG);
+			}
+		}
+		if (sum <= 0.0) continue;
+		for (k = 0; k < NG; k++) {
+			edge[0] += v[k * NG] / NG;
+			edge[1] += v[(k * NG) + NG - 1] / NG;
+			edge[2] += v[k] / NG;
+			edge[3] += v[((NG - 1) * NG) + k] / NG;
+		}
+		for (k = 0; k < 4; k++) {
+			const double r = edge[k] / sum;
+			if (fabs(r - 1.0) > fabs(worst - 1.0)) worst = r;
+		}
+		for (it = 0; it < p->ntarget; it++) {
+			const target_t *t = &p->target[it];
+			const double z0 = t->sensor ? t->org.z : t->z;
+			const double zu = t->sensor ? t->eu.z : 0.0, zv = t->sensor ? t->ev.z : 0.0;
+			const double lo = z0 + ((zu < 0.0) ? zu : 0.0) + ((zv < 0.0) ? zv : 0.0);
+			const double hi = z0 + ((zu > 0.0) ? zu : 0.0) + ((zv > 0.0) ? zv : 0.0);
+			if ((hi > c->zbot) && (lo < c->ztop)) sees = 1;
+		}
+	}
+	free(E);
+	if ((worst >= 0.7) && (worst <= 1.4)) return;
+	plog(p, "* WARNING : leafscatter : the direct light at a canopy edge is %.2f x the canopy average, but the "
+		"scattered light is treated as uniform across %s (use leafdiv = 4 4 or more)\n",
+		worst, ((p->canopy.ndivx * p->canopy.ndivy) > 1) ? "each division" : "the canopy");
+	if (sees) {
+		fprintf(stderr, "*** warning : leafscatter : the canopy is lit unevenly (edge / average = %.2f); "
+			"values inside and beside it are not resolved (use leafdiv = 4 4 or more)\n", worst);
+	}
+}
+
 void solve(ppfd_t *p)
 {
 	double t0;
@@ -436,6 +511,7 @@ void solve(ppfd_t *p)
 	setup_patch(p);
 	setup_target(p);
 	warn_close_lamps(p);
+	warn_leaf_uniform(p);
 	{
 		int f, i, nwall = 0, uniform = 1;
 		for (i = 0; i < p->npatch; i++) {

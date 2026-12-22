@@ -965,7 +965,17 @@ double canopy_path(const ppfd_t *p, vec3_t a, vec3_t b)
 		double t0, t1, lo, hi;
 
 		if (!c->full) {
-			sum += c->w * box_path(p, c, a, b, d, len);
+			if (c->gn > 1) {
+				/* leafdiv で割ったベッドの組 : 葉は同じなので割る前の箱で測る */
+				cslab_t g = *c;
+				g.x0 = c->gx0; g.x1 = c->gx1;
+				g.y0 = c->gy0; g.y1 = c->gy1;
+				sum += c->w * box_path(p, &g, a, b, d, len);
+				j += c->gn - 1;
+			}
+			else {
+				sum += c->w * box_path(p, c, a, b, d, len);
+			}
 			continue;
 		}
 		if (horiz) {

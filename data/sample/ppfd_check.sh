@@ -1605,7 +1605,7 @@ else
 	status=1
 fi
 run sub16.ppfd
-chk "targetsub 16 == closed form" "$(sumrow t 5)" "$exact" 1.5e-2
+chk "targetsub 16 == closed form" "$(sumrow t 5)" "$exact" 5e-3
 chk "targetsub: sensor == target" "$(sumrow s 5)" "$(sumrow t 5)" 1e-5
 if grep -q 'WARNING : target' "$WORK/ppfd.log"; then
 	echo "targetsub: no warning when averaged -> NG" >&2
@@ -1666,6 +1666,55 @@ for v in bedside bedpart; do
 	else chkabs "$v: nothing behind the partition" "$(sumrow side 5)" 0; fi
 	chkabs "$v: closure" "$(logval 'closure error')" 1e-5
 done
+
+echo "== (ar) unevenly lit canopy (leafdiv : lateral columns with diffusion) =="
+# 対称な光源なら 2 x 2 に割った 4 本のカラムは同じ解 = 断面全体の 1 枚 (横の拡散は 0)
+run bedscat.ppfd
+for t in above mid below; do cp "$WORK/ppfd_map_$t.csv" "$WORK/map_ld$t.csv"; done
+sed 's/^leafscatter .*/&\nleafdiv = 2 2/' "$SRC/bedscat.ppfd" > "$WORK/leafdiv22.ppfd"
+run leafdiv22.ppfd
+for t in above mid below; do
+	chkabs "leafdiv: 2x2 == one column ($t)" "$(maxdiff map_ld$t.csv ppfd_map_$t.csv)" 1e-6
+done
+# 広いベッドの左の方だけを照らす。横に一様とみなすと、暗い右の側面からも平均の明るさで
+# 散乱光が出る (測定面 side が 2 倍)。割って書いたベッド = leafdiv
+cat > "$WORK/uneven.ppfd" <<EOT
+OpenPPFD 1 0
+wavelength = 540 570 15
+chamber    = 1.9 1.0 1.0
+patchdiv   = 8 8
+spectrum = g mono 555
+material = black gray 0
+material = leaf  gray 0.45 0.4
+wall = all black
+led = 0.8 0.4 0.95 1 g beam 2
+canopy = 0.56 0.41 3.7 0.5 leaf 0 1.79 0.03 0.78
+leafscatter = on
+target = up 0.7 12 10
+sensor = side 1.83 0.03 0.42 1.83 0.03 0.56 1.83 0.78 0.42 8 8
+end
+EOT
+sed 's/^leafscatter .*/montecarlo = 6000000 3/' "$WORK/uneven.ppfd" > "$WORK/unevenmc.ppfd"
+run unevenmc.ppfd
+mcs=$(sumrow side 5)
+(cd "$WORK" && "$OPPFD" uneven.ppfd > /dev/null 2> uneven.err)
+if grep -q 'lit unevenly' "$WORK/uneven.err"; then
+	echo "leafdiv: uneven light warned -> OK"
+else
+	echo "leafdiv: uneven light warned -> NG" >&2
+	status=1
+fi
+sed 's/^leafscatter .*/&\nleafdiv = 8 4/' "$WORK/uneven.ppfd" > "$WORK/uneven84.ppfd"
+run uneven84.ppfd
+chk "leafdiv: dark side == mc" "$(sumrow side 5)" "$mcs" 6e-2
+chkabs "leafdiv: closure" "$(logval 'closure error')" 1e-5
+awk '/^canopy/ {for (i = 0; i < 2; i++) printf "canopy = 0.56 0.41 3.7 0.5 leaf %.4f %.4f 0.03 0.78\n", 0.895 * i, 0.895 * (i + 1); next} {print}' \
+	"$WORK/uneven.ppfd" > "$WORK/unevenb.ppfd"
+run unevenb.ppfd
+cp "$WORK/ppfd_map_side.csv" "$WORK/map_ldside.csv"
+sed 's/^leafscatter .*/&\nleafdiv = 2 1/' "$WORK/uneven.ppfd" > "$WORK/uneven21.ppfd"
+run uneven21.ppfd
+chkabs "leafdiv: 2x1 == two beds" "$(maxdiff map_ldside.csv ppfd_map_side.csv)" 1e-6
 
 echo
 if [ "$status" -ne 0 ]; then
