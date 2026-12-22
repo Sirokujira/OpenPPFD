@@ -58,8 +58,9 @@ R は因子 ω を、A は因子 (1-ω) を構造的に持つので、ω = 0 で
 ■ 1 次元近似の限界 (README にも明記)
 拡散場は水平一様な 1 本のカラムとして解く。群落自体が水平一様
 (canopy キーは x-y の広がりを持たない) で、散乱光は空間的に滑らかな
-補正項なのでこの近似は妥当だが、群落の高さ範囲に埋没した側壁パッチとの
-横方向のやりとりは表現できない。埋没パッチの枚数と面積比はログに出す。
+補正項なのでこの近似は妥当。横方向は、群落の高さ範囲にある側壁へ当たる分
+だけをカラムの平均の流束で数える (canopy_sides)。通路に面したベッドの側面
+から出る光は表現しない。
 */
 
 #include "ppfd.h"
@@ -230,7 +231,7 @@ int canopy_selftest(void)
 		/* 対称な湧き出し (8 層) */
 		q.canopy.nlayer = 8;
 		for (m = 0; m < 8; m++) Q[m] = 1.0 + (0.3 * ((m < 4) ? m : (7 - m)));
-		canopy_column(&q, 0, 0.6, Q, 0.0, 0.0, fdn, fup, &et, &eb, &ab);
+		canopy_column(&q, 0, 0.6, Q, 0.0, 0.0, fdn, fup, &et, &eb, &ab, NULL);
 		bad += st_chk("column : symmetric source -> top = bottom", et, eb, 1e-13);
 
 		/* 完全反射の下端 (4 層) = 鏡映した 8 層のカラム (厚さも 2 倍) */
@@ -238,14 +239,29 @@ int canopy_selftest(void)
 		sl[0].ztop = 0.5;
 		rb[0] = 1.0;
 		for (m = 0; m < 4; m++) Q[m] = 1.0 + (0.5 * m);
-		canopy_column(&q, 0, 0.6, Q, 0.0, 0.0, fdn, fup, &et, &eb, &ab);
+		canopy_column(&q, 0, 0.6, Q, 0.0, 0.0, fdn, fup, &et, &eb, &ab, NULL);
 		q.canopy.nlayer = 8;
 		sl[0].ztop = 1.0;
 		rb[0] = 0.0;
 		for (m = 0; m < 4; m++) Q[7 - m] = Q[m];
-		canopy_column(&q, 0, 0.6, Q, 0.0, 0.0, fdn, fup, &et2, &eb2, &ab2);
+		canopy_column(&q, 0, 0.6, Q, 0.0, 0.0, fdn, fup, &et2, &eb2, &ab2, NULL);
 		bad += st_chk("column : mirror boundary == doubled (top)", et, et2, 1e-13);
 		bad += st_chk("column : mirror boundary == doubled (abs)", 2.0 * ab, ab2, 1e-12);
+
+		/* 側壁へ逃げる分 : 湧き出し = 上下の流出 + 葉の吸収 + 側壁 */
+		{
+			double side[16], qs = 0.0, ss = 0.0;
+			sl[0].gside = 0.8;
+			canopy_column(&q, 0, 0.6, Q, 0.0, 0.0, fdn, fup, &et, &eb, &ab, side);
+			for (m = 0; m < 8; m++) {
+				qs += Q[m];
+				ss += side[m];
+			}
+			bad += st_chk("column : top + bottom + leaves + sides = source", et + eb + ab + ss, qs, 1e-12);
+			canopy_column(&q, 0, 1.0, Q, 0.0, 0.0, fdn, fup, &et, &eb, &ab, side);
+			for (m = 0, ss = 0.0; m < 8; m++) ss += side[m];
+			bad += st_chk("column : white leaves, all to top/bottom/sides", et + eb + ss, qs, 1e-12);
+		}
 	}
 
 	printf("%s (%d failures)\n", bad ? "*** canopy self test FAILED" : "canopy self test passed", bad);
@@ -521,6 +537,8 @@ static void canopy_plane(const ppfd_t *p, int j, int istop, vec3_t *poly)
 	poly[3] = v_make(sl->x0, sl->y1, z);
 }
 
+static void canopy_sides(ppfd_t *p);
+
 /* スラブの床面積 (栽培ベッドならベッドの範囲) */
 static double slab_area(const cslab_t *sl)
 {
@@ -702,6 +720,7 @@ void canopy_setup(ppfd_t *p)
 	p->cbtop = (double *)xcalloc((size_t)nsl * p->nlam, sizeof(double));
 	p->cbbot = (double *)xcalloc((size_t)nsl * p->nlam, sizeof(double));
 	p->cabs  = (double *)xcalloc((size_t)p->nlam, sizeof(double));
+	canopy_sides(p);
 	p->cnorm_up = (double *)xcalloc((size_t)nsl, sizeof(double));
 	p->cnorm_dn = (double *)xcalloc((size_t)nsl, sizeof(double));
 	p->crtop = (double *)xcalloc((size_t)nsl, sizeof(double));
@@ -1012,6 +1031,61 @@ void canopy_setup(ppfd_t *p)
 	(void)m;
 }
 
+/* 区間 [a0, a1] と [b0, b1] の重なりの長さ */
+static double overlap(double a0, double a1, double b0, double b1)
+{
+	const double lo = (a0 > b0) ? a0 : b0, hi = (a1 < b1) ? a1 : b1;
+	return (hi > lo) ? (hi - lo) : 0.0;
+}
+
+/*
+群落の側面に接する側壁のパッチを層ごとに拾う。csfr[i][g] はパッチ i の面積の
+うち層 g の側面に接する割合、gside は接する側壁の長さ (鏡面の分 ρs は光を
+返すので除く) / (2 床面積)。ベッドは側面がチャンバの側壁に乗っている辺だけを
+数える (通路に面した側面から出る光は表現しない)。
+*/
+static void canopy_sides(ppfd_t *p)
+{
+	const int nl = p->canopy.nlayer;
+	const double eps = 1e-9 * (p->Lx + p->Ly + p->Lz);
+	int i, js, m, v;
+
+	p->csfr = (double *)xcalloc((size_t)p->npatch * p->cnl, sizeof(double));
+	p->cside = (double *)xcalloc((size_t)p->cnl * p->nlam, sizeof(double));
+	for (js = 0; js < p->nslab; js++) {
+		cslab_t *sl = &p->slab[js];
+		const double h = (sl->ztop - sl->zbot) / nl;
+		double s = 0.0;                        /* 接する側壁の面積 */
+		for (i = 0; i < p->npatch; i++) {
+			const patch_t *q = &p->patch[i];
+			vec3_t lo = q->p[0], hi = q->p[0];
+			double w;
+			if ((q->iface > 3) || p->pcov[i]) continue;      /* 0..3 = xmin xmax ymin ymax */
+			for (v = 1; v < 4; v++) {
+				if (q->p[v].x < lo.x) lo.x = q->p[v].x;
+				if (q->p[v].y < lo.y) lo.y = q->p[v].y;
+				if (q->p[v].z < lo.z) lo.z = q->p[v].z;
+				if (q->p[v].x > hi.x) hi.x = q->p[v].x;
+				if (q->p[v].y > hi.y) hi.y = q->p[v].y;
+				if (q->p[v].z > hi.z) hi.z = q->p[v].z;
+			}
+			if (sl->full) w = (q->iface < 2) ? (hi.y - lo.y) : (hi.x - lo.x);
+			else if (q->iface == 0) w = (sl->x0 <= eps) ? overlap(lo.y, hi.y, sl->y0, sl->y1) : 0.0;
+			else if (q->iface == 1) w = (sl->x1 >= p->Lx - eps) ? overlap(lo.y, hi.y, sl->y0, sl->y1) : 0.0;
+			else if (q->iface == 2) w = (sl->y0 <= eps) ? overlap(lo.x, hi.x, sl->x0, sl->x1) : 0.0;
+			else w = (sl->y1 >= p->Ly - eps) ? overlap(lo.x, hi.x, sl->x0, sl->x1) : 0.0;
+			if (w <= 0.0) continue;
+			for (m = 0; m < nl; m++) {
+				const double z1 = sl->ztop - (m * h);
+				const double ov = overlap(lo.z, hi.z, z1 - h, z1);
+				p->csfr[((size_t)i * p->cnl) + (js * nl) + m] = (w * ov) / q->area;
+				s += w * ov * (1.0 - p->mat[q->imat].rhos);
+			}
+		}
+		sl->gside = s / (2.0 * (sl->ztop - sl->zbot) * slab_area(sl));
+	}
+}
+
 /*
 波長ビン il について、壁の放射発散度 B[] から群落の拡散場を解き、
 上面 / 下面から出る流束と層界面の流束を更新する。
@@ -1025,6 +1099,7 @@ void canopy_field(ppfd_t *p, int il, const double *B, double *aout, double *sout
 	const int nl = c->nlayer;
 	double *Q = (double *)xcalloc((size_t)nl, sizeof(double));
 	double *eprev = (double *)xcalloc((size_t)(2 * p->nslab), sizeof(double));
+	double *side = (double *)xcalloc((size_t)nl, sizeof(double));
 	double  atot = 0.0, stot = 0.0;
 	int     i, m, js;
 
@@ -1057,7 +1132,17 @@ void canopy_field(ppfd_t *p, int il, const double *B, double *aout, double *sout
 			const int ju = p->cnup[js], jd = p->cndn[js];
 			const double din = (ju >= 0) ? (p->cxdn[ju] * eprev[(2 * ju) + 1]) : 0.0;
 			const double uin = (jd >= 0) ? (p->cxup[jd] * eprev[2 * jd]) : 0.0;
-			canopy_column(p, js, omega, Q, din, uin, fdn, fup, &etop, &ebot, &adiff);
+			canopy_column(p, js, omega, Q, din, uin, fdn, fup, &etop, &ebot, &adiff, side);
+		}
+
+		if (p->slab[js].gside > 0.0) {
+			/* 層の損失 [W/床 m²] を側壁の放射照度へ : 接する側壁の面積 = 2 gside h × 床面積 */
+			const double h = (p->slab[js].ztop - p->slab[js].zbot) / nl;
+			for (m = 0; m < nl; m++) {
+				const size_t g = ((size_t)js * nl) + m;
+				p->cside[(g * p->nlam) + il] = side[m] / (2.0 * p->slab[js].gside * h);
+				stot += side[m] * ac;
+			}
 		}
 
 		p->cbtop[((size_t)js * p->nlam) + il] = etop;
@@ -1071,6 +1156,7 @@ void canopy_field(ppfd_t *p, int il, const double *B, double *aout, double *sout
 	*aout = atot;
 	*sout = stot;
 
+	free(side);
 	free(eprev);
 	free(Q);
 }
@@ -1123,7 +1209,7 @@ double canopy_interior(const ppfd_t *p, int js, int il, double z, double nz)
 R < 1 なので 1 - R R_b > 0 が保証される。
 */
 void canopy_column(const ppfd_t *p, int js, double omega, const double *Q, double din, double uin,
-                   double *fdn, double *fup, double *etop, double *ebot, double *aabs)
+                   double *fdn, double *fup, double *etop, double *ebot, double *aabs, double *side)
 {
 	const canopy_t *c = &p->canopy;
 	const cslab_t *sl = &p->slab[js];
@@ -1137,13 +1223,33 @@ void canopy_column(const ppfd_t *p, int js, double omega, const double *Q, doubl
 	(canopy_interior) も同じ仮定。以前は係数 1 で、散乱光が群落を抜けすぎて
 	いた (光子追跡に対し群落の下が LAI 3 で +13%、LAI 5・ω 0.5 で +79%)。
 	*/
-	const double t = CANOPY_DIFFUSIVITY * sl->k0 * sl->a * h;
+	const double kd = CANOPY_DIFFUSIVITY * sl->k0 * sl->a;
+	/*
+	側壁へ逃げる分 : 半球で一様な放射輝度なら鉛直面の放射照度は F/2
+	(canopy_interior の nz = 0) なので、各向きの流束は 1 m あたり
+	gside = (側壁の長さ)/(2 床面積) の割合で側壁に当たる。葉の遮断と同じ形の
+	減衰なので、全体の減衰 kd + gside と、そのうち散乱される割合
+	ω kd / (kd + gside) で同じ層カーネルを使える。鏡面の側壁は光を返すので
+	含めない (gside = 0 なら従来と同じ計算)。
+
+	散乱光は壁際で薄くなるので、カラムの平均の流束で数えると厚い群落で
+	引きすぎる (LAI 5・ω 0.9・黒い壁で群落の下 -23%)。幅 2a の板の横方向の
+	拡散 (D = 1/(3k)) の最低次の固有値 D (π/2a)² との内挿で
+	    gs = gside / (1 + (3/π²) ω k a),   a = 床面積 / 側壁の長さ = 1/(2 gside)
+	とする (散乱しない ω = 0 では放射輝度は一様なので減らない)。LAI 1〜5、
+	ω 0.18〜0.85、幅 0.8〜3 m の 72 条件の光子追跡で、群落の下の二乗平均誤差が
+	10.4% (側壁を数えない) -> 3.7%。
+	*/
+	const double gs = (sl->gside > 0.0)
+		? (sl->gside / (1.0 + ((CANOPY_SIDEDEPL * omega * sl->k0 * sl->a) / (2.0 * sl->gside)))) : 0.0;
+	const double t = (gs > 0.0) ? ((kd + gs) * h) : (kd * h);
+	const double om = (gs > 0.0) ? ((omega * kd) / (kd + gs)) : omega;
 	double R, T, A, E;
 	double *Rb = (double *)xmalloc((size_t)(n + 1) * sizeof(double));
 	double *Sb = (double *)xmalloc((size_t)(n + 1) * sizeof(double));
 	int    m;
 
-	canopy_kernel(omega, t, &R, &T, &A, &E);
+	canopy_kernel(om, t, &R, &T, &A, &E);
 
 	/* 下面より下 : 鏡面の床で戻る分だけ反射する (無ければ 0) */
 	Rb[n] = p->crbot[js];
@@ -1199,7 +1305,20 @@ void canopy_column(const ppfd_t *p, int js, double omega, const double *Q, doubl
 		double qsum = 0.0;
 		for (m = 0; m < n; m++) qsum += Q[m];
 		/* 出たもの = 正味 (境界で戻った分は差し引く) */
-		*aabs = (omega >= 1.0) ? 0.0 : (qsum - (*etop - fdn[0]) - (*ebot - fup[n]));
+		*aabs = (om >= 1.0) ? 0.0 : (qsum - (*etop - fdn[0]) - (*ebot - fup[n]));
+		if (*aabs < 0.0) *aabs = 0.0;
+	}
+
+	/* 層で失われた分を、葉の吸収 kd (1-ω) と側壁 gside の比で分ける */
+	if ((gs > 0.0) && (side != NULL)) {
+		const double q = gs / (gs + (kd * ((omega < 1.0) ? (1.0 - omega) : 0.0)));
+		double ssum = 0.0;
+		for (m = 0; m < n; m++) {
+			const double loss = Q[m] + (fdn[m] - fdn[m + 1]) + (fup[m + 1] - fup[m]);
+			side[m] = (loss > 0.0) ? (q * loss) : 0.0;
+			ssum += side[m];
+		}
+		*aabs = (omega >= 1.0) ? 0.0 : (*aabs - ssum);
 		if (*aabs < 0.0) *aabs = 0.0;
 	}
 

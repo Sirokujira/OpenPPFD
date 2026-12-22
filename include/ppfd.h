@@ -97,6 +97,7 @@ zmax→xmax は同じ点)。鏡映群は軸ごとの無限二面体群の直積�
    (formfactor.c の説明を参照)。標本数の上限は 4x4 x 4x4。 */
 #define PLEN_N         3
 #define CANOPY_MAXSAMP 256
+#define CANOPY_SIDEDEPL 0.3         /* 側壁際の減光の係数 (拡散理論 3/π² = 0.304。canopy_column) */
 #define CANOPY_DIFFUSIVITY 2.0      /* 二流の拡散光の消散係数 / ビームの消散係数 (半球で一様な放射輝度) */
 
 #define MAXSPECT 512                /* 変換数の上限 (超えたらログに出して打ち切る) */
@@ -202,6 +203,7 @@ typedef struct {
 	int     tier;                   /* 段の番号 (同じ高さ範囲に並ぶベッドは同じ段。上から 0) */
 	int     resttop, restbot;       /* 1 : 上面 / 下面が面 (床・天井・棚板・板) に乗っていて、
 	                                   向かい合う同一平面のパッチが面を覆う (leafscatter 用) */
+	double  gside;                  /* 側壁へ逃げる散乱光の減衰率 [1/m] (接する側壁の長さ / 2 / 床面積、二流) */
 } cslab_t;
 
 /* ---- 群落 (Beer-Lambert 減衰スラブ + 衝突源二流散乱) ----------------
@@ -292,6 +294,8 @@ typedef struct {
 	double   *cffdn;                /* [nslab*npatch] 同 下面 */
 	double   *cfdn, *cfup;          /* [nslab*nlam*(nlayer+1)] 層界面の下向き/上向き拡散流束 */
 	double   *cbtop, *cbbot;        /* [nslab*nlam] 上面/下面から出る拡散流束 [W/m²] */
+	double   *csfr;                 /* [npatch*cnl] 側壁パッチの面積のうち層 g の側面に接する割合 */
+	double   *cside;                /* [cnl*nlam] 層 g が側壁へ当てる拡散放射照度 [W/m²] */
 	double   *cabs;                 /* [nlam] 拡散場が群落内で吸収した放射束 [W] */
 	double    carea;                /* 群落の水平断面積 [m²] */
 	double   *cnorm_up, *cnorm_dn;  /* [nslab] 正規化前の Σ A_i F_i / A_c (1 が理想) */
@@ -418,7 +422,7 @@ double  canopy_deposit(const ppfd_t *, vec3_t, vec3_t, double, double *, double 
 double  plen_trans(const float *, double);
 double  canopy_plane_ff_point(const ppfd_t *, vec3_t, vec3_t, const vec3_t *, const int *);
 void    canopy_column(const ppfd_t *, int, double, const double *, double, double,
-                      double *, double *, double *, double *, double *);
+                      double *, double *, double *, double *, double *, double *);
 
 /* geometry.c */
 void    setup_patch(ppfd_t *);

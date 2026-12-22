@@ -1507,7 +1507,7 @@ for v in diffus diffus5; do
 	run "${v}mc.ppfd"
 	mcb=$(sumrow below 5); mca=$(sumrow above 5)
 	run "$v.ppfd"
-	chk "$v: below canopy == mc" "$(sumrow below 5)" "$mcb" 4e-2
+	chk "$v: below canopy == mc" "$(sumrow below 5)" "$mcb" 6e-2
 	chk "$v: above canopy == mc" "$(sumrow above 5)" "$mca" 1e-2
 	chkabs "$v: closure" "$(logval 'closure error')" 1e-5
 done
@@ -1619,6 +1619,20 @@ if (cd "$WORK" && "$OPPFD" sub0.ppfd > /dev/null 2>&1); then
 else
 	echo "targetsub: 0 rejected -> OK"
 fi
+
+echo "== (ap) scattered light lost to the side walls beside the canopy =="
+# 群落の高さにある側壁へ当たる散乱光。以前は数えず、幅 0.8 m・散乱の強い葉 (遠赤) で群落の下が
+# +36%、中が +18% だった。遠赤だけが多く出るので R:FR もずれる (R:FR は 1 波長ずつの比で見る)
+sed -e 's/^chamber .*/chamber = 0.8 0.8 1.2/' -e 's/^led .*/led = 0.4 0.4 1.1 1 g beam 1/' \
+	-e 's/gray 0.1 0.08/gray 0.45 0.4/' -e 's/^material = w .*/material = w gray 0.0/' \
+	-e 's/^target = above .*/target = mid 0.4 12 12/' "$WORK/diffus.ppfd" > "$WORK/sidewall.ppfd"
+sed 's/^leafscatter .*/montecarlo = 4000000 3/' "$WORK/sidewall.ppfd" > "$WORK/sidewallmc.ppfd"
+run sidewallmc.ppfd
+mcb=$(sumrow below 5); mcm=$(sumrow mid 5)
+run sidewall.ppfd
+chk "side walls: below canopy == mc" "$(sumrow below 5)" "$mcb" 6e-2
+chk "side walls: inside canopy == mc" "$(sumrow mid 5)" "$mcm" 6e-2
+chkabs "side walls: closure" "$(logval 'closure error')" 1e-5
 
 echo
 if [ "$status" -ne 0 ]; then

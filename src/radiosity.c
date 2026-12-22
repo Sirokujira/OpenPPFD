@@ -16,6 +16,19 @@ Gauss 則に縮めたもの。formfactor.c の canopy_plen を参照)。ρ_i < 1
 
 #include "ppfd.h"
 
+/* 群落の側面から側壁パッチ i へ当たる散乱光 [W/m²] */
+static double canopy_side_irr(const ppfd_t *p, int i, int il)
+{
+	const double *f = &p->csfr[(size_t)i * p->cnl];
+	double g = 0.0;
+	int    m;
+
+	for (m = 0; m < p->cnl; m++) {
+		if (f[m] > 0.0) g += f[m] * p->cside[((size_t)m * p->nlam) + il];
+	}
+	return g;
+}
+
 void solve_radiosity(ppfd_t *p)
 {
 	const int n = p->npatch;
@@ -164,6 +177,7 @@ void solve_radiosity(ppfd_t *p)
 						const size_t kl = ((size_t)js * nl) + il;
 						g += (p->cffup[ks] * p->cbtop[kl]) + (p->cffdn[ks] * p->cbbot[kl]);
 					}
+					g += canopy_side_irr(p, i, il);
 				}
 				Bnew[i] = p->mat[p->patch[i].imat].rho[il] * g;
 			}
@@ -230,6 +244,7 @@ void solve_radiosity(ppfd_t *p)
 					const size_t kl = ((size_t)js * nl) + il;
 					g += (p->cffup[ks] * p->cbtop[kl]) + (p->cffdn[ks] * p->cbbot[kl]);
 				}
+				g += canopy_side_irr(p, i, il);
 			}
 			p->Einc[((size_t)i * nl) + il] = g;
 			p->B[((size_t)i * nl) + il] = p->mat[p->patch[i].imat].rho[il] * g;
