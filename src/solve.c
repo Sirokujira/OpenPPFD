@@ -19,6 +19,79 @@ solve.c
 #include "ppfd.h"
 
 /* 測定面の各セルで直接光 + 壁からの間接光を合成する */
+/* マスの辺の上の k 番目の点 (0..1)。中心について対称で、影の縁がちょうど乗らない
+   よう有理数の格子から少しずらす (n が奇数なら真ん中は 0.5) */
+static double sub_pos(int k, int n)
+{
+	const double o = 0.5 + ((1.4142135623730951 - 1.0) / 40.0);
+
+	if ((2 * k) + 1 == n) return 0.5;
+	if (2 * k < n) return (k + o) / n;
+	return 1.0 - (((n - 1 - k) + o) / n);
+}
+
+/*
+マス (ix, iy) の中の ns x ns 点で平均した直接光を E へ入れる (加算ではなく上書き)。
+影の縁や配光の縁がマスの途中を通ると、中心 1 点ではマス全体が明るいか暗いかの
+どちらかになる。間接光は滑らかなので中心の値のままでよい。
+*/
+static void direct_cell(const ppfd_t *p, const target_t *t, int ix, int iy, int ns, double *E)
+{
+	const vec3_t org = t->sensor ? t->org : v_make(t->x0, t->y0, t->z);
+	const vec3_t eu = t->sensor ? t->eu : v_make(t->x1 - t->x0, 0.0, 0.0);
+	const vec3_t ev = t->sensor ? t->ev : v_make(0.0, t->y1 - t->y0, 0.0);
+	int iu, iv, il;
+
+	for (il = 0; il < p->nlam; il++) E[il] = 0.0;
+	for (iv = 0; iv < ns; iv++) {
+		for (iu = 0; iu < ns; iu++) {
+			direct_point(p, v_add(org, v_add(v_scale(eu, (ix + sub_pos(iu, ns)) / t->nx),
+			                                 v_scale(ev, (iy + sub_pos(iv, ns)) / t->ny))), t->n, E);
+		}
+	}
+	for (il = 0; il < p->nlam; il++) E[il] /= (double)(ns * ns);
+}
+
+/*
+中心 1 点で足りるか : マスの中で平均した直接光との差が、面の平均 PPFD の 1% を
+超えるなら知らせる (値は変えない)。
+*/
+static void warn_cell_average(ppfd_t *p, const target_t *t, const double *dq)
+{
+	const int ncell = t->nx * t->ny;
+	double s = 0.0, d = 0.0;
+	int    ic;
+
+	for (ic = 0; ic < ncell; ic++) {
+		s += calc_ppfd(p, &t->E[(size_t)ic * p->nlam]);
+		d += dq[ic];
+	}
+	if ((s <= 0.0) || (fabs(d) <= (0.01 * s))) return;
+	plog(p, "* WARNING : target \"%s\" : shadow or beam edges cross the cells; averaging the direct light inside "
+		"each cell changes the average PPFD by %+.1f %% (use targetsub = 8 or more cells)\n", t->name, 100.0 * d / s);
+	fprintf(stderr, "*** warning : target \"%s\" : the average PPFD is off by about %.1f %% because shadow or beam edges "
+		"cross the cells (try targetsub = 8 or more cells)\n", t->name, fabs(100.0 * d / s));
+}
+
+/*
+中心 1 点で足りるかを調べる点の数 (1 辺)。不連続な縁を作るもの (遮蔽物、範囲を
+限った群落、実測配光) があれば 4、無ければ直接光は滑らかなので 2 で足りる
+(光源の多い棚で 4 x 4 にすると計算時間が 2 倍になる)。
+*/
+static int subcheck(const ppfd_t *p)
+{
+	int i;
+
+	if (occ_any(p)) return 4;
+	for (i = 0; i < p->nslab; i++) {
+		if (!p->slab[i].full) return 4;
+	}
+	for (i = 0; i < p->nemit; i++) {
+		if (p->emit[i].idist >= 0) return 4;
+	}
+	return 2;
+}
+
 static void gather_target(ppfd_t *p)
 {
 	const int n = p->npatch;
@@ -26,6 +99,7 @@ static void gather_target(ppfd_t *p)
 	double *kext = (double *)xcalloc((size_t)nl, sizeof(double));
 	strans_t *str = (strans_t *)xmalloc((size_t)MAXSPECT * sizeof(strans_t));
 	const int nstr = spec_transforms(p, str, MAXSPECT);
+	const int nchk = subcheck(p);
 	int     it, i;
 
 	if (p->canopy.on) {
@@ -37,6 +111,7 @@ static void gather_target(ppfd_t *p)
 		const double dx = (t->x1 - t->x0) / t->nx;
 		const double dy = (t->y1 - t->y0) / t->ny;
 		const int ncell = t->nx * t->ny;
+		double *dq = (p->targetsub > 1) ? NULL : (double *)xcalloc((size_t)ncell, sizeof(double));
 		int ic;
 
 #ifdef _OPENMP
@@ -58,7 +133,16 @@ static void gather_target(ppfd_t *p)
 			float  pl[PLEN_N];
 			int ip, il, i2;
 
-			direct_point(p, x, nz, E);
+			if (p->targetsub > 1) {
+				direct_cell(p, t, ix, iy, p->targetsub, E);
+			}
+			else {
+				double *Es = (double *)xmalloc((size_t)nl * sizeof(double));
+				direct_point(p, x, nz, E);
+				direct_cell(p, t, ix, iy, nchk, Es);
+				dq[ic] = calc_ppfd(p, Es) - calc_ppfd(p, E);
+				free(Es);
+			}
 
 			if (p->canopy.on && p->canopy.scatter) {
 				/*
@@ -188,6 +272,14 @@ static void gather_target(ppfd_t *p)
 				}
 			}
 		}
+		if (dq != NULL) {
+			warn_cell_average(p, t, dq);
+			free(dq);
+		}
+		else {
+			plog(p, "target \"%s\" : direct light averaged over %d x %d points per cell\n",
+				t->name, p->targetsub, p->targetsub);
+		}
 	}
 
 	free(str);
@@ -282,7 +374,8 @@ static void warn_close_lamps(ppfd_t *p)
 		const vec3_t org = t->sensor ? t->org : v_make(t->x0, t->y0, t->z);
 		const vec3_t eu = t->sensor ? t->eu : v_make(t->x1 - t->x0, 0.0, 0.0);
 		const vec3_t ev = t->sensor ? t->ev : v_make(0.0, t->y1 - t->y0, 0.0);
-		const double hu = v_norm(eu) / t->nx, hv = v_norm(ev) / t->ny;
+		/* targetsub > 1 なら直接光を見る点の間隔はマスより細かい */
+		const double hu = v_norm(eu) / ((double)t->nx * p->targetsub), hv = v_norm(ev) / ((double)t->ny * p->targetsub);
 		const double h = (hu > hv) ? hu : hv;
 		const vec3_t a = v_cross(ev, t->n), b = v_cross(t->n, eu);
 		double dmin = 1e300;

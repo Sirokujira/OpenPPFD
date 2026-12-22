@@ -1568,6 +1568,58 @@ run boxvis.ppfd
 chkabs "box: closure" "$(logval 'closure error')" 1e-3
 chkabs "box: form factor row sums" "$(sed -n 's/.*row sum error = \([^,]*\),.*/\1/p' "$WORK/ppfd.log")" 1.2e-2
 
+echo "== (ao) shadow edges crossing the target cells (targetsub) =="
+# 中心 1 点だと影の縁がまたぐマスは全体が明か暗になる。targetsub はマスの中で直接光を平均する。
+# 黒い箱 + 点光源 + 板の床の平均は解析解がある : 全体の矩形の形態係数から影の矩形の分を引く
+# (Lambert の点光源なので cos^2 / (pi r^2) の積分)。誤差は点の間隔に比例する
+cat > "$WORK/sub1.ppfd" <<'EOT'
+OpenPPFD 1 0
+wavelength = 540 570 15
+chamber = 1 1 1
+patchdiv = 4 4
+spectrum = g mono 555
+material = k gray 0
+wall = all k
+led = 0.52 0.47 0.9 1 g beam 1
+occluder = plate 0.31 0.64 0.27 0.71 0.4 0.4 k
+target = t 0.05 6 6
+sensor = s 0 0 0.05 1 0 0.05 0 1 0.05 6 6
+end
+EOT
+sed 's/^patchdiv .*/&\ntargetsub = 64/' "$WORK/sub1.ppfd" > "$WORK/sub64.ppfd"
+sed 's/^patchdiv .*/&\ntargetsub = 16/' "$WORK/sub1.ppfd" > "$WORK/sub16.ppfd"
+sed 's/^patchdiv .*/&\ntargetsub = 0/' "$WORK/sub1.ppfd" > "$WORK/sub0.ppfd"
+exact=$(awk 'function at(x) {return atan2(x, 1)}
+function g(a, b,  p, q) {p = sqrt(a*a + h*h); q = sqrt(b*b + h*h); return (a/p*at(b/p) + b/q*at(a/q)) / (2*pi)}
+function f(x0, x1, y0, y1) {return g(x1-sx, y1-sy) - g(x0-sx, y1-sy) - g(x1-sx, y0-sy) + g(x0-sx, y0-sy)}
+BEGIN {pi = atan2(0, -1); h = 0.85; m = h / 0.5; sx = 0.52; sy = 0.47
+k = 555e-9 / (6.62607015e-34 * 299792458 * 6.02214076e23) * 1e6
+printf "%.9g", k * (f(0, 1, 0, 1) - f(sx + (0.31-sx)*m, sx + (0.64-sx)*m, sy + (0.27-sy)*m, sy + (0.71-sy)*m))}')
+run sub64.ppfd
+chk "targetsub 64 == closed form" "$(sumrow t 5)" "$exact" 5e-3
+run sub1.ppfd
+if grep -q 'WARNING : target "t" : shadow or beam edges' "$WORK/ppfd.log"; then
+	echo "targetsub: edge crossing warned -> OK"
+else
+	echo "targetsub: edge crossing warned -> NG" >&2
+	status=1
+fi
+run sub16.ppfd
+chk "targetsub 16 == closed form" "$(sumrow t 5)" "$exact" 1.5e-2
+chk "targetsub: sensor == target" "$(sumrow s 5)" "$(sumrow t 5)" 1e-5
+if grep -q 'WARNING : target' "$WORK/ppfd.log"; then
+	echo "targetsub: no warning when averaged -> NG" >&2
+	status=1
+else
+	echo "targetsub: no warning when averaged -> OK"
+fi
+if (cd "$WORK" && "$OPPFD" sub0.ppfd > /dev/null 2>&1); then
+	echo "targetsub: 0 rejected -> NG" >&2
+	status=1
+else
+	echo "targetsub: 0 rejected -> OK"
+fi
+
 echo
 if [ "$status" -ne 0 ]; then
 	echo "*** PPFD validation FAILED" >&2

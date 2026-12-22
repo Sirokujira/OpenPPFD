@@ -945,7 +945,7 @@ static int check_count(ppfd_t *p, const char *key, int ntok)
 {
 	static const struct { const char *key; int n1, n2; } tbl[] = {     /* "key =" の後の個数 */
 		{"wavelength", 3, 3}, {"actionspectrum", 2, 2}, {"chamber", 3, 3}, {"patchdiv", 2, 2},
-		{"photoperiod", 1, 1}, {"solver", 1, 2}, {"quadrature", 1, 1}, {"specbounce", 1, 1},
+		{"photoperiod", 1, 1}, {"solver", 1, 2}, {"quadrature", 1, 1}, {"targetsub", 1, 1}, {"specbounce", 1, 1},
 		{"montecarlo", 1, 2}, {"leafscatter", 1, 1}, {"leaflayers", 1, 1}, {"band", 3, 3},
 		{"wall", 2, 5}, {"occluder", 8, 11}, {"panel", 11, 14}, {"canopy", 5, 9},
 		{"target", 4, 8}, {"sensor", 12, 12}
@@ -968,7 +968,7 @@ static int check_count(ppfd_t *p, const char *key, int ntok)
 static void warn_unknown_key(ppfd_t *p, const char *key, int line)
 {
 	static const char *known[] = {
-		"title", "wavelength", "chamber", "patchdiv", "photoperiod", "solver", "quadrature",
+		"title", "wavelength", "chamber", "patchdiv", "photoperiod", "solver", "quadrature", "targetsub",
 		"specbounce", "actionspectrum", "montecarlo", "material", "spectrum", "led", "array",
 		"wall", "occluder", "panel", "cylinder", "canopy", "leafscatter", "leaflayers",
 		"target", "sensor", "band"
@@ -1013,6 +1013,7 @@ int input_data(FILE *fp, ppfd_t *p)
 	p->converg = 1e-6;
 	p->canopy.k0 = 0.5;
 	p->canopy.nlayer = 8;
+	p->targetsub = 1;
 	p->mc_seed = 1;
 	p->specbounce = 2;
 
@@ -1616,6 +1617,10 @@ int input_data(FILE *fp, ppfd_t *p)
 				fprintf(stderr, "*** warning : specbounce %d -> 64\n", p->specbounce);
 				p->specbounce = 64;
 			}
+		}
+		else if (!strcmp(token[0], "targetsub")) {
+			p->targetsub = numi(p, token[2]);
+			if ((p->targetsub < 1) || (p->targetsub > 64)) input_bad(p, "targetsub outside 1..64", token[2]);
 		}
 		else if (!strcmp(token[0], "quadrature")) {
 			p->msub = numi(p, token[2]);
