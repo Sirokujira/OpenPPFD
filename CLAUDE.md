@@ -20,7 +20,7 @@ V(λ) ではなく McCree 作用曲線、lm ではなく µmol/m²/s。この 2 
 cmake -B build -DCMAKE_BUILD_TYPE=Release
 cmake --build build -j"$(nproc)"
 
-# 検証 : 解析解・SI 定義値との比較 (全 319 判定)
+# 検証 : 解析解・SI 定義値との比較 (全 331 判定)
 sh data/sample/ppfd_check.sh bin/oppfd /tmp/ppfd-check
 ```
 
@@ -66,6 +66,17 @@ sh data/sample/ppfd_check.sh bin/oppfd /tmp/ppfd-check
   切れていると以前は組ごと無視していた)。キーを足したらこの表にも足すこと。
   EULUMDAT は小数点のコンマを点とみなし (`parse_num` の `dec`)、IES では
   コンマは区切り。
+- **入力の行・表と出力の端も黙って捨てない**。行のバッファに `BUFSIZ` を使わない
+  (glibc 8192、macOS 1024、MSVC 512。長い表が Windows だけ途中で切れて PPFD
+  -19%)。`read_line` / `LINELEN` を使い、入りきらない行は弾く。表のファイルは
+  `split_table_line` で読む : `sscanf` は "400 0,5" を 0 と読み (照度 -61%)、
+  読めない行を捨てる (+24%)。区切りは空白・タブ・`;`・`,`。ほかの区切りと数字に
+  挟まれたコンマが同じ行にあれば小数点とみて弾く。範囲外の値は丸めずに弾く
+  (`input_bad`)。1 度しか書けないキーは `single_key` に足す (二重書きを警告)。
+  `end` が無い・`end` の後の行も警告する。CSV が書けなければ
+  「normal end」を出さず終了コード 1 (`output_csv` の戻り値)。測定面の名前は
+  ファイル名になるので、Windows で使えない文字と大文字小文字だけの違いを弾く。
+  効率の分子は `input` を書いた光源だけ。判定 (as) が縛る。
 - 新機能には data/sample/ の**解析解付き**検証ケースを追加し、
   `ppfd_check.sh` に判定を足す (CI 3 OS で自動実行される)。解析解が
   取れない機能は、既存の厳密な性質 (エネルギー収支・単調性・対称性) で

@@ -313,6 +313,8 @@ static void energy_balance(ppfd_t *p)
 	p->flux_total = 0.0;
 	p->watt_total = 0.0;
 	p->ppf_total = 0.0;
+	p->ppf_watt = p->lm_watt = 0.0;
+	p->nwatt = 0;
 	/* 鏡像は実在の光源ではないので総量には数えない */
 	for (ie = 0; ie < p->nemit - p->nimage; ie++) {
 		const emitter_t *e = &p->emit[ie];
@@ -320,6 +322,12 @@ static void energy_balance(ppfd_t *p)
 		p->watt_total += e->watt;
 		for (il = 0; il < nl; il++) E[il] = e->flux * p->spec[e->ispec].w[il];
 		p->ppf_total += calc_ppfd(p, E);
+		if (e->watt > 0.0) {
+			/* 効率の分子は、消費電力を書いた光源の分だけ */
+			p->ppf_watt += calc_ppfd(p, E);
+			p->lm_watt += calc_lux(p, E);
+			p->nwatt++;
+		}
 	}
 
 	p->absorb_wall = 0.0;
@@ -367,12 +375,20 @@ static void source_totals(ppfd_t *p)
 	p->flux_total = 0.0;
 	p->watt_total = 0.0;
 	p->ppf_total = 0.0;
+	p->ppf_watt = p->lm_watt = 0.0;
+	p->nwatt = 0;
 	for (ie = 0; ie < p->nemit; ie++) {
 		const emitter_t *e = &p->emit[ie];
 		p->flux_total += e->flux;
 		p->watt_total += e->watt;
 		for (il = 0; il < nl; il++) E[il] = e->flux * p->spec[e->ispec].w[il];
 		p->ppf_total += calc_ppfd(p, E);
+		if (e->watt > 0.0) {
+			/* 効率の分子は、消費電力を書いた光源の分だけ */
+			p->ppf_watt += calc_ppfd(p, E);
+			p->lm_watt += calc_lux(p, E);
+			p->nwatt++;
+		}
 	}
 	free(E);
 }

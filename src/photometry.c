@@ -87,7 +87,7 @@ static int read_nums(FILE *fp, double *v, int n, int dec)
 /* 1 行読み捨て */
 static int skip_line(FILE *fp, char *buf, size_t sz)
 {
-	return (fgets(buf, (int)sz, fp) != NULL);
+	return (read_line(fp, buf, sz) != 0);
 }
 
 /* ---- 正規化 : ∫ Î dΩ = 1 にする。戻り値 = 正規化前の ∫ I dΩ ------- */
@@ -280,7 +280,7 @@ static int expand_cplanes(const double *c, int n, double **cout, int **iout)
 static int load_ies(photdist_t *d, const char *path)
 {
 	FILE   *fp = fopen(path, "r");
-	char    buf[BUFSIZ];
+	char    buf[LINELEN];
 	double  hdr[13], tilt[4];
 	double *gam = NULL, *craw = NULL, *iraw = NULL;
 	double *cexp = NULL;
@@ -416,7 +416,7 @@ static int load_ies(photdist_t *d, const char *path)
 static int load_ldt(photdist_t *d, const char *path)
 {
 	FILE   *fp = fopen(path, "r");
-	char    buf[BUFSIZ];
+	char    buf[LINELEN];
 	double  v[16];
 	double *gam = NULL, *craw = NULL, *iraw = NULL, *cexp = NULL;
 	int     isym, mc, ng, mc1, nlamp, nce;

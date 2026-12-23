@@ -27,7 +27,7 @@ int main(int argc, char **argv)
 	ppfd_t  p;
 	FILE   *fp;
 	const char *fname = NULL;
-	int     i, nthread = 0;
+	int     i, nthread = 0, nbad;
 	double  t0;
 
 	for (i = 1; i < argc; i++) {
@@ -90,9 +90,17 @@ int main(int argc, char **argv)
 	t0 = cputime();
 	solve(&p);
 	output_log(&p);
-	output_csv(&p);
+	nbad = output_csv(&p);
+	/* 「正常終了」は出力が全部書けてから */
+	if (nbad == 0) plog(&p, "\n=== normal end ===\n");
+	else           plog(&p, "\n*** %d output file(s) could not be written ***\n", nbad);
 	plog(&p, "cpu time = %.2f sec\n", cputime() - t0);
 
-	fclose(p.fplog);
+	if (ferror(p.fplog)) nbad++;
+	if (fclose(p.fplog) != 0) nbad++;
+	if (nbad > 0) {
+		fprintf(stderr, "*** output is incomplete\n");
+		return 1;
+	}
 	return 0;
 }

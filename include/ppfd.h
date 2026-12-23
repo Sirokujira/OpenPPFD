@@ -44,6 +44,12 @@ h, c, N_A はいずれも SI 定義値なので、この係数は厳密量。
 #define PHOTON_K(lam) ((lam) * 1e-3 / (H_PLANCK * C0 * N_AVOG))
 
 #define NAMELEN 32
+/*
+1 行の長さの上限。BUFSIZ は使わない : glibc 8192、macOS 1024、MSVC 512 と
+処理系で違い、実測スペクトルの表 (81 点で 900 文字) が Windows だけ途中で
+切れて PPFD が 19% 小さくなった。
+*/
+#define LINELEN 32768
 #define MAXPATCH 2400               /* 形態係数行列が N^2 doubles */
 #define MAXLAM 512                  /* 分光グリッド点数の上限 */
 
@@ -242,7 +248,7 @@ typedef struct {
 
 /* ---- 解析コンテキスト --------------------------------------------- */
 typedef struct {
-	char      title[BUFSIZ];
+	char      title[LINELEN];
 
 	/* 分光グリッド : lam[i] = lam0 + i*dlam、ビン幅 dlam */
 	int       nlam;
@@ -343,7 +349,9 @@ typedef struct {
 	double    resid;
 	double    flux_total;           /* 全光源の放射束 [W] */
 	double    ppf_total;            /* 全光源の光量子束 PPF [µmol/s] */
-	double    watt_total;           /* 全光源の消費電力 [W] */
+	double    watt_total;           /* 消費電力 (input) を書いた光源の消費電力の和 [W] */
+	double    ppf_watt, lm_watt;    /* 同じ光源の PPF [µmol/s] と光束 [lm] (効率の分子) */
+	int       nwatt;                /* 消費電力を書いた光源の数 */
 	double    absorb_wall;          /* 壁が吸収した放射束 [W] */
 	double    absorb_canopy;        /* 群落が吸収した放射束 [W] = 収支の残り */
 	double    ppf_wall;             /* 壁が吸収した PPF [µmol/s] */
@@ -355,6 +363,7 @@ typedef struct {
 /* ---- プロトタイプ -------------------------------------------------- */
 
 /* utils.c */
+int     read_line(FILE *, char *, size_t);
 int     tokenize(char *, const char *, char **, int);
 int     streq_ci(const char *, const char *);
 void    *xmalloc(size_t);
@@ -507,6 +516,6 @@ void    solve(ppfd_t *);
 
 /* output.c */
 void    output_log(ppfd_t *);
-void    output_csv(ppfd_t *);
+int     output_csv(ppfd_t *);
 
 #endif  /* _PPFD_H_ */

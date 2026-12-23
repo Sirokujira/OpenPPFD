@@ -1716,6 +1716,69 @@ sed 's/^leafscatter .*/&\nleafdiv = 2 1/' "$WORK/uneven.ppfd" > "$WORK/uneven21.
 run uneven21.ppfd
 chkabs "leafdiv: 2x1 == two beds" "$(maxdiff map_ldside.csv ppfd_map_side.csv)" 1e-6
 
+echo "== (as) reading tables and writing results =="
+# 入出力の端で黙って別の値になっていたもの。iocase <名前> <spectrum 行> [追加の行] で
+# 入力を作り、iorun が終了コードと標準エラーを残す
+iocase() {
+	{
+		echo "OpenPPFD 1 0"
+		echo "wavelength = 380 780 5"
+		echo "patchdiv = 3 3"
+		echo "$2"
+		echo "led = 0.5 0.5 0.9 10 s ${4}"
+		echo "target = t 0.1 4 4"
+		[ -z "$3" ] || echo "$3"
+		echo "end"
+	} > "$WORK/$1.ppfd"
+}
+iorun() {
+	iorc=0
+	(cd "$WORK" && "$OPPFD" "$1.ppfd" > /dev/null 2> io.err) || iorc=$?
+}
+iook() {
+	if [ "$2" -eq 1 ]; then echo "io: $1 -> OK"; else echo "io: $1 -> NG" >&2; status=1; fi
+}
+# ioreject <名前> <標準エラーに出る語> / iowarn <同> (計算は続ける)
+ioreject() {
+	iorun "$1"
+	if [ "$iorc" -ne 0 ] && grep -q "$2" "$WORK/io.err"; then iook "$1 rejected" 1; else iook "$1 rejected" 0; fi
+}
+iowarn() {
+	iorun "$1"
+	if [ "$iorc" -eq 0 ] && grep -q "$2" "$WORK/io.err" && grep -q "$2" "$WORK/ppfd.log"; then
+		iook "$1 warned" 1; else iook "$1 warned" 0; fi
+}
+# 1 nm 刻みの表 (1 行 8900 文字。BUFSIZ は glibc 8192、macOS 1024、MSVC 512) = 同じ値のファイル
+awk 'BEGIN {for (l = 380; l <= 780; l++) printf "%d %.15f\n", l, 1e-3 + exp(-((l - 450) / 15)^2) + exp(-((l - 660) / 20)^2) + exp(-((l - 775) / 5)^2)}' > "$WORK/spd.txt"
+iocase tabfile "spectrum = s file spd.txt"
+iocase tabline "spectrum = s table $(awk '{printf " %s:%s", $1, $2}' "$WORK/spd.txt")"
+sed 's/ /,/' "$WORK/spd.txt" > "$WORK/spdcsv.txt"
+iocase tabcsv "spectrum = s file spdcsv.txt"
+run tabfile.ppfd; cp "$WORK/ppfd_map_t.csv" "$WORK/map_io.csv"
+run tabline.ppfd; chkabs "io: long line == file" "$(maxdiff map_io.csv ppfd_map_t.csv)" 0
+run tabcsv.ppfd;  chkabs "io: csv == file" "$(maxdiff map_io.csv ppfd_map_t.csv)" 0
+# 小数点のコンマ (以前は整数部だけ : 照度 -61%)、読めない行 (以前は行ごと捨てた : +24%)
+tr . , < "$WORK/spd.txt" > "$WORK/spdcomma.txt"
+sed 's/^660 1\./660 l./' "$WORK/spd.txt" > "$WORK/spdbad.txt"
+iocase comma "spectrum = s file spdcomma.txt"; ioreject comma "decimal comma"
+iocase badrow "spectrum = s file spdbad.txt";  ioreject badrow "line 281"
+# PAR の光を出さない光源の ppf (以前は消灯)、CSV のファイル名にならない名前
+iocase ppfdark "spectrum = s mono 750" "" "ppf 100"; ioreject ppfdark "ppf given for a spectrum"
+iocase slash "spectrum = s mono 555" "target = a/b 0.2 4 4"; ioreject slash "cannot be used"
+# 700 nm で 0 に落ちない表は 780 nm まで端の値が続く
+iocase tail "spectrum = s table 400:0 660:1 700:0.5"; iowarn tail "held outside"
+iocase twice "spectrum = s mono 555" "patchdiv = 4 4"; iowarn twice "already given on line 3"
+sed '/^end/d' "$WORK/tail.ppfd" > "$WORK/noend.ppfd"; iowarn noend "cut short"
+{ cat "$WORK/tail.ppfd"; echo "photoperiod = 8"; } > "$WORK/afterend.ppfd"; iowarn afterend "after \"end\""
+# 消費電力を一部の光源にだけ書いても効率は書いた光源のもの (以前は 2 倍)
+iocase onelamp "spectrum = s mono 555" "" "input 20"; run onelamp.ppfd; e1=$(logval "photon efficacy")
+iocase twolamp "spectrum = s mono 555" "led = 0.3 0.3 0.9 10 s" "input 20"; run twolamp.ppfd
+chk "io: efficacy of rated lamps" "$(logval "photon efficacy")" "$e1" 1e-9
+# 書けなかったら正常終了と言わない
+mkdir -p "$WORK/ppfd_map_nofile.csv"
+iocase nofile "spectrum = s mono 555" "target = nofile 0.2 4 4"; iorun nofile
+if [ "$iorc" -ne 0 ] && ! grep -q "normal end" "$WORK/ppfd.log"; then iook "unwritable csv is an error" 1; else iook "unwritable csv is an error" 0; fi
+
 echo
 if [ "$status" -ne 0 ]; then
 	echo "*** PPFD validation FAILED" >&2
