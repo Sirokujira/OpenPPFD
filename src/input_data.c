@@ -1087,7 +1087,7 @@ static int check_count(ppfd_t *p, const char *key, int ntok)
 {
 	static const struct { const char *key; int n1, n2; } tbl[] = {     /* "key =" の後の個数 */
 		{"wavelength", 3, 3}, {"actionspectrum", 2, 2}, {"chamber", 3, 3}, {"patchdiv", 2, 2},
-		{"photoperiod", 1, 1}, {"solver", 1, 2}, {"quadrature", 1, 1}, {"targetsub", 1, 1}, {"specbounce", 1, 1},
+		{"photoperiod", 1, 1}, {"solver", 1, 2}, {"quadrature", 1, 1}, {"targetsub", 1, 1}, {"patchsub", 1, 1}, {"specbounce", 1, 1},
 		{"montecarlo", 1, 2}, {"leafscatter", 1, 1}, {"leaflayers", 1, 1}, {"leafdiv", 2, 2}, {"band", 3, 3},
 		{"wall", 2, 5}, {"occluder", 8, 11}, {"panel", 11, 14}, {"canopy", 5, 9},
 		{"target", 4, 8}, {"sensor", 12, 12}
@@ -1110,7 +1110,7 @@ static int check_count(ppfd_t *p, const char *key, int ntok)
 static void warn_unknown_key(ppfd_t *p, const char *key, int line)
 {
 	static const char *known[] = {
-		"title", "wavelength", "chamber", "patchdiv", "photoperiod", "solver", "quadrature", "targetsub",
+		"title", "wavelength", "chamber", "patchdiv", "photoperiod", "solver", "quadrature", "targetsub", "patchsub",
 		"specbounce", "actionspectrum", "montecarlo", "material", "spectrum", "led", "array",
 		"wall", "occluder", "panel", "cylinder", "canopy", "leafscatter", "leaflayers", "leafdiv",
 		"target", "sensor", "band"
@@ -1132,10 +1132,10 @@ static void warn_unknown_key(ppfd_t *p, const char *key, int line)
 }
 
 /* 1 度しか書けないキー (2 度書くと後の値だけが効く) */
-#define NSINGLE 14
+#define NSINGLE 15
 static const char *single_key[NSINGLE] = {
 	"wavelength", "actionspectrum", "chamber", "patchdiv", "photoperiod", "solver", "quadrature",
-	"targetsub", "specbounce", "montecarlo", "leafscatter", "leaflayers", "leafdiv", "title"
+	"targetsub", "patchsub", "specbounce", "montecarlo", "leafscatter", "leaflayers", "leafdiv", "title"
 };
 
 int input_data(FILE *fp, ppfd_t *p)
@@ -1167,6 +1167,7 @@ int input_data(FILE *fp, ppfd_t *p)
 	p->canopy.ndivx = 1;
 	p->canopy.ndivy = 1;
 	p->targetsub = 1;
+	p->patchsub = 1;
 	p->mc_seed = 1;
 	p->specbounce = 2;
 
@@ -1819,6 +1820,10 @@ int input_data(FILE *fp, ppfd_t *p)
 		else if (!strcmp(token[0], "targetsub")) {
 			p->targetsub = numi(p, token[2]);
 			if ((p->targetsub < 1) || (p->targetsub > 64)) input_bad(p, "targetsub outside 1..64", token[2]);
+		}
+		else if (!strcmp(token[0], "patchsub")) {
+			p->patchsub = numi(p, token[2]);
+			if ((p->patchsub < 1) || (p->patchsub > 8)) input_bad(p, "patchsub outside 1..8", token[2]);
 		}
 		else if (!strcmp(token[0], "quadrature")) {
 			p->msub = numi(p, token[2]);

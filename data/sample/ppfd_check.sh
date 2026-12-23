@@ -1598,7 +1598,7 @@ printf "%.9g", k * (f(0, 1, 0, 1) - f(sx + (0.31-sx)*m, sx + (0.64-sx)*m, sy + (
 run sub64.ppfd
 chk "targetsub 64 == closed form" "$(sumrow t 5)" "$exact" 5e-3
 run sub1.ppfd
-if grep -q 'WARNING : target "t" : shadow or beam edges' "$WORK/ppfd.log"; then
+if grep -q 'WARNING : target "t" : shadow, beam or object edges' "$WORK/ppfd.log"; then
 	echo "targetsub: edge crossing warned -> OK"
 else
 	echo "targetsub: edge crossing warned -> NG" >&2
@@ -1778,6 +1778,96 @@ chk "io: efficacy of rated lamps" "$(logval "photon efficacy")" "$e1" 1e-9
 mkdir -p "$WORK/ppfd_map_nofile.csv"
 iocase nofile "spectrum = s mono 555" "target = nofile 0.2 4 4"; iorun nofile
 if [ "$iorc" -ne 0 ] && ! grep -q "normal end" "$WORK/ppfd.log"; then iook "unwritable csv is an error" 1; else iook "unwritable csv is an error" 0; fi
+
+echo "== (at) light varying inside wall patches and cells cut by objects =="
+# 測定面を箱が横切る。箱の中は光が届かず、マスの中で間接光も途切れる。箱の辺に
+# そろえた細かい測定面の平均 (マスが切れないので正しい) = 粗い測定面 + targetsub
+cat > "$WORK/cutcell.ppfd" <<EOT
+OpenPPFD 1 0
+wavelength = 540 570 15
+chamber    = 1.0 1.0 1.0
+patchdiv   = 6 6
+spectrum = g mono 555
+material = w gray 0.8
+material = q gray 0.5
+wall = all w
+led = 0.5 0.5 0.7 1 g beam 1 dir 0 0 1
+occluder = box 0.4 0.6 0.4 0.6 0.2 0.5 q
+target = fine 0.35 50 50
+target = coarse 0.35 6 6
+end
+EOT
+(cd "$WORK" && "$OPPFD" cutcell.ppfd > /dev/null 2> cutcell.err)
+if grep -q 'target "coarse".*object edges' "$WORK/cutcell.err" && ! grep -q 'target "fine"' "$WORK/cutcell.err"; then
+	echo "cut cells: only the coarse target warned -> OK"
+else
+	echo "cut cells: only the coarse target warned -> NG" >&2
+	status=1
+fi
+qf=$(sumrow fine 5)
+sed 's/^patchdiv .*/&\ntargetsub = 8/; /^target = fine/d' "$WORK/cutcell.ppfd" > "$WORK/cutcell8.ppfd"
+run cutcell8.ppfd
+chk "cut cells: targetsub == aligned fine cells" "$(sumrow coarse 5)" "$qf" 1e-2
+# 配光の縁が壁のパッチの途中を通る。器具より上の下向きの測定面には反射光だけが届く。
+# 粗い分割 + patchsub = 細かい分割
+cat > "$WORK/patchsub.ppfd" <<EOT
+OpenPPFD 1 0
+wavelength = 540 570 15
+chamber    = 1.0 1.0 1.0
+patchdiv   = 6 6
+spectrum = g mono 555
+material = w gray 0.6
+wall = all w
+led = 0.5 0.7 0.8 1 g beam 0
+sensor = up 0.1 0.1 0.85 0.1 0.9 0.85 0.9 0.1 0.85 6 6
+end
+EOT
+(cd "$WORK" && "$OPPFD" patchsub.ppfd > /dev/null 2> patchsub.err)
+if grep -q 'wall patches are coarse' "$WORK/patchsub.err"; then
+	echo "patchsub: coarse patches warned -> OK"
+else
+	echo "patchsub: coarse patches warned -> NG" >&2
+	status=1
+fi
+sed 's/^patchdiv .*/patchdiv = 16 16/' "$WORK/patchsub.ppfd" > "$WORK/patchsubf.ppfd"
+run patchsubf.ppfd
+qf=$(sumrow up 5)
+sed 's/^patchdiv .*/&\npatchsub = 4/' "$WORK/patchsub.ppfd" > "$WORK/patchsub4.ppfd"
+run patchsub4.ppfd
+chk "patchsub: coarse + patchsub == fine patches" "$(sumrow up 5)" "$qf" 1e-2
+sed 's/^patchdiv .*/&\npatchsub = 0/' "$WORK/patchsub.ppfd" > "$WORK/patchsub0.ppfd"
+if (cd "$WORK" && "$OPPFD" patchsub0.ppfd > /dev/null 2>&1); then
+	echo "patchsub: 0 rejected -> NG" >&2
+	status=1
+else
+	echo "patchsub: 0 rejected -> OK"
+fi
+# 鏡面の壁 = 2 倍の幾何 (小区画も鏡像で折り返す)
+cat > "$WORK/psmir.ppfd" <<EOT
+OpenPPFD 1 0
+wavelength = 540 570 15
+chamber    = 0.8 1.0 1.0
+patchdiv   = 4 4
+patchsub   = 2
+spectrum = g mono 555
+material = w gray 0.5
+material = m gray 0 specular 1
+wall = all w
+wall = xmin m
+led = 0.31 0.45 0.8 1 g beam 1
+occluder = s 0.2 0.47 0.23 0.71 0.33 0.33 w
+target = low 0.13 6 6
+end
+EOT
+sed -e 's/^chamber .*/chamber = 1.6 1.0 1.0/' -e '/^wall = xmin/d' \
+	-e 's/^led .*/led = 1.11 0.45 0.8 1 g beam 1\nled = 0.49 0.45 0.8 1 g beam 1/' \
+	-e 's/^occluder .*/occluder = s 1.0 1.27 0.23 0.71 0.33 0.33 w\noccluder = r 0.33 0.6 0.23 0.71 0.33 0.33 w/' \
+	-e 's/^wall = all w/&\nwall = ymin w div 4 8\nwall = ymax w div 8 4\nwall = zmin w div 8 4\nwall = zmax w div 4 8/' \
+	-e 's/^target .*/target = low 0.13 6 6 0.8 1.6 0 1/' "$WORK/psmir.ppfd" > "$WORK/psmirref.ppfd"
+run psmirref.ppfd
+cp "$WORK/ppfd_map_low.csv" "$WORK/map_psref.csv"
+run psmir.ppfd
+chkabs "patchsub: mirror == doubled box" "$(maxdiff map_psref.csv ppfd_map_low.csv)" 1e-5
 
 echo
 if [ "$status" -ne 0 ]; then
