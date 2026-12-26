@@ -2037,6 +2037,45 @@ EOT
 run nearline.ppfd
 chkabs "contact lines: nothing leaks below the shelf" "$(sumrow low 5)" 0
 
+echo "== (aw) reflected light varying inside the cells =="
+# 黒い床の 5 cm 上の下向きの面 : 白い壁の下端だけが光るので、壁ぎわのマスの外側だけ
+# 明るい。中心の値では面の平均が半分以下になる。targetsub の間接光が 2 x 2 点のままだと
+# targetsub = 4 でも -22% ずれ、警告も出なかった
+cat > "$WORK/spread.ppfd" <<EOT
+OpenPPFD 1 0
+wavelength = 540 570 15
+chamber    = 2 2 1
+patchdiv   = 8 8
+spectrum = g mono 555
+material = w gray 0.8
+material = k gray 0
+wall = all w
+wall = zmin k
+led = 1 1 0.95 1 g beam 1 size 1.6 1.6 5 5
+sensor = dn 0 0 0.05 0 2 0.05 2 0 0.05 8 8
+target = up 0.5 8 8
+end
+EOT
+sed 's/^\(sensor.*\) 8 8$/\1 64 64/;s/^patchdiv.*/&\ntargetsub = 4/' "$WORK/spread.ppfd" > "$WORK/spreadref.ppfd"
+sed 's/^patchdiv.*/&\ntargetsub = 8/' "$WORK/spread.ppfd" > "$WORK/spread8.ppfd"
+sed 's/^patchdiv.*/&\ntargetsub = 2/' "$WORK/spread.ppfd" > "$WORK/spread2.ppfd"
+run spreadref.ppfd
+qf=$(sumrow dn 5)
+run spread8.ppfd
+chk "spread: targetsub == fine cells" "$(sumrow dn 5)" "$qf" 1e-2
+# 既定と、点の足りない targetsub = 2 は警告する。変化の無い面 (up) は警告しない
+run spread2.ppfd
+n2=$(grep -c 'target "dn" : targetsub = 2 is not enough' "$WORK/ppfd.log" || true)
+run spread.ppfd
+n1=$(grep -c 'target "dn" : reflected light varies inside the cells' "$WORK/ppfd.log" || true)
+nu=$(grep -c 'target "up" : .*averag' "$WORK/ppfd.log" || true)
+if [ "$n1 $n2 $nu" = "1 1 0" ]; then
+	echo "spread: warned only where the cells are too coarse -> OK"
+else
+	echo "spread: warned only where the cells are too coarse -> NG ($n1 $n2 $nu)"
+	status=1
+fi
+
 echo
 if [ "$status" -ne 0 ]; then
 	echo "*** PPFD validation FAILED" >&2

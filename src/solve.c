@@ -40,8 +40,7 @@ static double sub_shift(int k, int n)
 /*
 マス (ix, iy) の中の ns x ns 点で平均した直接光を E へ入れる (加算ではなく上書き)。
 影の縁や配光の縁がマスの途中を通ると、中心 1 点ではマス全体が明るいか暗いかの
-どちらかになる。間接光は 2 x 2 点、物体が横切るマス (cell_crossed) だけは直接光と
-同じ細かさで平均する (indirect_cell)。
+どちらかになる。間接光は indirect_average が別に平均する。
 */
 static void direct_cell(const ppfd_t *p, const target_t *t, int ix, int iy, int ns, double *E)
 {
@@ -66,17 +65,20 @@ static void direct_cell(const ppfd_t *p, const target_t *t, int ix, int iy, int 
 超えるなら知らせる (値は変えない)。targetsub を付けたときは、1 辺の点を 1 つ増やした
 平均との差で足りているかを見る (点の位置がすべて変わるので、縁の拾い方の誤差が
 そのまま差に出る。水平すれすれの配光の縁では targetsub = 8 でも 3% ずれる)。
+dind は物体が横切らないマスの間接光の差の合計 (indirect_spread)。
 */
-static void warn_cell_average(ppfd_t *p, const target_t *t, const double *dq)
+static void warn_cell_average(ppfd_t *p, const target_t *t, const double *dq, double dind)
 {
 	const int ncell = t->nx * t->ny;
 	double s = 0.0, d = 0.0;
-	int    ic;
+	int    ic, refl;
 
 	for (ic = 0; ic < ncell; ic++) {
 		s += calc_ppfd(p, &t->E[(size_t)ic * p->nlam]);
 		d += dq[ic];
 	}
+	refl = fabs(dind) > fabs(d);
+	d += dind;
 	if ((s <= 0.0) || (fabs(d) <= (0.01 * s))) return;
 	if (p->targetsub > 1) {
 		plog(p, "* WARNING : target \"%s\" : targetsub = %d is not enough; one more point per side changes the average "
@@ -85,6 +87,13 @@ static void warn_cell_average(ppfd_t *p, const target_t *t, const double *dq)
 		fprintf(stderr, "*** warning : target \"%s\" : the average PPFD is off by about %.1f %% even with targetsub = %d "
 			"(try targetsub = %d or more cells)\n", t->name, fabs(100.0 * d / s), p->targetsub,
 			(p->targetsub < 21) ? (3 * p->targetsub) : 64);
+		return;
+	}
+	if (refl) {
+		plog(p, "* WARNING : target \"%s\" : reflected light varies inside the cells; averaging the light inside "
+			"each cell changes the average PPFD by %+.1f %% (use targetsub = 4 or more cells)\n", t->name, 100.0 * d / s);
+		fprintf(stderr, "*** warning : target \"%s\" : the average PPFD is off by about %.1f %% because reflected light "
+			"varies inside the cells (try targetsub = 4 or more cells)\n", t->name, fabs(100.0 * d / s));
 		return;
 	}
 	plog(p, "* WARNING : target \"%s\" : shadow, beam or object edges cross the cells; averaging the light inside "
@@ -347,7 +356,7 @@ static void gather_indirect(const ppfd_t *p, vec3_t x, vec3_t nz, const strans_t
 
 /*
 マス (ix, iy) を遮蔽物・斜めの板・範囲を限った群落 (散乱あり) が横切るか。
-横切らないマスの間接光は途切れないので、2 x 2 点の平均で足りる。
+横切らないマスの間接光は途切れない (indirect_average)。
 */
 static int cell_crossed(const ppfd_t *p, const target_t *t, int ix, int iy)
 {
@@ -433,6 +442,117 @@ static void indirect_cell(const ppfd_t *p, const target_t *t, int ix, int iy, in
 	}
 	for (il = 0; il < p->nlam; il++) E[il] += Es[il] / (double)(ns * ns);
 	free(Es);
+}
+
+/*
+targetsub を付けたときの、マスの中の間接光の平均 (E へ足す)。戻り値は 1 辺の点の数。
+
+ふつうのマスの間接光は滑らかなので 2 x 2 点で足りる。物体の縁が横切るマスと、2 x 2 点の
+平均が中心の値から 2% より離れるマス (光る面のすぐ近く) は、直接光と同じ細かさ (最大 8)
+で平均する。床の 5 cm 上の下向きの面では、2 x 2 点のままだと壁ぎわのマスの外側の
+明るい縁を拾えず、面の平均が -22% ずれる (幅 2 m・8 x 8 マス)。
+*/
+static int indirect_average(const ppfd_t *p, const target_t *t, int ix, int iy, vec3_t x, const strans_t *str, int nstr,
+                            const double *kext, double *E)
+{
+	const int nmax = (p->targetsub < 8) ? p->targetsub : 8;
+	const int nl = p->nlam;
+	double *Ec, *Em;
+	int     il, n = nmax;
+
+	if ((nmax <= 2) || cell_crossed(p, t, ix, iy)) {
+		indirect_cell(p, t, ix, iy, nmax, str, nstr, kext, E);
+		return nmax;
+	}
+	Ec = (double *)xcalloc((size_t)nl, sizeof(double));
+	Em = (double *)xcalloc((size_t)nl, sizeof(double));
+	gather_indirect(p, x, t->n, str, nstr, kext, Ec);
+	indirect_cell(p, t, ix, iy, 2, str, nstr, kext, Em);
+	{
+		const double qc = calc_ppfd(p, Ec), qm = calc_ppfd(p, Em);
+		if (fabs(qm - qc) <= 0.02 * qm) n = 2;
+	}
+	if (n == 2) {
+		for (il = 0; il < nl; il++) E[il] += Em[il];
+	}
+	else {
+		indirect_cell(p, t, ix, iy, n, str, nstr, kext, E);
+	}
+	free(Ec);
+	free(Em);
+	return n;
+}
+
+/*
+マスの中の間接光の明暗を見積もる : targetsub を付けないときは 2 x 2 点の平均と中心の値の
+差を、付けたときは 1 辺の点を 1 つ増やした平均との差 (2 x 2 点で足りると判断したマスは 0)
+を、物体が横切らないマスについて合計する。
+
+群落や床のすぐ近くの下向きの面では、壁ぎわのマスの中だけで壁からの光が何倍も
+変わる (幅 3 m・10 x 10 マス・群落の 5 cm 上で、面の平均が -7%)。全部のマスで
+調べると間接光の計算が 5 倍になるので、変化の大きい縁のマスと内側のマスから
+それぞれ最大 NSPREAD 個を抜き出して、個数の比で全体へ延ばす。パッチと鏡像が
+多い入力では 1 点が重いので、個数を NSPREAD / 4 まで減らす。
+*/
+#define NSPREAD 128
+
+static double indirect_spread(const ppfd_t *p, const target_t *t, const strans_t *str, int nstr, const double *kext)
+{
+	const int nl = p->nlam, ncell = t->nx * t->ny;
+	const vec3_t org = t->sensor ? t->org : v_make(t->x0, t->y0, t->z);
+	const vec3_t eu = t->sensor ? t->eu : v_make(t->x1 - t->x0, 0.0, 0.0);
+	const vec3_t ev = t->sensor ? t->ev : v_make(0.0, t->y1 - t->y0, 0.0);
+	int    *list = (int *)xmalloc((size_t)ncell * sizeof(int));
+	const double cost = (double)p->npatch * (1 + nstr);       /* 1 点の計算が足し合わせる面の数 */
+	const int nmax = (cost <= 600.0) ? NSPREAD : ((cost >= 2400.0) ? (NSPREAD / 4) : (int)((600.0 * NSPREAD) / cost));
+	double  total = 0.0;
+	int     part;
+
+	for (part = 0; part < 2; part++) {      /* 0 : 縁のマス、1 : 内側 */
+		double q[NSPREAD], sum = 0.0;
+		int    n = 0, ns, ic, k;
+
+		for (ic = 0; ic < ncell; ic++) {
+			const int ix = ic % t->nx, iy = ic / t->nx;
+			const int edge = (ix == 0) || (iy == 0) || (ix == t->nx - 1) || (iy == t->ny - 1);
+			if ((edge == (part == 0)) && !cell_crossed(p, t, ix, iy)) list[n++] = ic;
+		}
+		if (n == 0) continue;
+		ns = (n < nmax) ? n : nmax;
+#ifdef _OPENMP
+#pragma omp parallel for schedule(dynamic)
+#endif
+		for (k = 0; k < ns; k++) {
+			/* 等間隔に抜き出す (全部入るときは k 番目そのもの) */
+			const int c = list[(int)(((k + 0.5) * n) / ns)];
+			const int ix = c % t->nx, iy = c / t->nx;
+			double *Ec = (double *)xcalloc((size_t)nl, sizeof(double));
+			double *Em = (double *)xcalloc((size_t)nl, sizeof(double));
+			const vec3_t x = v_add(org, v_add(v_scale(eu, (ix + 0.5) / t->nx), v_scale(ev, (iy + 0.5) / t->ny)));
+			int m = 1;
+			if (p->targetsub > 1) {
+				m = indirect_average(p, t, ix, iy, x, str, nstr, kext, Ec);
+			}
+			else {
+				gather_indirect(p, x, t->n, str, nstr, kext, Ec);
+			}
+			if ((p->targetsub > 2) && (m == 2)) {
+				q[k] = 0.0;
+			}
+			else {
+				indirect_cell(p, t, ix, iy, m + 1, str, nstr, kext, Em);
+				q[k] = calc_ppfd(p, Em) - calc_ppfd(p, Ec);
+				/* 中点則の誤差は 1/m^2 で減るので、残りは 1 点増やした差の m/2 倍ほどある */
+				if (m > 2) q[k] *= 0.5 * m;
+			}
+			free(Ec);
+			free(Em);
+		}
+		for (k = 0; k < ns; k++) sum += q[k];
+		total += (sum * n) / ns;
+	}
+	free(list);
+	return total;
 }
 
 /*
@@ -562,10 +682,7 @@ static void gather_target(ppfd_t *p)
 
 			crossed = cell_crossed(p, t, ix, iy);
 			if (p->targetsub > 1) {
-				/* 物体の縁ではマスの中の間接光も途切れるので細かく、ほかは 2 x 2 で足りる
-				   (壁ぎわや棚板のすき間ではマス 1 個の中でも大きく変わる) */
-				const int nc = crossed ? p->targetsub : 2;
-				indirect_cell(p, t, ix, iy, (nc < 8) ? nc : 8, str, nstr, kext, E);
+				indirect_average(p, t, ix, iy, x, str, nstr, kext, E);
 			}
 			else {
 				gather_indirect(p, x, nz, str, nstr, kext, E);
@@ -580,7 +697,7 @@ static void gather_target(ppfd_t *p)
 				free(Em);
 			}
 		}
-		warn_cell_average(p, t, dq);
+		warn_cell_average(p, t, dq, indirect_spread(p, t, str, nstr, kext));
 		free(dq);
 		if (p->targetsub > 1) {
 			plog(p, "target \"%s\" : light averaged inside each cell (direct %d x %d points)\n",
