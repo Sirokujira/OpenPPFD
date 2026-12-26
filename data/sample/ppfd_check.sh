@@ -1891,6 +1891,80 @@ sed 's/^patchdiv .*/&\ntargetsub = 8\npatchsub = 2/' "$WORK/under.ppfd" > "$WORK
 run under2.ppfd
 chk "patchsub: dark floor under a shelf == mc" "$(sumrow low 5)" "$qf" 1.2e-2
 
+echo "== (au) warnings when targetsub / patchsub are still too coarse =="
+# warned <ラベル> <入力> <警告の文字列> <1 = 出る / 0 = 出ない>
+warned() {
+	(cd "$WORK" && "$OPPFD" "$2" > /dev/null 2> warned.err)
+	n=0
+	if grep -q "$3" "$WORK/warned.err"; then n=1; fi
+	if [ "$n" -eq "$4" ]; then
+		echo "$1 -> OK"
+	else
+		echo "$1 -> NG" >&2
+		status=1
+	fi
+}
+# 水平すれすれの配光の縁 : targetsub = 8 でも 3% ずれる
+cat > "$WORK/graze8.ppfd" <<EOT
+OpenPPFD 1 0
+wavelength = 540 570 15
+chamber    = 2.216 1.491 1.488
+patchdiv   = 4 4
+targetsub  = 8
+spectrum = g mono 555
+material = w gray 0
+wall = all w
+led = 1.456 0.544 1.1904 1 g beam 0 dir 1.168 0.480 -1.000
+sensor = up 0.1 0.1 1.2648 0.1 1.391 1.2648 2.116 0.1 1.2648 12 12
+end
+EOT
+sed 's/^targetsub .*/targetsub = 24/' "$WORK/graze8.ppfd" > "$WORK/graze24.ppfd"
+warned "targetsub: 8 is too coarse, warned" graze8.ppfd 'even with targetsub = 8' 1
+warned "targetsub: 24 is enough, quiet" graze24.ppfd 'warning : target' 0
+# 群落の下の床 : 反射光の明暗だけで 1.7% ずれる (直接光の明暗だけを見ると警告できない)
+cat > "$WORK/reflect.ppfd" <<EOT
+OpenPPFD 1 0
+wavelength = 540 570 15
+chamber    = 1.343 0.874 1.728
+patchdiv   = 6 6
+specbounce = 3
+spectrum = g mono 555
+material = w gray 0.85
+material = m gray 0.05 specular 0.85
+material = lf gray 0
+wall = all w
+wall = zmin m
+canopy = 0.441 0.108927 2.361 0.5 lf
+led = 0.723 0.42 1.3824 1 g ies bandB.ies dir -1.325 1.233 -0.834
+target = low 0.241 12 12
+end
+EOT
+warned "patchsub: reflected light, warned" reflect.ppfd 'wall patches are coarse' 1
+# 棚板の下の暗い床 ((at) と同じ配置)
+cat > "$WORK/shade2.ppfd" <<EOT
+OpenPPFD 1 0
+wavelength = 540 570 15
+chamber    = 1.143 1.743 1.283
+patchdiv   = 6 6
+targetsub  = 8
+patchsub   = 2
+spectrum = g mono 555
+material = w gray 0.3
+material = q gray 0.8
+wall = all w
+led = 0.489 0.665 1.026 1 g beam 3
+occluder = s 0.227 1.109 0.112 1.58 0.381 0.381 q
+target = low 0.189 12 12
+end
+EOT
+warned "patchsub: 2 is enough, quiet" shade2.ppfd 'warning : target' 0
+# 棚板の下へほとんど光が届かない配置 : patchsub = 2 でも光子追跡より 2% 明るい
+sed -e 's/^chamber .*/chamber = 1.266 1.078 1.477/' \
+	-e 's/^led .*/led = 0.834 0.751 1.0339 1 g ies asym.ies rot 173 size 0.27 0.159 6 6/' \
+	-e 's/^occluder .*/occluder = s 0 1.246 0.299 0.92 0.647 0.647 q/' \
+	-e 's/^target = .*/target = low 0.154 12 12/' "$WORK/shade2.ppfd" > "$WORK/shade3.ppfd"
+warned "patchsub: 2 is too coarse, warned" shade3.ppfd 'even with patchsub = 2' 1
+
 echo
 if [ "$status" -ne 0 ]; then
 	echo "*** PPFD validation FAILED" >&2
