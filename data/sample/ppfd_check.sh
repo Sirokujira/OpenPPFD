@@ -859,9 +859,11 @@ r1c=$(logval 'absorbed by canopy')
 sed -e 's/^canopy = 0.25 0.05 3.0 0.5 leaf/canopy = 0.25 0.15 1.5 0.5 leaf\ncanopy = 0.15 0.05 1.5 0.5 leaf/' \
     -e 's/^leaflayers = 16/leaflayers = 8/' "$WORK/rack_one.ppfd" > "$WORK/rack_two.ppfd"
 run rack_two.ppfd
-chkabs "facing: split == single (top)"   "$(maxdiff map_onecanopytop.csv ppfd_map_canopytop.csv)" 1e-6
-chkabs "facing: split == single (upper)" "$(maxdiff map_oneupper.csv ppfd_map_upper.csv)" 1e-6
-chkabs "facing: split == single (base)"  "$(maxdiff map_onecanopybase.csv ppfd_map_canopybase.csv)" 1e-6
+# 実際の差は 3e-8 (経路長が float)。CSV は 6 桁なので、丸めの境をまたぐと最後の 1 桁
+# (最大 1e-5) 違って見える
+chkabs "facing: split == single (top)"   "$(maxdiff map_onecanopytop.csv ppfd_map_canopytop.csv)" 1e-5
+chkabs "facing: split == single (upper)" "$(maxdiff map_oneupper.csv ppfd_map_upper.csv)" 1e-5
+chkabs "facing: split == single (base)"  "$(maxdiff map_onecanopybase.csv ppfd_map_canopybase.csv)" 1e-5
 chk "facing: split canopy abs" "$(logval 'absorbed by canopy')" "$r1c" 1e-6
 # mirror10.ppfd : 鏡面の天井と群落の間にすき間 = z で 2 倍にした幾何
 # (群落と鏡像の 2 枚が棚板なしで向かい合う)
@@ -2073,6 +2075,46 @@ if [ "$n1 $n2 $nu" = "1 1 0" ]; then
 	echo "spread: warned only where the cells are too coarse -> OK"
 else
 	echo "spread: warned only where the cells are too coarse -> NG ($n1 $n2 $nu)"
+	status=1
+fi
+
+echo "== (ax) scattered light leaking through the canopy sides =="
+# 幅 0.8 m・黒い壁・ω 0.85。側面の近くの散乱光は外へ偏るので、一様な放射輝度 (φ/4) で
+# 数えると逃げる光が足りない (上へ返る光が +10%、leafdiv で割ると群落の下が +10%)
+cat > "$WORK/leak1.ppfd" <<EOT
+OpenPPFD 1 0
+wavelength = 540 570 15
+chamber    = 0.8 0.8 1.1
+patchdiv   = 8 8
+targetsub  = 4
+spectrum = g mono 555
+material = w gray 0
+material = lf gray 0.425 0.425
+wall = all w
+canopy = 0.6 0.2 1 0.5 lf
+leafscatter = on
+led = 0.4 0.4 1.0 1 g beam 1 size 0.72 0.72 5 5
+sensor = dn 0 0 0.65 0 0.8 0.65 0.8 0 0.65 10 10
+target = low 0.15 10 10
+end
+EOT
+sed 's/^targetsub .*/montecarlo = 6000000 3/' "$WORK/leak1.ppfd" > "$WORK/leak1mc.ppfd"
+sed 's/^canopy = 0.6 0.2 1 /canopy = 0.6 0.2 5 /;s/^leafscatter.*/&\nleafdiv = 4 4/' "$WORK/leak1.ppfd" > "$WORK/leak5.ppfd"
+sed 's/^canopy = 0.6 0.2 1 /canopy = 0.6 0.2 5 /' "$WORK/leak1mc.ppfd" > "$WORK/leak5mc.ppfd"
+run leak1mc.ppfd
+qf=$(sumrow dn 5)
+run leak1.ppfd
+chk "leak: light returned upward == mc" "$(sumrow dn 5)" "$qf" 5e-2
+run leak5mc.ppfd
+qf=$(sumrow low 5)
+run leak5.ppfd
+chk "leak: leafdiv, below canopy == mc" "$(sumrow low 5)" "$qf" 4e-2
+# 中央に寄せた光源 : 測定面が群落の下だけでも leafdiv を勧める (以前は標準エラーに出なかった)
+sed 's/^led.*/led = 0.4 0.4 1.0 1 g beam 8/;/^sensor/d;/^leafdiv/d' "$WORK/leak5.ppfd" > "$WORK/leakw.ppfd"
+if (cd "$WORK" && "$OPPFD" leakw.ppfd 2>&1 >/dev/null) | grep -q 'lit unevenly.*leafdiv'; then
+	echo "leak: uneven canopy warned for a plane below it -> OK"
+else
+	echo "leak: uneven canopy warned for a plane below it -> NG"
 	status=1
 fi
 

@@ -103,7 +103,6 @@ zmax→xmax は同じ点)。鏡映群は軸ごとの無限二面体群の直積�
    (formfactor.c の説明を参照)。標本数の上限は 4x4 x 4x4。 */
 #define PLEN_N         3
 #define CANOPY_MAXSAMP 256
-#define CANOPY_SIDEDEPL 0.3         /* 側壁際の減光の係数 (拡散理論 3/π² = 0.304。canopy_column) */
 #define CANOPY_XMIN 0.05            /* 横の拡散の光学的な間隔 3 k Δ の下限 (canopy_exchange) */
 #define CANOPY_CUTTAU 1.0           /* 群落の横の壁のパッチの、縦の光学厚さの上限 (canopy_cuts) */
 #define CANOPY_CUTMAX 16            /* 群落 1 枚あたりの縦の分割数の上限 */
@@ -214,7 +213,8 @@ typedef struct {
 	                                   向かい合う同一平面のパッチが面を覆う (leafscatter 用) */
 	int     gn;                     /* leafdiv で割った組の先頭なら組のベッドの数 (割っていなければ 1、先頭以外は 0) */
 	double  gx0, gx1, gy0, gy1;     /* 組の先頭 : 割る前の水平範囲 */
-	double  gside;                  /* 側壁へ逃げる散乱光の減衰率 [1/m] (接する側壁の長さ / 2 / 床面積、二流) */
+	double  gside;                  /* 側壁へ逃げる散乱光の減衰率 [1/m] (接する側壁の長さ / 2 / 床面積) */
+	double  sopen[4];               /* 光が逃げる側面の面積 [m²] (x0 / x1 / y0 / y1 側) */
 } cslab_t;
 
 /* 通路に面した栽培ベッドの側面の小矩形 (散乱光を放射する面) */
@@ -338,6 +338,7 @@ typedef struct {
 	double    carea;                /* 群落の水平断面積 [m²] */
 	double   *cnorm_up, *cnorm_dn;  /* [nslab] 正規化前の Σ A_i F_i / A_c (1 が理想) */
 	int       cnl;                  /* 層の通し数 = nslab * nlayer (散乱モデルのとき) */
+	double   *cgedge;               /* [cnl] 層ごとの、側面の近くの直接光 / 平均 (canopy_edge。NULL なら 1) */
 	double   *cqtop, *cqbot;        /* [nslab*nlam*CANOPY_NQ] cbtop / cbbot の向きごとの内訳 */
 	double   *crtop, *crbot;        /* [nslab] 面から出た放射が鏡面の天井 / 床で同じ面へ戻る割合 */
 	double   *cxup, *cxdn;          /* [nslab] 上面 / 下面から出た放射が隣のスラブの面へ届く割合 */
@@ -463,6 +464,7 @@ double  canopy_deposit(const ppfd_t *, vec3_t, vec3_t, double, double *, double 
 double  plen_trans(const float *, double);
 double  canopy_face_point(const ppfd_t *, int, vec3_t, vec3_t, const strans_t *, int);
 double  canopy_plane_ff_point(const ppfd_t *, vec3_t, vec3_t, const vec3_t *, const int *);
+void    canopy_edge(ppfd_t *);
 void    canopy_column(const ppfd_t *, int, double, const double *, const double *, const double *,
                       double *, double *, double *, double *, double *, double *);
 
