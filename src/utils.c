@@ -13,6 +13,24 @@ utils.c
 #include <omp.h>
 #endif
 
+/*
+1 行読む (改行は残す)。戻り値 0 = EOF、1 = 読めた、-1 = 長すぎて入りきらない
+(残りは読み捨てる)。fgets だけだと長い行の続きが次の行として読まれる。
+*/
+int read_line(FILE *fp, char *buf, size_t sz)
+{
+	size_t n;
+	int    c;
+
+	if (fgets(buf, (int)sz, fp) == NULL) return 0;
+	n = strlen(buf);
+	if ((n + 1 < sz) || (n == 0) || (buf[n - 1] == '\n')) return 1;
+	c = fgetc(fp);
+	if (c == EOF) return 1;
+	while ((c != EOF) && (c != '\n')) c = fgetc(fp);
+	return -1;
+}
+
 /* 空白区切りのトークン化 (strline は破壊される) */
 int tokenize(char *str, const char *sep, char **token, int maxtoken)
 {
@@ -68,7 +86,7 @@ double cputime(void)
 /* 標準出力とログファイルの両方へ */
 void plog(ppfd_t *p, const char *fmt, ...)
 {
-	char buf[BUFSIZ];
+	char buf[LINELEN + 512];
 	va_list ap;
 	va_start(ap, fmt);
 	vsnprintf(buf, sizeof(buf), fmt, ap);
@@ -81,51 +99,3 @@ void plog(ppfd_t *p, const char *fmt, ...)
 	}
 }
 
-/* ---- ベクトル ---------------------------------------------------- */
-
-vec3_t v_make(double x, double y, double z)
-{
-	vec3_t v;
-	v.x = x;
-	v.y = y;
-	v.z = z;
-	return v;
-}
-
-vec3_t v_add(vec3_t a, vec3_t b)
-{
-	return v_make(a.x + b.x, a.y + b.y, a.z + b.z);
-}
-
-vec3_t v_sub(vec3_t a, vec3_t b)
-{
-	return v_make(a.x - b.x, a.y - b.y, a.z - b.z);
-}
-
-vec3_t v_scale(vec3_t a, double s)
-{
-	return v_make(a.x * s, a.y * s, a.z * s);
-}
-
-double v_dot(vec3_t a, vec3_t b)
-{
-	return (a.x * b.x) + (a.y * b.y) + (a.z * b.z);
-}
-
-vec3_t v_cross(vec3_t a, vec3_t b)
-{
-	return v_make((a.y * b.z) - (a.z * b.y),
-	              (a.z * b.x) - (a.x * b.z),
-	              (a.x * b.y) - (a.y * b.x));
-}
-
-double v_norm(vec3_t a)
-{
-	return sqrt(v_dot(a, a));
-}
-
-vec3_t v_unit(vec3_t a)
-{
-	const double d = v_norm(a);
-	return (d > EPS) ? v_scale(a, 1.0 / d) : v_make(0, 0, 1);
-}

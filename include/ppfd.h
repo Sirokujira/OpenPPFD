@@ -44,6 +44,12 @@ h, c, N_A はいずれも SI 定義値なので、この係数は厳密量。
 #define PHOTON_K(lam) ((lam) * 1e-3 / (H_PLANCK * C0 * N_AVOG))
 
 #define NAMELEN 32
+/*
+1 行の長さの上限。BUFSIZ は使わない : glibc 8192、macOS 1024、MSVC 512 と
+処理系で違い、実測スペクトルの表 (81 点で 900 文字) が Windows だけ途中で
+切れて PPFD が 19% 小さくなった。
+*/
+#define LINELEN 32768
 #define MAXPATCH 2400               /* 形態係数行列が N^2 doubles */
 #define MAXLAM 512                  /* 分光グリッド点数の上限 */
 
@@ -66,6 +72,7 @@ typedef struct {
 	double *w;                      /* [nlam] Σw = 1 */
 	int     i0, i1;                 /* w != 0 のビン範囲 (両端含む)。内側ループの短縮用 */
 	double  fin;                    /* 放射束のうち計算する波長範囲に入る割合 (外れが 1e-4 未満なら 1) */
+	double  mono;                   /* 単色光の波長 [nm] (単色光でなければ 0) */
 } spec_t;
 
 /* ---- 実測配光 (IESNA LM-63 / EULUMDAT) ----------------------------- */
@@ -96,6 +103,9 @@ zmax→xmax は同じ点)。鏡映群は軸ごとの無限二面体群の直積�
    (formfactor.c の説明を参照)。標本数の上限は 4x4 x 4x4。 */
 #define PLEN_N         3
 #define CANOPY_MAXSAMP 256
+#define CANOPY_SIDEDEPL 0.3         /* 側壁際の減光の係数 (拡散理論 3/π² = 0.304。canopy_column) */
+#define CANOPY_XMIN 0.05            /* 横の拡散の光学的な間隔 3 k Δ の下限 (canopy_exchange) */
+#define CANOPY_DIFFUSIVITY 2.0      /* 二流の拡散光の消散係数 / ビームの消散係数 (半球で一様な放射輝度) */
 
 #define MAXSPECT 512                /* 変換数の上限 (超えたらログに出して打ち切る) */
 typedef struct {
@@ -200,7 +210,25 @@ typedef struct {
 	int     tier;                   /* 段の番号 (同じ高さ範囲に並ぶベッドは同じ段。上から 0) */
 	int     resttop, restbot;       /* 1 : 上面 / 下面が面 (床・天井・棚板・板) に乗っていて、
 	                                   向かい合う同一平面のパッチが面を覆う (leafscatter 用) */
+	int     gn;                     /* leafdiv で割った組の先頭なら組のベッドの数 (割っていなければ 1、先頭以外は 0) */
+	double  gx0, gx1, gy0, gy1;     /* 組の先頭 : 割る前の水平範囲 */
+	double  gside;                  /* 側壁へ逃げる散乱光の減衰率 [1/m] (接する側壁の長さ / 2 / 床面積、二流) */
 } cslab_t;
+
+/* 通路に面した栽培ベッドの側面の小矩形 (散乱光を放射する面) */
+typedef struct {
+	patch_t q;                      /* 角・外向きの法線・重心・面積 */
+	int     js;                     /* ベッドの番号 */
+	int     m0, m1;                 /* 覆う層 [m0, m1) */
+	double  open;                   /* 開いた面積 [m²] (隣のベッドや板が覆う分を除く) */
+	double  norm;                   /* 放射束を過不足なく配るための係数 */
+} cface_t;
+
+/* 接して並ぶベッドの間の横の拡散 (canopy_exchange) */
+typedef struct {
+	int     a, b;                   /* ベッドの番号 */
+	double  g;                      /* 層の平均の流束の差 1 あたりにやりとりする放射束 / 層の厚さ [m] */
+} cxch_t;
 
 /* ---- 群落 (Beer-Lambert 減衰スラブ + 衝突源二流散乱) ----------------
 先頭スラブ (slab[0]) の諸元をそのまま持つ。散乱モデル (scatter) は
@@ -215,11 +243,12 @@ typedef struct {
 	/* 散乱光の還流 (leafscatter キー。既定 off = v1 と完全に同じ挙動) */
 	int     scatter;                /* 1 = 散乱をキャビティへ戻す */
 	int     nlayer;                 /* 二流の層数 (leaflayers、既定 8) */
+	int     ndivx, ndivy;           /* 群落を横に分けるカラムの数 (leafdiv、既定 1 x 1) */
 } canopy_t;
 
 /* ---- 解析コンテキスト --------------------------------------------- */
 typedef struct {
-	char      title[BUFSIZ];
+	char      title[LINELEN];
 
 	/* 分光グリッド : lam[i] = lam0 + i*dlam、ビン幅 dlam */
 	int       nlam;
@@ -263,6 +292,15 @@ typedef struct {
 
 	/* 導出量 */
 	int       npatch;
+	char      inwarn[16][200];      /* 入力の警告 (知らないキー・読めない行)。ログの先頭に出す */
+	int       targetsub;            /* 測定面のマスの中で直接光を平均する点の数 (1 辺あたり。1 = 中心だけ) */
+	int       patchsub;             /* 測定面へ届く反射光で、パッチの中の直接光の明暗を分ける数 (1 辺。1 = 分けない) */
+	int       nbin;                 /* esub の 1 辺の数 (patchsub、1 なら確認用に 2 か 3) */
+	double   *esub;                 /* [npatch*nbin*nbin*nlam] 小区画の直接光 - パッチの平均 [W/m²] (平均 0) */
+	int       inln;                 /* 読んでいる行の番号 (値の誤りの報告に使う) */
+	int       ninbad;               /* 数値として読めない値・余分な引数などの数 (0 でなければ計算しない) */
+	int       ninwarn;              /* 警告の数 (16 を超えた分は数だけ数える) */
+	int       nonconv;              /* 反復の上限で止まった (収束しなかった) 波長ビンの数 */
 	int       nsnap_moved, nsnap_ins; /* 接触線にそろえた格子線 (動かした / 挿入した本数) */
 	int       nsnap_diag;           /* 格子の軸に平行でない接触線の数 (そろえられない) */
 	unsigned char *pcov;            /* [npatch] 1 : 向かい合う面と接して覆われたパッチ (光が届かない) */
@@ -284,6 +322,16 @@ typedef struct {
 	double   *cffdn;                /* [nslab*npatch] 同 下面 */
 	double   *cfdn, *cfup;          /* [nslab*nlam*(nlayer+1)] 層界面の下向き/上向き拡散流束 */
 	double   *cbtop, *cbbot;        /* [nslab*nlam] 上面/下面から出る拡散流束 [W/m²] */
+	double   *csfr;                 /* [npatch*cnl] 側壁パッチの面積のうち層 g の側面に接する割合 */
+	double   *cside;                /* [cnl*nlam] 層 g が側壁へ当てる拡散放射照度 [W/m²] */
+	int       nsf;                  /* 通路に面したベッドの側面の小矩形の数 */
+	cface_t  *csf;                  /* [nsf] */
+	double   *csfp;                 /* [npatch*nsf] 側面の放射発散度 1 あたりのパッチの放射照度 */
+	double   *csfd;                 /* [nsf*cnl] 同 層への預け入れ [m²] */
+	double   *csfm, *csfo;          /* [nsf*nlam] 側面の放射発散度 [W/m²] と 1 つ前の反復の値 */
+	int       ncx;                  /* 接するベッドの対の数 */
+	cxch_t   *cxs;                  /* [ncx] */
+	double   *cxq;                  /* [cnl*nlam] 横の拡散で層へ入る正味の流束 [W/床 m²] */
 	double   *cabs;                 /* [nlam] 拡散場が群落内で吸収した放射束 [W] */
 	double    carea;                /* 群落の水平断面積 [m²] */
 	double   *cnorm_up, *cnorm_dn;  /* [nslab] 正規化前の Σ A_i F_i / A_c (1 が理想) */
@@ -304,7 +352,9 @@ typedef struct {
 	double    resid;
 	double    flux_total;           /* 全光源の放射束 [W] */
 	double    ppf_total;            /* 全光源の光量子束 PPF [µmol/s] */
-	double    watt_total;           /* 全光源の消費電力 [W] */
+	double    watt_total;           /* 消費電力 (input) を書いた光源の消費電力の和 [W] */
+	double    ppf_watt, lm_watt;    /* 同じ光源の PPF [µmol/s] と光束 [lm] (効率の分子) */
+	int       nwatt;                /* 消費電力を書いた光源の数 */
 	double    absorb_wall;          /* 壁が吸収した放射束 [W] */
 	double    absorb_canopy;        /* 群落が吸収した放射束 [W] = 収支の残り */
 	double    ppf_wall;             /* 壁が吸収した PPF [µmol/s] */
@@ -316,6 +366,7 @@ typedef struct {
 /* ---- プロトタイプ -------------------------------------------------- */
 
 /* utils.c */
+int     read_line(FILE *, char *, size_t);
 int     tokenize(char *, const char *, char **, int);
 int     streq_ci(const char *, const char *);
 void    *xmalloc(size_t);
@@ -324,14 +375,54 @@ double  cputime(void);
 void    plog(ppfd_t *, const char *, ...);
 
 /* vector (utils.c) */
-vec3_t  v_make(double, double, double);
-vec3_t  v_add(vec3_t, vec3_t);
-vec3_t  v_sub(vec3_t, vec3_t);
-vec3_t  v_scale(vec3_t, double);
-double  v_dot(vec3_t, vec3_t);
-vec3_t  v_cross(vec3_t, vec3_t);
-double  v_norm(vec3_t);
-vec3_t  v_unit(vec3_t);
+/* ヘッダに置いて展開させる : 遮蔽判定などの最内ループで毎回呼ぶので、別の
+   翻訳単位の関数にすると呼び出しだけで計算時間の半分を使う */
+static inline vec3_t v_make(double x, double y, double z)
+{
+	vec3_t v;
+	v.x = x;
+	v.y = y;
+	v.z = z;
+	return v;
+}
+
+static inline vec3_t v_add(vec3_t a, vec3_t b)
+{
+	return v_make(a.x + b.x, a.y + b.y, a.z + b.z);
+}
+
+static inline vec3_t v_sub(vec3_t a, vec3_t b)
+{
+	return v_make(a.x - b.x, a.y - b.y, a.z - b.z);
+}
+
+static inline vec3_t v_scale(vec3_t a, double s)
+{
+	return v_make(a.x * s, a.y * s, a.z * s);
+}
+
+static inline double v_dot(vec3_t a, vec3_t b)
+{
+	return (a.x * b.x) + (a.y * b.y) + (a.z * b.z);
+}
+
+static inline vec3_t v_cross(vec3_t a, vec3_t b)
+{
+	return v_make((a.y * b.z) - (a.z * b.y),
+	              (a.z * b.x) - (a.x * b.z),
+	              (a.x * b.y) - (a.y * b.x));
+}
+
+static inline double v_norm(vec3_t a)
+{
+	return sqrt(v_dot(a, a));
+}
+
+static inline vec3_t v_unit(vec3_t a)
+{
+	const double d = v_norm(a);
+	return (d > EPS) ? v_scale(a, 1.0 / d) : v_make(0, 0, 1);
+}
 
 /* spectrum.c */
 void    spectrum_grid(ppfd_t *);
@@ -368,9 +459,10 @@ void    canopy_field(ppfd_t *, int, const double *, double *, double *);
 double  canopy_interior(const ppfd_t *, int, int, double, double);
 double  canopy_deposit(const ppfd_t *, vec3_t, vec3_t, double, double *, double *);
 double  plen_trans(const float *, double);
+double  canopy_face_point(const ppfd_t *, int, vec3_t, vec3_t, const strans_t *, int);
 double  canopy_plane_ff_point(const ppfd_t *, vec3_t, vec3_t, const vec3_t *, const int *);
 void    canopy_column(const ppfd_t *, int, double, const double *, double, double,
-                      double *, double *, double *, double *, double *);
+                      double *, double *, double *, double *, double *, double *);
 
 /* geometry.c */
 void    setup_patch(ppfd_t *);
@@ -390,7 +482,7 @@ int     occ_aabb_overlap(const ppfd_t *, vec3_t, vec3_t, const int *);
 /* formfactor.c */
 double  ff_point_poly(vec3_t, vec3_t, const vec3_t *, int);
 double  ff_patch_poly(const patch_t *, const vec3_t *, int, int, vec3_t, vec3_t);
-double  vis_point_patch(const ppfd_t *, vec3_t, const patch_t *, const int *, int *);
+double  vis_point_patch(const ppfd_t *, vec3_t, vec3_t, const patch_t *, const int *, int *);
 double  vis_patch_patch(const ppfd_t *, const patch_t *, const patch_t *, const int *, int *);
 int     canopy_pair_samples(const ppfd_t *, const patch_t *, const vec3_t *, vec3_t,
                             const int *, vec3_t *, vec3_t *, double *);
@@ -407,7 +499,12 @@ int     spec_transforms(const ppfd_t *, strans_t *, int);
 vec3_t  spec_apply(const ppfd_t *, const strans_t *, vec3_t);
 vec3_t  spec_apply_dir(const strans_t *, vec3_t);
 int     spec_on_mirror(const ppfd_t *, const strans_t *, const patch_t *);
-double  spec_axis_map(double, double, int);
+/* 展開指数 n における軸の座標写像 (箱の長さ L) */
+static inline double spec_axis_map(double c, double L, int n)
+{
+	/* C の % は負数で符号が残るので、奇数判定はそのまま使える */
+	return ((n % 2) == 0) ? (c + ((double)n * L)) : (((double)(n + 1) * L) - c);
+}
 void    direct_point(const ppfd_t *, vec3_t, vec3_t, double *);
 void    direct_point_ex(const ppfd_t *, vec3_t, vec3_t, double *, double *, double *, unsigned char *);
 
@@ -422,6 +519,6 @@ void    solve(ppfd_t *);
 
 /* output.c */
 void    output_log(ppfd_t *);
-void    output_csv(ppfd_t *);
+int     output_csv(ppfd_t *);
 
 #endif  /* _PPFD_H_ */

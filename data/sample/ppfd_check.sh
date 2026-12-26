@@ -224,6 +224,24 @@ sed 's/ies iso\.ies/ies asym.ies rot 90/' "$SRC/photometry.ppfd" > "$WORK/phot_r
 run phot_rot.ppfd
 chkabs "rot 90 transposes map"   "$(maxdiff map_asym.csv ppfd_map_floor.csv 1)" 1e-6
 
+# IES の水平角が 90..270 なら 90-270 の面について左右対称 (LM-63)。同じ配光を
+# 0..360 で書いたものと一致する (以前は 0..90 と 270..360 を埋めず左右で 1.88 / 2.22
+# に割れていた)。90..270 以外で 0 から始まらない水平角は読めないものとして弾く
+sed 's/ies iso\.ies/ies sym360.ies/' "$SRC/photometry.ppfd" > "$WORK/phot_sym360.ppfd"
+run phot_sym360.ppfd
+cp "$WORK/ppfd_map_floor.csv" "$WORK/map_sym360.csv"
+sed 's/ies iso\.ies/ies sym90.ies/' "$SRC/photometry.ppfd" > "$WORK/phot_sym90.ppfd"
+run phot_sym90.ppfd
+chkabs "IES 90-270 == 0-360"  "$(maxdiff map_sym360.csv ppfd_map_floor.csv)" 1e-6
+sed 's/^90 100 110 /45 100 110 /' "$SRC/sym90.ies" > "$WORK/symbad.ies"
+sed 's/ies iso\.ies/ies symbad.ies/' "$SRC/photometry.ppfd" > "$WORK/phot_symbad.ppfd"
+if (cd "$WORK" && "$OPPFD" phot_symbad.ppfd > /dev/null 2>&1); then
+	echo "IES odd horizontal angles rejected -> NG (accepted)" >&2
+	status=1
+else
+	echo "IES odd horizontal angles rejected -> OK"
+fi
+
 # カタログ値 (PPF [umol/s] / 光束 [lm]) からの放射束換算。
 # 555 nm 単色なら lumens 683 がちょうど 1 W。
 sed 's/input 1\.0/input 1.0 ppf 10/' "$SRC/unit.ppfd" > "$WORK/unit_ppf.ppfd"
@@ -1018,7 +1036,7 @@ sed -e 's/^occluder = plate .*/occluder = plate 0.7 0.9 0.3 0.7 0.57 0.57 mfilm 
 run mcocc.ppfd
 chkabs "mc: specular shelf closure" "$(logval 'closure error')" 1e-12
 # 群落の横方向の散乱 (mclateral.ppfd) : 通路の鉛直面はベッドの側面からの散乱光を
-# 受ける (黒葉より明るい)。決定論の二流 (鉛直 1 次元) は横に出さない (黒葉と同じ)
+# 受ける (黒葉より明るい)
 run mclateral.ppfd
 lat1=$(sumrow aisle 5)
 sed 's/^material = leaf  gray 0.25 0.25/material = leaf  gray 0.0 0.0/' "$SRC/mclateral.ppfd" > "$WORK/mclat0.ppfd"
@@ -1315,6 +1333,34 @@ done
 sed 's/^led = .*/led = 0.5 0.5 0.9 1.0 bb iso ppf 10/' "$SRC/range.ppfd" > "$WORK/range_ppf.ppfd"
 run range_ppf.ppfd
 chk "range: ppf-rated source" "$(logval 'PPF (400-700nm)')" 10 1e-9
+# 単色光が PAR の端をまたぐ 2 ビンに配られると一部しか数えられないので警告する
+# (5 nm 刻みで 402.5 nm の線は 75% : PPF 2.53 umol/s、正しくは 3.3646)。ビンの中心に乗る線は警告しない
+sed -e 's/^spectrum = .*/spectrum = bb mono 402.5/' "$SRC/range.ppfd" > "$WORK/range_mono.ppfd"
+run range_mono.ppfd
+if grep -q 'line of spectrum "bb" is split across bins that straddle the PAR edge; PPF counts 75.0 %' "$WORK/ppfd.log"; then
+	echo "range: mono line at PAR edge warned -> OK"
+else
+	echo "range: mono line at PAR edge warned -> NG" >&2
+	status=1
+fi
+sed -e 's/^spectrum = .*/spectrum = bb mono 405/' "$SRC/range.ppfd" > "$WORK/range_mono2.ppfd"
+run range_mono2.ppfd
+chk "range: mono 405 nm on a bin centre" "$(logval 'PPF (400-700nm)')" "$(awk 'BEGIN {printf "%.9g", 405e-3 / (6.62607015e-34 * 299792458 * 6.02214076e23)}')" 1e-5
+if grep -q 'straddle the PAR edge' "$WORK/ppfd.log"; then
+	echo "range: no warning on a bin centre -> NG" >&2
+	status=1
+else
+	echo "range: no warning on a bin centre -> OK"
+fi
+# R:FR の 10 nm 帯より粗い刻みは警告する
+sed 's/^wavelength = .*/wavelength = 380 780 20/' "$SRC/range.ppfd" > "$WORK/range_coarse.ppfd"
+run range_coarse.ppfd
+if grep -q 'coarser than the 10 nm R:FR bands' "$WORK/ppfd.log"; then
+	echo "range: coarse step warned -> OK"
+else
+	echo "range: coarse step warned -> NG" >&2
+	status=1
+fi
 # 400-700 nm を覆わない範囲は警告する (PPF は計算した部分だけ)
 sed 's/^wavelength = .*/wavelength = 450 650 5/' "$SRC/range.ppfd" > "$WORK/range_narrow.ppfd"
 run range_narrow.ppfd
@@ -1324,6 +1370,526 @@ else
 	echo "range: narrow range warned -> NG" >&2
 	status=1
 fi
+
+echo "== (ai) highly reflective cavities (convergence) and physically invalid inputs =="
+# cavity.ppfd を白いフィルム ρ = 0.99 に : 壁の平均入射放射照度 = Φ / (A (1 - ρ))。
+# 以前は反復の 1 回の変化だけで止め (上限 200 回)、残りの誤差 1/(1 - ρ) 倍を
+# 見落として -13% のまま黙って出していた。いまは残りの誤差で判定する
+sed 's/gray 0\.9$/gray 0.99/' "$SRC/cavity.ppfd" > "$WORK/cavity99.ppfd"
+run cavity99.ppfd
+chk "conv: rho 0.99 mean wall irradiance" "$(logval 'mean wall irrad.')" \
+	"$(awk 'BEGIN {a = 2 * (1.2 * 0.6 + 1.2 * 0.5 + 0.6 * 0.5); printf "%.9g", 1.0 / (a * (1 - 0.99))}')" 1e-4
+chkabs "conv: rho 0.99 closure" "$(logval 'closure error')" 1e-5
+# 反復の上限で止まったら警告する (収束していない解を黙って出さない)
+sed 's/^photoperiod/solver = 200 1e-6\nphotoperiod/' "$WORK/cavity99.ppfd" > "$WORK/cavity99cap.ppfd"
+run cavity99cap.ppfd
+if grep -q 'WARNING : radiosity did not converge' "$WORK/ppfd.log"; then
+	echo "conv: non-convergence warned -> OK"
+else
+	echo "conv: non-convergence warned -> NG" >&2
+	status=1
+fi
+# 物理的にありえない入力は弾く : 反射率 > 1 / < 0、葉の ρ + τ > 1、負の LAI、
+# 負の放射束、チャンバの外の測定面、同じ名前の測定面、光を吸収する面が無いキャビティ
+for v in rho neg leaf lai flux tout tz dup lossless; do
+	case $v in
+	rho)      e='s/gray 0\.9$/gray 1.2/' ;;
+	neg)      e='s/gray 0\.9$/gray -0.1/' ;;
+	leaf)     e='s/^photoperiod/material = leaf gray 0.7 0.6\ncanopy = 0.2 0.0 2.0 0.5 leaf\nphotoperiod/' ;;
+	lai)      e='s/^photoperiod/material = leaf gray 0.1 0.1\ncanopy = 0.2 0.0 -2.0 0.5 leaf\nphotoperiod/' ;;
+	flux)     e='s/^led = 0.6 0.3 0.25 1.0/led = 0.6 0.3 0.25 -1.0/' ;;
+	tout)     e='s/^target      = mid 0.25 5 5/target = mid 0.25 5 5 0.5 1.5 0 0.6/' ;;
+	tz)       e='s/^target      = mid 0.25 5 5/target = mid 0.75 5 5/' ;;
+	dup)      e='s/^target      = mid 0.25 5 5/&\ntarget = mid 0.1 5 5/' ;;
+	lossless) e='s/gray 0\.9$/gray 1.0/' ;;
+	esac
+	sed "$e" "$SRC/cavity.ppfd" > "$WORK/invalid_$v.ppfd"
+	if (cd "$WORK" && "$OPPFD" "invalid_$v.ppfd" > /dev/null 2>&1); then
+		echo "invalid: $v rejected -> NG (accepted)" >&2
+		status=1
+	else
+		echo "invalid: $v rejected -> OK"
+	fi
+done
+
+echo "== (aj) misspelled keys and malformed lines are warned (not silently ignored) =="
+# 知らないキーは前方互換のため読み飛ばすが、綴りの誤りで意図した設定が既定値のまま
+# 計算されないよう、行番号と近いキーをログに出す (photoperiod の誤りで DLI が 33% ずれる)
+sed -e 's/^photoperiod/photoperoid/' -e 's/^target      = mid 0.25 5 5/&\nleafscatter on/' "$SRC/cavity.ppfd" > "$WORK/typo.ppfd"
+run typo.ppfd
+if grep -q 'unknown key "photoperoid" ignored (did you mean "photoperiod"?)' "$WORK/ppfd.log"; then
+	echo "typo: misspelled key warned -> OK"
+else
+	echo "typo: misspelled key warned -> NG" >&2
+	status=1
+fi
+if grep -q 'not of the form "key = value", ignored : leafscatter on' "$WORK/ppfd.log"; then
+	echo "typo: malformed line warned -> OK"
+else
+	echo "typo: malformed line warned -> NG" >&2
+	status=1
+fi
+# 正しい入力では警告しない
+run cavity.ppfd
+if grep -q 'input warning' "$WORK/ppfd.log"; then
+	echo "typo: no warning on a valid input -> NG" >&2
+	status=1
+else
+	echo "typo: no warning on a valid input -> OK"
+fi
+
+echo "== (ak) unreadable numbers, wrong value counts and duplicate names are rejected =="
+# 以前は atof / atoi が読めない文字を黙って 0 や途中までの値にしていた
+# (100mW -> 100 W、l.0 -> 0 W、O.9 -> 0)。個数の足りない範囲・div は組ごと無視、
+# 2 つ目の同名の材料も無視、降順の表は全波長が先頭の値になっていた
+sed 's/^photoperiod = 16/photoperiod = 16   # h/' "$SRC/cavity.ppfd" > "$WORK/num_ok.ppfd"
+run num_ok.ppfd
+chk "number: trailing comment accepted" "$(logval 'absorbed by walls')" 1.0 1e-4
+for v in unit letter nan int count div opt dup order pair wl per scat; do
+	case $v in
+	unit)   e='s/^led = 0.6 0.3 0.25 1.0/led = 0.6 0.3 0.25 100mW/' ;;
+	letter) e='s/gray 0\.9$/gray O.9/' ;;
+	nan)    e='s/^led = 0.6 0.3 0.25 1.0/led = 0.6 0.3 0.25 nan/' ;;
+	int)    e='s/mid 0.25 5 5/mid 0.25 5.5 5/' ;;
+	count)  e='s/mid 0.25 5 5/mid 0.25 5 5 0 0.5/' ;;
+	div)    e='s/^wall .*/wall = all white div 8/' ;;
+	opt)    e='s/gray 0\.9$/gray 0.7 specualr 0.2/' ;;
+	dup)    e='s/^wall .*/material = white gray 0.2\n&/' ;;
+	order)  e='s/gray 0\.9$/table 700:0.9 400:0.1/' ;;
+	pair)   e='s/gray 0\.9$/table 400:0.9 700;0.1/' ;;
+	wl)     e='s/^wavelength .*/wavelength = 400 700/' ;;
+	per)    e='s/^photoperiod .*/photoperiod = 30/' ;;
+	scat)   e='s/^photoperiod .*/leafscatter = ture/' ;;
+	esac
+	sed "$e" "$SRC/cavity.ppfd" > "$WORK/num_$v.ppfd"
+	if cmp -s "$SRC/cavity.ppfd" "$WORK/num_$v.ppfd" || (cd "$WORK" && "$OPPFD" "num_$v.ppfd" > /dev/null 2>&1); then
+		echo "number: $v rejected -> NG (accepted)" >&2
+		status=1
+	else
+		echo "number: $v rejected -> OK"
+	fi
+done
+# 組み込みの black を定義し直せる (以前は無視されて 0 のまま)
+sed -e 's/^material = white/material = black/' -e 's/all white/all black/' "$SRC/cavity.ppfd" > "$WORK/num_black.ppfd"
+run num_black.ppfd
+chk "number: black redefined (rho 0.9)" "$(logval 'mean wall irrad.')" "$(awk 'BEGIN {printf "%.9g", 1.0 / (3.24 * 0.1)}')" 1e-4
+# EULUMDAT の小数点のコンマ : 点で書いた同じファイルと一致 (以前は 12,5 を 12 と読み PPFD -30%)
+sed 's/ies iso\.ies/ldt asym.ldt/' "$SRC/photometry.ppfd" > "$WORK/ldt_dot.ppfd"
+run ldt_dot.ppfd
+cp "$WORK/ppfd_map_floor.csv" "$WORK/map_ldtdot.csv"
+sed 's/\./,/g' "$SRC/asym.ldt" > "$WORK/comma.ldt"
+sed 's/ies iso\.ies/ldt comma.ldt/' "$SRC/photometry.ppfd" > "$WORK/ldt_comma.ppfd"
+run ldt_comma.ppfd
+chkabs "LDT decimal comma == point" "$(maxdiff map_ldtdot.csv ppfd_map_floor.csv)" 0
+
+echo "== (al) scattered light inside the canopy: two-stream == monte carlo =="
+# 拡散光は斜めにも進むので消散係数はビームの 2 倍 (半球で一様な放射輝度)。以前は係数 1 で
+# 散乱光が抜けすぎ、群落の下が LAI 3 で +12.6%、LAI 5・ω 0.5 で +79% だった (収支は閉じる)
+cat > "$WORK/diffus.ppfd" <<'EOT'
+OpenPPFD 1 0
+wavelength = 540 570 15
+chamber = 1.5 1.5 1.2
+patchdiv = 6 6
+spectrum = g mono 555
+material = w gray 0.7
+material = leaf gray 0.1 0.08
+wall = all w
+led = 0.5 0.7 1.1 1 g beam 1
+canopy = 0.6 0.2 3 0.5 leaf
+leafscatter = on
+target = below 0.1 12 12
+target = above 0.8 12 12
+end
+EOT
+sed -e 's/^canopy .*/canopy = 0.6 0.2 5 0.5 leaf/' -e 's/gray 0.1 0.08/gray 0.25 0.25/' "$WORK/diffus.ppfd" > "$WORK/diffus5.ppfd"
+for v in diffus diffus5; do
+	sed 's/^leafscatter .*/montecarlo = 4000000 3/' "$WORK/$v.ppfd" > "$WORK/${v}mc.ppfd"
+	run "${v}mc.ppfd"
+	mcb=$(sumrow below 5); mca=$(sumrow above 5)
+	run "$v.ppfd"
+	chk "$v: below canopy == mc" "$(sumrow below 5)" "$mcb" 6e-2
+	chk "$v: above canopy == mc" "$(sumrow above 5)" "$mca" 1e-2
+	chkabs "$v: closure" "$(logval 'closure error')" 1e-5
+done
+
+echo "== (am) lamp closer to a target than one cell is warned =="
+# 測定面の値はマスの中心の値なので、光源がマス 1 個より近いと平均が決まらない
+# (20 x 20 で -38%)。警告し、勧める分割にすると細かい分割の平均と一致する
+cat > "$WORK/close.ppfd" <<'EOT'
+OpenPPFD 1 0
+wavelength = 540 570 15
+chamber = 1 1 1
+material = k gray 0
+wall = all k
+spectrum = g mono 555
+led = 0.513 0.487 0.51 1 g beam 1
+target = t 0.5 20 20
+end
+EOT
+run close.ppfd
+if grep -q 'WARNING : target "t" .*use about 150 x 150' "$WORK/ppfd.log"; then
+	echo "close lamp: warned -> OK"
+else
+	echo "close lamp: warned -> NG" >&2
+	status=1
+fi
+sed 's/^target .*/target = t 0.5 500 500/' "$WORK/close.ppfd" > "$WORK/close5.ppfd"
+run close5.ppfd
+fine=$(sumrow t 5)
+sed 's/^target .*/target = t 0.5 150 150/' "$WORK/close.ppfd" > "$WORK/close1.ppfd"
+run close1.ppfd
+chk "close lamp: suggested cells" "$(sumrow t 5)" "$fine" 1e-2
+if grep -q 'WARNING : target' "$WORK/ppfd.log"; then
+	echo "close lamp: no warning when resolved -> NG" >&2
+	status=1
+else
+	echo "close lamp: no warning when resolved -> OK"
+fi
+
+echo "== (an) box standing on the floor: visibility counts only rays in front of both faces =="
+# 可視率は両方の面の表側にある光線だけで数える。以前は箱の面の裏側へ回った部分を
+# 形態係数と可視率の両方で引き、行和が 4.3% 足りず収支が -0.62% だった
+cat > "$WORK/boxvis.ppfd" <<'EOT'
+OpenPPFD 1 0
+wavelength = 540 570 15
+chamber = 1.19 1.49 1.47
+patchdiv = 8 8
+spectrum = g mono 555
+material = w gray 0.8
+material = f gray 0.4
+wall = all w
+wall = floor f
+led = 0.778 0.651 1.219 1 g beam 1
+occluder = b 0.143 0.54 0.224 1.015 0 0.662 w
+target = up 0.926 12 12
+end
+EOT
+run boxvis.ppfd
+chkabs "box: closure" "$(logval 'closure error')" 1e-3
+chkabs "box: form factor row sums" "$(sed -n 's/.*row sum error = \([^,]*\),.*/\1/p' "$WORK/ppfd.log")" 1.2e-2
+
+echo "== (ao) shadow edges crossing the target cells (targetsub) =="
+# 中心 1 点だと影の縁がまたぐマスは全体が明か暗になる。targetsub はマスの中で直接光を平均する。
+# 黒い箱 + 点光源 + 板の床の平均は解析解がある : 全体の矩形の形態係数から影の矩形の分を引く
+# (Lambert の点光源なので cos^2 / (pi r^2) の積分)。誤差は点の間隔に比例する
+cat > "$WORK/sub1.ppfd" <<'EOT'
+OpenPPFD 1 0
+wavelength = 540 570 15
+chamber = 1 1 1
+patchdiv = 4 4
+spectrum = g mono 555
+material = k gray 0
+wall = all k
+led = 0.52 0.47 0.9 1 g beam 1
+occluder = plate 0.31 0.64 0.27 0.71 0.4 0.4 k
+target = t 0.05 6 6
+sensor = s 0 0 0.05 1 0 0.05 0 1 0.05 6 6
+end
+EOT
+sed 's/^patchdiv .*/&\ntargetsub = 64/' "$WORK/sub1.ppfd" > "$WORK/sub64.ppfd"
+sed 's/^patchdiv .*/&\ntargetsub = 16/' "$WORK/sub1.ppfd" > "$WORK/sub16.ppfd"
+sed 's/^patchdiv .*/&\ntargetsub = 0/' "$WORK/sub1.ppfd" > "$WORK/sub0.ppfd"
+exact=$(awk 'function at(x) {return atan2(x, 1)}
+function g(a, b,  p, q) {p = sqrt(a*a + h*h); q = sqrt(b*b + h*h); return (a/p*at(b/p) + b/q*at(a/q)) / (2*pi)}
+function f(x0, x1, y0, y1) {return g(x1-sx, y1-sy) - g(x0-sx, y1-sy) - g(x1-sx, y0-sy) + g(x0-sx, y0-sy)}
+BEGIN {pi = atan2(0, -1); h = 0.85; m = h / 0.5; sx = 0.52; sy = 0.47
+k = 555e-9 / (6.62607015e-34 * 299792458 * 6.02214076e23) * 1e6
+printf "%.9g", k * (f(0, 1, 0, 1) - f(sx + (0.31-sx)*m, sx + (0.64-sx)*m, sy + (0.27-sy)*m, sy + (0.71-sy)*m))}')
+run sub64.ppfd
+chk "targetsub 64 == closed form" "$(sumrow t 5)" "$exact" 5e-3
+run sub1.ppfd
+if grep -q 'WARNING : target "t" : shadow, beam or object edges' "$WORK/ppfd.log"; then
+	echo "targetsub: edge crossing warned -> OK"
+else
+	echo "targetsub: edge crossing warned -> NG" >&2
+	status=1
+fi
+run sub16.ppfd
+chk "targetsub 16 == closed form" "$(sumrow t 5)" "$exact" 5e-3
+chk "targetsub: sensor == target" "$(sumrow s 5)" "$(sumrow t 5)" 1e-5
+if grep -q 'WARNING : target' "$WORK/ppfd.log"; then
+	echo "targetsub: no warning when averaged -> NG" >&2
+	status=1
+else
+	echo "targetsub: no warning when averaged -> OK"
+fi
+if (cd "$WORK" && "$OPPFD" sub0.ppfd > /dev/null 2>&1); then
+	echo "targetsub: 0 rejected -> NG" >&2
+	status=1
+else
+	echo "targetsub: 0 rejected -> OK"
+fi
+
+echo "== (ap) scattered light lost to the side walls beside the canopy =="
+# 群落の高さにある側壁へ当たる散乱光。以前は数えず、幅 0.8 m・散乱の強い葉 (遠赤) で群落の下が
+# +36%、中が +18% だった。遠赤だけが多く出るので R:FR もずれる (R:FR は 1 波長ずつの比で見る)
+sed -e 's/^chamber .*/chamber = 0.8 0.8 1.2/' -e 's/^led .*/led = 0.4 0.4 1.1 1 g beam 1/' \
+	-e 's/gray 0.1 0.08/gray 0.45 0.4/' -e 's/^material = w .*/material = w gray 0.0/' \
+	-e 's/^target = above .*/target = mid 0.4 12 12/' "$WORK/diffus.ppfd" > "$WORK/sidewall.ppfd"
+sed 's/^leafscatter .*/montecarlo = 4000000 3/' "$WORK/sidewall.ppfd" > "$WORK/sidewallmc.ppfd"
+run sidewallmc.ppfd
+mcb=$(sumrow below 5); mcm=$(sumrow mid 5)
+run sidewall.ppfd
+chk "side walls: below canopy == mc" "$(sumrow below 5)" "$mcb" 6e-2
+chk "side walls: inside canopy == mc" "$(sumrow mid 5)" "$mcm" 6e-2
+chkabs "side walls: closure" "$(logval 'closure error')" 1e-5
+
+echo "== (aq) scattered light leaving the open sides of a bed =="
+# 通路に面したベッドの側面から出る散乱光。以前は数えず、ベッドの横の鉛直な測定面が -14%、
+# 側面に仕切りを付けたベッドの下が +24% だった (R:FR はベッドの横で 7-16% ずれていた)
+cat > "$WORK/bedside.ppfd" <<EOT
+OpenPPFD 1 0
+wavelength = 540 570 15
+chamber    = 1.2 1.0 1.0
+patchdiv   = 8 8
+spectrum = g mono 555
+material = black gray 0
+material = grey  gray 0.5
+material = leaf  gray 0.45 0.4
+wall = all black
+led = 0.35 0.5 0.9 1 g beam 1
+canopy = 0.6 0.2 3 0.5 leaf 0.2 0.5 0.2 0.8
+leafscatter = on
+target = below 0.1 12 10
+sensor = side 0.7 0.2 0.2 0.7 0.2 0.6 0.7 0.8 0.2 8 8
+end
+EOT
+sed 's/^canopy.*/&\noccluder = part 0.5 0.5 0 1 0 1 grey/' "$WORK/bedside.ppfd" > "$WORK/bedpart.ppfd"
+for v in bedside bedpart; do
+	sed 's/^leafscatter .*/montecarlo = 4000000 3/' "$WORK/$v.ppfd" > "$WORK/${v}mc.ppfd"
+	run "${v}mc.ppfd"
+	mcb=$(sumrow below 5); mcs=$(sumrow side 5)
+	run "$v.ppfd"
+	chk "$v: below canopy == mc" "$(sumrow below 5)" "$mcb" 4e-2
+	# 仕切り (側面にぴったり接する厚さ 0 の板) の向こうへは厳密に漏れない
+	if [ "$v" = bedside ]; then chk "$v: beside bed == mc" "$(sumrow side 5)" "$mcs" 4e-2
+	else chkabs "$v: nothing behind the partition" "$(sumrow side 5)" 0; fi
+	chkabs "$v: closure" "$(logval 'closure error')" 1e-5
+done
+
+echo "== (ar) unevenly lit canopy (leafdiv : lateral columns with diffusion) =="
+# 対称な光源なら 2 x 2 に割った 4 本のカラムは同じ解 = 断面全体の 1 枚 (横の拡散は 0)
+run bedscat.ppfd
+for t in above mid below; do cp "$WORK/ppfd_map_$t.csv" "$WORK/map_ld$t.csv"; done
+sed 's/^leafscatter .*/&\nleafdiv = 2 2/' "$SRC/bedscat.ppfd" > "$WORK/leafdiv22.ppfd"
+run leafdiv22.ppfd
+for t in above mid below; do
+	chkabs "leafdiv: 2x2 == one column ($t)" "$(maxdiff map_ld$t.csv ppfd_map_$t.csv)" 1e-6
+done
+# 広いベッドの左の方だけを照らす。横に一様とみなすと、暗い右の側面からも平均の明るさで
+# 散乱光が出る (測定面 side が 2 倍)。割って書いたベッド = leafdiv
+cat > "$WORK/uneven.ppfd" <<EOT
+OpenPPFD 1 0
+wavelength = 540 570 15
+chamber    = 1.9 1.0 1.0
+patchdiv   = 8 8
+spectrum = g mono 555
+material = black gray 0
+material = leaf  gray 0.45 0.4
+wall = all black
+led = 0.8 0.4 0.95 1 g beam 2
+canopy = 0.56 0.41 3.7 0.5 leaf 0 1.79 0.03 0.78
+leafscatter = on
+target = up 0.7 12 10
+sensor = side 1.83 0.03 0.42 1.83 0.03 0.56 1.83 0.78 0.42 8 8
+end
+EOT
+sed 's/^leafscatter .*/montecarlo = 6000000 3/' "$WORK/uneven.ppfd" > "$WORK/unevenmc.ppfd"
+run unevenmc.ppfd
+mcs=$(sumrow side 5)
+(cd "$WORK" && "$OPPFD" uneven.ppfd > /dev/null 2> uneven.err)
+if grep -q 'lit unevenly' "$WORK/uneven.err"; then
+	echo "leafdiv: uneven light warned -> OK"
+else
+	echo "leafdiv: uneven light warned -> NG" >&2
+	status=1
+fi
+sed 's/^leafscatter .*/&\nleafdiv = 8 4/' "$WORK/uneven.ppfd" > "$WORK/uneven84.ppfd"
+run uneven84.ppfd
+chk "leafdiv: dark side == mc" "$(sumrow side 5)" "$mcs" 6e-2
+chkabs "leafdiv: closure" "$(logval 'closure error')" 1e-5
+awk '/^canopy/ {for (i = 0; i < 2; i++) printf "canopy = 0.56 0.41 3.7 0.5 leaf %.4f %.4f 0.03 0.78\n", 0.895 * i, 0.895 * (i + 1); next} {print}' \
+	"$WORK/uneven.ppfd" > "$WORK/unevenb.ppfd"
+run unevenb.ppfd
+cp "$WORK/ppfd_map_side.csv" "$WORK/map_ldside.csv"
+sed 's/^leafscatter .*/&\nleafdiv = 2 1/' "$WORK/uneven.ppfd" > "$WORK/uneven21.ppfd"
+run uneven21.ppfd
+chkabs "leafdiv: 2x1 == two beds" "$(maxdiff map_ldside.csv ppfd_map_side.csv)" 1e-6
+
+echo "== (as) reading tables and writing results =="
+# 入出力の端で黙って別の値になっていたもの。iocase <名前> <spectrum 行> [追加の行] で
+# 入力を作り、iorun が終了コードと標準エラーを残す
+iocase() {
+	{
+		echo "OpenPPFD 1 0"
+		echo "wavelength = 380 780 5"
+		echo "patchdiv = 3 3"
+		echo "$2"
+		echo "led = 0.5 0.5 0.9 10 s ${4}"
+		echo "target = t 0.1 4 4"
+		[ -z "$3" ] || echo "$3"
+		echo "end"
+	} > "$WORK/$1.ppfd"
+}
+iorun() {
+	iorc=0
+	(cd "$WORK" && "$OPPFD" "$1.ppfd" > /dev/null 2> io.err) || iorc=$?
+}
+iook() {
+	if [ "$2" -eq 1 ]; then echo "io: $1 -> OK"; else echo "io: $1 -> NG" >&2; status=1; fi
+}
+# ioreject <名前> <標準エラーに出る語> / iowarn <同> (計算は続ける)
+ioreject() {
+	iorun "$1"
+	if [ "$iorc" -ne 0 ] && grep -q "$2" "$WORK/io.err"; then iook "$1 rejected" 1; else iook "$1 rejected" 0; fi
+}
+iowarn() {
+	iorun "$1"
+	if [ "$iorc" -eq 0 ] && grep -q "$2" "$WORK/io.err" && grep -q "$2" "$WORK/ppfd.log"; then
+		iook "$1 warned" 1; else iook "$1 warned" 0; fi
+}
+# 1 nm 刻みの表 (1 行 8900 文字。BUFSIZ は glibc 8192、macOS 1024、MSVC 512) = 同じ値のファイル
+awk 'BEGIN {for (l = 380; l <= 780; l++) printf "%d %.15f\n", l, 1e-3 + exp(-((l - 450) / 15)^2) + exp(-((l - 660) / 20)^2) + exp(-((l - 775) / 5)^2)}' > "$WORK/spd.txt"
+iocase tabfile "spectrum = s file spd.txt"
+iocase tabline "spectrum = s table $(awk '{printf " %s:%s", $1, $2}' "$WORK/spd.txt")"
+sed 's/ /,/' "$WORK/spd.txt" > "$WORK/spdcsv.txt"
+iocase tabcsv "spectrum = s file spdcsv.txt"
+run tabfile.ppfd; cp "$WORK/ppfd_map_t.csv" "$WORK/map_io.csv"
+run tabline.ppfd; chkabs "io: long line == file" "$(maxdiff map_io.csv ppfd_map_t.csv)" 0
+run tabcsv.ppfd;  chkabs "io: csv == file" "$(maxdiff map_io.csv ppfd_map_t.csv)" 0
+# 小数点のコンマ (以前は整数部だけ : 照度 -61%)、読めない行 (以前は行ごと捨てた : +24%)
+tr . , < "$WORK/spd.txt" > "$WORK/spdcomma.txt"
+sed 's/^660 1\./660 l./' "$WORK/spd.txt" > "$WORK/spdbad.txt"
+iocase comma "spectrum = s file spdcomma.txt"; ioreject comma "decimal comma"
+iocase badrow "spectrum = s file spdbad.txt";  ioreject badrow "line 281"
+# PAR の光を出さない光源の ppf (以前は消灯)、CSV のファイル名にならない名前
+iocase ppfdark "spectrum = s mono 750" "" "ppf 100"; ioreject ppfdark "ppf given for a spectrum"
+iocase slash "spectrum = s mono 555" "target = a/b 0.2 4 4"; ioreject slash "cannot be used"
+# 700 nm で 0 に落ちない表は 780 nm まで端の値が続く
+iocase tail "spectrum = s table 400:0 660:1 700:0.5"; iowarn tail "held outside"
+iocase twice "spectrum = s mono 555" "patchdiv = 4 4"; iowarn twice "already given on line 3"
+sed '/^end/d' "$WORK/tail.ppfd" > "$WORK/noend.ppfd"; iowarn noend "cut short"
+{ cat "$WORK/tail.ppfd"; echo "photoperiod = 8"; } > "$WORK/afterend.ppfd"; iowarn afterend "after \"end\""
+# 消費電力を一部の光源にだけ書いても効率は書いた光源のもの (以前は 2 倍)
+iocase onelamp "spectrum = s mono 555" "" "input 20"; run onelamp.ppfd; e1=$(logval "photon efficacy")
+iocase twolamp "spectrum = s mono 555" "led = 0.3 0.3 0.9 10 s" "input 20"; run twolamp.ppfd
+chk "io: efficacy of rated lamps" "$(logval "photon efficacy")" "$e1" 1e-9
+# 書けなかったら正常終了と言わない
+mkdir -p "$WORK/ppfd_map_nofile.csv"
+iocase nofile "spectrum = s mono 555" "target = nofile 0.2 4 4"; iorun nofile
+if [ "$iorc" -ne 0 ] && ! grep -q "normal end" "$WORK/ppfd.log"; then iook "unwritable csv is an error" 1; else iook "unwritable csv is an error" 0; fi
+
+echo "== (at) light varying inside wall patches and cells cut by objects =="
+# 測定面を箱が横切る。箱の中は光が届かず、マスの中で間接光も途切れる。箱の辺に
+# そろえた細かい測定面の平均 (マスが切れないので正しい) = 粗い測定面 + targetsub
+cat > "$WORK/cutcell.ppfd" <<EOT
+OpenPPFD 1 0
+wavelength = 540 570 15
+chamber    = 1.0 1.0 1.0
+patchdiv   = 6 6
+spectrum = g mono 555
+material = w gray 0.8
+material = q gray 0.5
+wall = all w
+led = 0.5 0.5 0.7 1 g beam 1 dir 0 0 1
+occluder = box 0.4 0.6 0.4 0.6 0.2 0.5 q
+target = fine 0.35 50 50
+target = coarse 0.35 6 6
+end
+EOT
+(cd "$WORK" && "$OPPFD" cutcell.ppfd > /dev/null 2> cutcell.err)
+if grep -q 'target "coarse".*object edges' "$WORK/cutcell.err" && ! grep -q 'target "fine"' "$WORK/cutcell.err"; then
+	echo "cut cells: only the coarse target warned -> OK"
+else
+	echo "cut cells: only the coarse target warned -> NG" >&2
+	status=1
+fi
+qf=$(sumrow fine 5)
+sed 's/^patchdiv .*/&\ntargetsub = 8/; /^target = fine/d' "$WORK/cutcell.ppfd" > "$WORK/cutcell8.ppfd"
+run cutcell8.ppfd
+chk "cut cells: targetsub == aligned fine cells" "$(sumrow coarse 5)" "$qf" 1e-2
+# 配光の縁が壁のパッチの途中を通る。器具より上の下向きの測定面には反射光だけが届く。
+# 粗い分割 + patchsub = 細かい分割
+cat > "$WORK/patchsub.ppfd" <<EOT
+OpenPPFD 1 0
+wavelength = 540 570 15
+chamber    = 1.0 1.0 1.0
+patchdiv   = 6 6
+spectrum = g mono 555
+material = w gray 0.6
+wall = all w
+led = 0.5 0.7 0.8 1 g beam 0
+sensor = up 0.1 0.1 0.85 0.1 0.9 0.85 0.9 0.1 0.85 6 6
+end
+EOT
+(cd "$WORK" && "$OPPFD" patchsub.ppfd > /dev/null 2> patchsub.err)
+if grep -q 'wall patches are coarse' "$WORK/patchsub.err"; then
+	echo "patchsub: coarse patches warned -> OK"
+else
+	echo "patchsub: coarse patches warned -> NG" >&2
+	status=1
+fi
+sed 's/^patchdiv .*/patchdiv = 16 16/' "$WORK/patchsub.ppfd" > "$WORK/patchsubf.ppfd"
+run patchsubf.ppfd
+qf=$(sumrow up 5)
+sed 's/^patchdiv .*/&\npatchsub = 4/' "$WORK/patchsub.ppfd" > "$WORK/patchsub4.ppfd"
+run patchsub4.ppfd
+chk "patchsub: coarse + patchsub == fine patches" "$(sumrow up 5)" "$qf" 1e-2
+sed 's/^patchdiv .*/&\npatchsub = 0/' "$WORK/patchsub.ppfd" > "$WORK/patchsub0.ppfd"
+if (cd "$WORK" && "$OPPFD" patchsub0.ppfd > /dev/null 2>&1); then
+	echo "patchsub: 0 rejected -> NG" >&2
+	status=1
+else
+	echo "patchsub: 0 rejected -> OK"
+fi
+# 鏡面の壁 = 2 倍の幾何 (小区画も鏡像で折り返す)
+cat > "$WORK/psmir.ppfd" <<EOT
+OpenPPFD 1 0
+wavelength = 540 570 15
+chamber    = 0.8 1.0 1.0
+patchdiv   = 4 4
+patchsub   = 2
+spectrum = g mono 555
+material = w gray 0.5
+material = m gray 0 specular 1
+wall = all w
+wall = xmin m
+led = 0.31 0.45 0.8 1 g beam 1
+occluder = s 0.2 0.47 0.23 0.71 0.33 0.33 w
+target = low 0.13 6 6
+end
+EOT
+sed -e 's/^chamber .*/chamber = 1.6 1.0 1.0/' -e '/^wall = xmin/d' \
+	-e 's/^led .*/led = 1.11 0.45 0.8 1 g beam 1\nled = 0.49 0.45 0.8 1 g beam 1/' \
+	-e 's/^occluder .*/occluder = s 1.0 1.27 0.23 0.71 0.33 0.33 w\noccluder = r 0.33 0.6 0.23 0.71 0.33 0.33 w/' \
+	-e 's/^wall = all w/&\nwall = ymin w div 4 8\nwall = ymax w div 8 4\nwall = zmin w div 8 4\nwall = zmax w div 4 8/' \
+	-e 's/^target .*/target = low 0.13 6 6 0.8 1.6 0 1/' "$WORK/psmir.ppfd" > "$WORK/psmirref.ppfd"
+run psmirref.ppfd
+cp "$WORK/ppfd_map_low.csv" "$WORK/map_psref.csv"
+run psmir.ppfd
+chkabs "patchsub: mirror == doubled box" "$(maxdiff map_psref.csv ppfd_map_low.csv)" 1e-5
+# 棚板の下の暗い床 : 狭いすき間から入る反射光だけが届く。壁のパッチとマスの中の反射光の
+# 明暗を分けないと光子追跡より 2 〜 3% 明るい (patchsub = 4 で直接光だけを分けても残る)
+cat > "$WORK/under.ppfd" <<EOT
+OpenPPFD 1 0
+wavelength = 540 570 15
+chamber    = 1.143 1.743 1.283
+patchdiv   = 6 6
+spectrum = g mono 555
+material = w gray 0.3
+material = q gray 0.8
+wall = all w
+led = 0.489 0.665 1.026 1 g beam 3
+occluder = s 0.227 1.109 0.112 1.58 0.381 0.381 q
+target = low 0.189 12 12
+end
+EOT
+sed 's/^patchdiv .*/&\nmontecarlo = 12000000 5/' "$WORK/under.ppfd" > "$WORK/undermc.ppfd"
+run undermc.ppfd
+qf=$(sumrow low 5)
+sed 's/^patchdiv .*/&\ntargetsub = 8\npatchsub = 2/' "$WORK/under.ppfd" > "$WORK/under2.ppfd"
+run under2.ppfd
+chk "patchsub: dark floor under a shelf == mc" "$(sumrow low 5)" "$qf" 1.2e-2
 
 echo
 if [ "$status" -ne 0 ]; then

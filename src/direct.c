@@ -71,13 +71,6 @@ static double axis_weight(const double *rs, int a, int n)
 	return w;
 }
 
-/* 展開指数 n における軸 a の座標写像 (箱の長さ L)。遮蔽判定 (geometry.c) も使う */
-double spec_axis_map(double c, double L, int n)
-{
-	/* C の % は負数で符号が残るので、奇数判定はそのまま使える */
-	return ((n % 2) == 0) ? (c + ((double)n * L)) : (((double)(n + 1) * L) - c);
-}
-
 /*
 鏡面反射の変換を列挙する。
 
@@ -484,7 +477,7 @@ near = 1 なら光源に近い小矩形を再帰的に割る (quad_cell)。near 
 */
 static void patch_quadrature(const ppfd_t *p, const patch_t *q, int msub, double *E, double *dp,
                              double *tmp, double *dtmp, double *seg, unsigned char *vflag,
-                             int near, int *maxdepth)
+                             int near, int *maxdepth, double *bin, int nbin)
 {
 	static const double gx[3] = {
 		0.5 * (1.0 - 0.7745966692414834), 0.5, 0.5 * (1.0 + 0.7745966692414834)
@@ -501,8 +494,19 @@ static void patch_quadrature(const ppfd_t *p, const patch_t *q, int msub, double
 
 	for (sv = 0; sv < msub; sv++) {
 		for (su = 0; su < msub; su++) {
+			/* 小矩形が入る小区画 (bin == NULL なら数えない) */
+			double *eb = (bin == NULL) ? NULL
+			           : &bin[(size_t)((((sv * nbin) / msub) * nbin) + ((su * nbin) / msub)) * p->nlam];
 			if (near) {
-				quad_cell(p, q, su * h, sv * h, h, 0, E, dp, tmp, dtmp, seg, vflag, maxdepth);
+				if (eb == NULL) {
+					quad_cell(p, q, su * h, sv * h, h, 0, E, dp, tmp, dtmp, seg, vflag, maxdepth);
+				}
+				else {
+					/* 再帰の中では足し先を分けられないので、小矩形の前後の差を取る */
+					for (i = 0; i < p->nlam; i++) eb[i] -= E[i];
+					quad_cell(p, q, su * h, sv * h, h, 0, E, dp, tmp, dtmp, seg, vflag, maxdepth);
+					for (i = 0; i < p->nlam; i++) eb[i] += E[i];
+				}
 				continue;
 			}
 			for (gv = 0; gv < 3; gv++) {
@@ -518,6 +522,9 @@ static void patch_quadrature(const ppfd_t *p, const patch_t *q, int msub, double
 					}
 					direct_point_ex(p, x, q->n, tmp, dtmp, seg, vflag);
 					for (i = 0; i < p->nlam; i++) E[i] += w * tmp[i];
+					if (eb != NULL) {
+						for (i = 0; i < p->nlam; i++) eb[i] += w * tmp[i];
+					}
 					if (dtmp != NULL) {
 						for (i = 0; i < ns * nl; i++) dp[i] += w * dtmp[i];
 					}
@@ -535,14 +542,26 @@ void direct_patch(ppfd_t *p)
 	double *cd = NULL;
 	int ip;
 	int msub = p->msub;
-	int nedge = 0, nnear = 0, depthmax = 0;
+	int nedge = 0, nnear = 0, depthmax = 0, msubf;
 
 	if (msub <= 0) {
 		msub = (p->nemit <= 8) ? 3 : ((p->nemit <= 64) ? 2 : 1);
 	}
+	if (p->patchsub > 1) {
+		/* 小矩形の境が小区画の境にそろうように */
+		p->nbin = p->patchsub;
+		msub = ((msub + p->nbin - 1) / p->nbin) * p->nbin;
+		msubf = ((((msub * 8 < 32) ? (msub * 8) : 32) + p->nbin - 1) / p->nbin) * p->nbin;
+	}
+	else {
+		/* 確認 (warn_patch_uniform) 用 : 求積の小矩形をそのまま小区画にまとめる */
+		p->nbin = (msub % 3 == 0) ? 3 : 2;
+		msubf = (msub * 8 < 32) ? (msub * 8) : 32;
+	}
 	plog(p, "direct quadrature : msub = %d (%d points/patch)\n", msub, 9 * msub * msub);
 
 	p->Ed = (double *)xcalloc((size_t)n * p->nlam, sizeof(double));
+	p->esub = (double *)xcalloc((size_t)n * p->nbin * p->nbin * p->nlam, sizeof(double));
 	if (p->canopy.scatter) {
 		/* パッチごとに分けて溜め、あとで固定順に足す (スレッド数不変のため) */
 		cd = (double *)xcalloc((size_t)n * ns * nl, sizeof(double));
@@ -560,6 +579,8 @@ void direct_patch(ppfd_t *p)
 		double *seg = (cd != NULL) ? (double *)xmalloc((size_t)nl * sizeof(double)) : NULL;
 		unsigned char *vflag = (unsigned char *)xcalloc((size_t)p->nemit, 1);
 		int edge = 0, ie, i, near = 0, mdep = 0;
+		const int nb2 = p->nbin * p->nbin;
+		double *eb = &p->esub[(size_t)ip * nb2 * p->nlam];
 
 		if (p->pcov[ip]) {
 			/* 接して覆われたパッチには光が届かない (E = 0、預け入れも 0) */
@@ -585,7 +606,8 @@ void direct_patch(ppfd_t *p)
 			                ? v_norm(v_sub(q->p[1], q->p[0])) : v_norm(v_sub(q->p[3], q->p[0]));
 			near = (cell_dist(p, q, 0.0, 0.0, 1.0) < 2.0 * ql / msub);
 		}
-		patch_quadrature(p, q, msub, E, dp, tmp, dtmp, seg, vflag, near, &mdep);
+		patch_quadrature(p, q, msub, E, dp, tmp, dtmp, seg, vflag, near, &mdep,
+		                 (msub % p->nbin == 0) ? eb : NULL, p->nbin);
 
 		/*
 		影の境界がパッチをまたぐか : 粗い求積の点で、届いた点と遮られた点が
@@ -602,12 +624,23 @@ void direct_patch(ppfd_t *p)
 			}
 		}
 		if (edge) {
-			const int msub_f = (msub * 8 < 32) ? (msub * 8) : 32;
 			for (i = 0; i < p->nlam; i++) E[i] = 0.0;
+			for (i = 0; i < nb2 * p->nlam; i++) eb[i] = 0.0;
 			if (dp != NULL) {
 				for (i = 0; i < ns * nl; i++) dp[i] = 0.0;
 			}
-			patch_quadrature(p, q, msub_f, E, dp, tmp, dtmp, seg, NULL, near, &mdep);
+			patch_quadrature(p, q, msubf, E, dp, tmp, dtmp, seg, NULL, near, &mdep,
+			                 (msubf % p->nbin == 0) ? eb : NULL, p->nbin);
+		}
+		if ((edge ? msubf : msub) % p->nbin == 0) {
+			/* 小区画の平均 (面積 1/nb2 で割る) - パッチの平均 */
+			int k;
+			for (k = 0; k < nb2; k++) {
+				for (i = 0; i < p->nlam; i++) {
+					double *v = &eb[((size_t)k * p->nlam) + i];
+					*v = (*v * nb2) - E[i];
+				}
+			}
 		}
 		nedge += edge;
 		nnear += near;
@@ -653,7 +686,7 @@ void direct_patch(ppfd_t *p)
 
 	if (nedge > 0) {
 		plog(p, "  shadow / beam edges : %d patches refined to msub = %d\n",
-			nedge, (msub * 8 < 32) ? (msub * 8) : 32);
+			nedge, msubf);
 	}
 	if (nnear > 0) {
 		/* 近くの光源の山を拾うため割った (割り足りないとログで分かるように深さも出す) */

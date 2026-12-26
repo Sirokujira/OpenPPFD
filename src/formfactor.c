@@ -227,6 +227,22 @@ static vec3_t patch_sample(const patch_t *q, int iu, int iv, int set)
 	return v_add(q->p[0], v_add(v_scale(eu, t[iu]), v_scale(ev, t[iv])));
 }
 
+/*
+点 x (法線 nx) と点 y (法線 ny) を結ぶ光線の重み = 形態係数の核
+cosθ cosθ' / r² (の π 倍)。どちらかの面の裏側なら 0。ny が零ベクトルなら
+放射側の向きは問わない。
+*/
+static double ray_weight(vec3_t x, vec3_t nx, vec3_t y, vec3_t ny)
+{
+	const vec3_t d = v_sub(y, x);
+	const double r2 = v_dot(d, d);
+	const double a = v_dot(nx, d);
+	const double b = (v_dot(ny, ny) > 0.0) ? -v_dot(ny, d) : sqrt(r2);
+
+	if (!((a > 0.0) && (b > 0.0))) return 0.0;
+	return (a * b) / (r2 * r2);
+}
+
 /* 点の並びの軸並行の外接箱 */
 static void bbox_add(vec3_t *lo, vec3_t *hi, vec3_t a)
 {
@@ -254,14 +270,22 @@ static void bbox_add(vec3_t *lo, vec3_t *hi, vec3_t a)
 「全光線が通る = 1」になるので値が跳ばない。残る段差は光線 1 本ぶん
 (1/16 または 1/256) だけ。
 
+可視率は「両方の面の表側にある光線」だけで、形態係数の核の重みで数える
+(ray_weight) :  F_影あり = ∫∫ K V / ∫∫ K × F。掛ける相手の F は相手の面の
+裏側へ回った部分を最初から除いてある (クリップと放射側の向きの判定)。以前は
+裏側の点からの光線も「箱に遮られた」と数えていたので、箱の面の平面をまたぐ
+パッチで同じ部分を 2 回引き、行和が最大 4% 足りなかった (床に置いた箱で収支
+-0.6%)。表側の標本が全部通れば厳密に 1。
+
 *refined は可視率が 0 と 1 の間 (部分的な影) になった対で 1 にする (診断)。
 n は q が鏡像パッチのときの展開指数 (実在のパッチなら NULL)。
 */
-double vis_point_patch(const ppfd_t *p, vec3_t x, const patch_t *q, const int *n, int *refined)
+double vis_point_patch(const ppfd_t *p, vec3_t x, vec3_t nx, const patch_t *q, const int *n, int *refined)
 {
 	const int nsub = 4;
 	vec3_t lo = x, hi = x;
-	int    nvis = 0, ju, jv, v;
+	double wv = 0.0, wt = 0.0;
+	int    nvis = 0, nfr = 0, ju, jv, v;
 
 	if (!occ_any(p)) return 1.0;
 	for (v = 0; v < 4; v++) bbox_add(&lo, &hi, q->p[v]);
@@ -269,20 +293,29 @@ double vis_point_patch(const ppfd_t *p, vec3_t x, const patch_t *q, const int *n
 
 	for (jv = 0; jv < nsub; jv++) {
 		for (ju = 0; ju < nsub; ju++) {
-			if (!occ_blocked_img(p, x, patch_sample(q, ju, jv, 1), n)) nvis++;
+			const vec3_t y = patch_sample(q, ju, jv, 1);
+			const double w = ray_weight(x, nx, y, q->n);
+			if (w <= 0.0) continue;
+			nfr++;
+			wt += w;
+			if (!occ_blocked_img(p, x, y, n)) {
+				nvis++;
+				wv += w;
+			}
 		}
 	}
-	if ((nvis > 0) && (nvis < nsub * nsub) && (refined != NULL)) *refined = 1;
-	return (double)nvis / (nsub * nsub);
+	if (nvis == nfr) return 1.0;
+	if ((nvis > 0) && (refined != NULL)) *refined = 1;
+	return wv / wt;
 }
 
 /* パッチ i からパッチ j の可視率 (0..1)。組み立ては vis_point_patch と同じ */
 double vis_patch_patch(const ppfd_t *p, const patch_t *qi, const patch_t *qj, const int *n, int *refined)
 {
 	const int nsub = 4;
-	const int ntot = nsub * nsub * nsub * nsub;
 	vec3_t lo = qi->p[0], hi = qi->p[0];
-	int    nvis = 0, iu, iv, ju, jv, v;
+	double wv = 0.0, wt = 0.0;
+	int    nvis = 0, nfr = 0, iu, iv, ju, jv, v;
 
 	if (!occ_any(p)) return 1.0;
 	for (v = 1; v < 4; v++) bbox_add(&lo, &hi, qi->p[v]);
@@ -294,13 +327,22 @@ double vis_patch_patch(const ppfd_t *p, const patch_t *qi, const patch_t *qj, co
 			const vec3_t si = patch_sample(qi, iu, iv, 0);
 			for (jv = 0; jv < nsub; jv++) {
 				for (ju = 0; ju < nsub; ju++) {
-					if (!occ_blocked_img(p, si, patch_sample(qj, ju, jv, 1), n)) nvis++;
+					const vec3_t y = patch_sample(qj, ju, jv, 1);
+					const double w = ray_weight(si, qi->n, y, qj->n);
+					if (w <= 0.0) continue;
+					nfr++;
+					wt += w;
+					if (!occ_blocked_img(p, si, y, n)) {
+						nvis++;
+						wv += w;
+					}
 				}
 			}
 		}
 	}
-	if ((nvis > 0) && (nvis < ntot) && (refined != NULL)) *refined = 1;
-	return (double)nvis / ntot;
+	if (nvis == nfr) return 1.0;
+	if ((nvis > 0) && (refined != NULL)) *refined = 1;
+	return wv / wt;
 }
 
 /*

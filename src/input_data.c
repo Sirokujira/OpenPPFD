@@ -12,6 +12,7 @@ input_data.c
 */
 
 #include "ppfd.h"
+#include <ctype.h>
 
 #define MAXTOKEN 512
 #define K_BOLTZ (1.380649e-23)
@@ -35,10 +36,11 @@ input_data.c
 int find_mat(const ppfd_t *p, const char *name)
 {
 	int i;
-	for (i = 0; i < p->nmat; i++) {
+	/* 入力で定義した材料を先に探す (組み込みの 0 番 black を定義し直せるように) */
+	for (i = 1; i < p->nmat; i++) {
 		if (!strcmp(p->mat[i].name, name)) return i;
 	}
-	return -1;
+	return ((p->nmat > 0) && !strcmp(p->mat[0].name, name)) ? 0 : -1;
 }
 
 int find_spec(const ppfd_t *p, const char *name)
@@ -62,26 +64,87 @@ static int faceid(const char *s)
 	return -1;
 }
 
-/* 行を 1 本読んで正規化する。EOF / "end" で 0 を返す */
-static int readline_norm(FILE *fp, char *buf, size_t sz)
+static void input_bad(ppfd_t *, const char *, const char *);
+static void input_warn(ppfd_t *, const char *);
+
+/* Windows のメモ帳などが先頭に付ける UTF-8 の BOM を外す */
+static void strip_bom(char *buf)
 {
-	while (fgets(buf, (int)sz, fp) != NULL) {
+	if (!strncmp(buf, "\xEF\xBB\xBF", 3)) memmove(buf, buf + 3, strlen(buf + 3) + 1);
+}
+
+/* 行を 1 本読んで正規化する。EOF で 0、"end" で 0 (*ended = 1) を返す */
+static int readline_norm(ppfd_t *p, FILE *fp, char *buf, size_t sz, int *lineno, int *ended)
+{
+	int rc;
+
+	*ended = 0;
+	while ((rc = read_line(fp, buf, sz)) != 0) {
 		size_t n;
+		(*lineno)++;                /* ファイル上の行番号 (警告に使う) */
+		if (*lineno == 1) strip_bom(buf);
+		if ((rc < 0) && (buf[0] != '#')) {
+			p->inln = *lineno;
+			buf[40] = '\0';
+			input_bad(p, "line too long", buf);
+			continue;
+		}
 		if (strlen(buf) <= 1) continue;
 		if (buf[0] == '#') continue;
 		n = strlen(buf);
 		while ((n > 0) && ((buf[n - 1] == '\n') || (buf[n - 1] == '\r'))) {
 			buf[--n] = '\0';
 		}
-		if (!strncmp(buf, "end", 3) && ((buf[3] == '\0') || (buf[3] == ' ') || (buf[3] == '\t'))) return 0;
+		if (!strncmp(buf, "end", 3) && ((buf[3] == '\0') || (buf[3] == ' ') || (buf[3] == '\t'))) {
+			*ended = 1;
+			return 0;
+		}
 		if (n == 0) continue;
 		return 1;
 	}
 	return 0;
 }
 
+/*
+入力の数値はすべてここを通す。atof / atoi は読めない文字を黙って 0 や途中までの
+値にする (1.0 の 1 を小文字の l で打つと 0 W、100mW が 100 W、O.7 が 0、
+0,9 が 0、1e5 回が 1 回) ので使わない。最後まで数値として読めなければ
+行番号つきで報告し、入力の読み終わりで計算を止める。
+*/
+static void input_bad(ppfd_t *p, const char *what, const char *tok)
+{
+	fprintf(stderr, "*** line %d : %s : \"%.80s\"\n", p->inln, what, tok);
+	p->ninbad++;
+}
+
+static double numf(ppfd_t *p, const char *s)
+{
+	char  *end;
+	const double v = strtod(s, &end);
+
+	/* v - v は inf / nan なら 0 にならない */
+	if ((end == s) || (*end != '\0') || !((v - v) == 0.0)) {
+		input_bad(p, "not a number", s);
+		return 0.0;
+	}
+	return v;
+}
+
+static int numi(ppfd_t *p, const char *s)
+{
+	const int    nb = p->ninbad;
+	const double v = numf(p, s);
+
+	if (p->ninbad != nb) return 0;
+	if ((v != floor(v)) || (fabs(v) > 2147483647.0)) {
+		input_bad(p, "not an integer", s);
+		return 0;
+	}
+	return (int)v;
+}
+
 /* "λ:v" または "λ:v1:v2" を分解する。戻り値 = 取れた値の数 (1 or 2)、失敗は 0 */
-static int parse_pair(const char *tok, double *lam, double *v1, double *v2)
+static int parse_pair(ppfd_t *p, const char *tok, double *lam, double *v1, double *v2)
 {
 	char   tmp[256];
 	char  *c1, *c2;
@@ -89,15 +152,18 @@ static int parse_pair(const char *tok, double *lam, double *v1, double *v2)
 	strncpy(tmp, tok, sizeof(tmp) - 1);
 	tmp[sizeof(tmp) - 1] = '\0';
 	c1 = strchr(tmp, ':');
-	if (c1 == NULL) return 0;
+	if (c1 == NULL) {
+		input_bad(p, "not of the form lambda:value", tok);
+		return 0;
+	}
 	*c1++ = '\0';
 	c2 = strchr(c1, ':');
 	if (c2 != NULL) *c2++ = '\0';
 
-	*lam = atof(tmp);
-	*v1 = atof(c1);
+	*lam = numf(p, tmp);
+	*v1 = numf(p, c1);
 	if (c2 != NULL) {
-		*v2 = atof(c2);
+		*v2 = numf(p, c2);
 		return 2;
 	}
 	return 1;
@@ -115,22 +181,113 @@ static void resample(const ppfd_t *p, const double *xl, const double *y, int n, 
 	}
 }
 
-/* "λ v [v2]" 形式のテキストを読む。戻り値 = 行数 (0 = 失敗) */
-static int read_tablefile(const char *path, double **xl, double **y1, double **y2)
+/* 波長は昇順でなければ補間できない (降順だと全波長が先頭の値になる) */
+static int table_ascending(ppfd_t *p, const double *xl, int n, const char *name)
+{
+	int i;
+	for (i = 1; i < n; i++) {
+		if (xl[i] < xl[i - 1]) {
+			input_bad(p, "wavelengths are not in ascending order", name);
+			return 0;
+		}
+	}
+	return 1;
+}
+
+/*
+表のファイルの 1 行を数値に分ける。区切りは空白・タブ・セミコロン・コンマ
+(分光器の CSV)。戻り値 = 読めた値の数 (最大 3、4 列目から先は見ない)。
+読めない文字があれば *bad にその場所を返す。
+
+コンマは小数点にも使われる (欧州の分光器の "400 0,5")。sscanf で読むと整数部
+だけが残って全部 0 か 1 の表になる (照度 -61%) ので、ほかの区切りと数字に
+挟まれたコンマが同じ行にあれば小数点とみて弾く (どちらの意味か決めない)。
+*/
+static int split_table_line(char *buf, double *v, const char **bad)
+{
+	size_t i;
+	int    tight = 0, sep = 0, n = 0;
+	char  *q;
+
+	*bad = NULL;
+	q = strchr(buf, '#');
+	if (q != NULL) *q = '\0';
+	i = strlen(buf);
+	while ((i > 0) && isspace((unsigned char)buf[i - 1])) buf[--i] = '\0';
+	while (isspace((unsigned char)*buf)) buf++;
+
+	for (i = 0; buf[i] != '\0'; i++) {
+		if (buf[i] == ',') {
+			if ((i > 0) && isdigit((unsigned char)buf[i - 1]) && isdigit((unsigned char)buf[i + 1])) tight = 1;
+		}
+		else if ((buf[i] == ';') || isspace((unsigned char)buf[i])) {
+			/* "400, 0.5" のようにコンマに添えた空白は区切りとして数えない */
+			size_t j = i;
+			while (isspace((unsigned char)buf[j])) j++;
+			if ((buf[j] != ',') && ((i == 0) || (buf[i - 1] != ','))) sep = 1;
+			if (j > i) i = j - 1;
+		}
+	}
+	if (tight && sep && (isdigit((unsigned char)buf[0]))) {
+		*bad = buf;
+		return 0;
+	}
+
+	for (q = strtok(buf, " \t\r\n;,"); (q != NULL) && (n < 3); q = strtok(NULL, " \t\r\n;,")) {
+		char *end;
+		v[n] = strtod(q, &end);
+		if ((*end != '\0') || !((v[n] - v[n]) == 0.0)) {
+			*bad = q;
+			return n;
+		}
+		n++;
+	}
+	return n;
+}
+
+/*
+"λ v [v2]" 形式のテキストを読む。戻り値 = 行数 (0 = 失敗)。
+数値の行が始まる前の、数値で始まらない行 (見出し) と値が 1 つだけの行は読み
+飛ばす。始まった後の読めない行は、黙って捨てると別の表になる (1 行で照度
++24%) ので弾く。maxcol = 2 なら 3 列目は使わないことを警告する。
+*/
+static int read_tablefile(ppfd_t *p, const char *path, double **xl, double **y1, double **y2, int maxcol)
 {
 	FILE   *fp = fopen(path, "r");
-	char    buf[BUFSIZ];
-	int     n = 0, cap = 0;
+	char    buf[LINELEN];
+	int     n = 0, cap = 0, line = 0, rc, extra = 0;
 	double *a = NULL, *b = NULL, *c = NULL;
 
 	if (fp == NULL) return 0;
 
-	while (fgets(buf, sizeof(buf), fp) != NULL) {
-		double lam = 0, v1 = 0, v2 = 0;
-		int    nv;
-		if ((buf[0] == '#') || (strlen(buf) <= 1)) continue;
-		nv = sscanf(buf, "%lf %lf %lf", &lam, &v1, &v2);
-		if (nv < 2) continue;
+	while ((rc = read_line(fp, buf, sizeof(buf))) != 0) {
+		double      v[3] = {0.0, 0.0, 0.0};
+		const char *bad;
+		int         nv;
+		line++;
+		if (line == 1) strip_bom(buf);
+		if (buf[0] == '#') continue;
+		nv = split_table_line(buf, v, &bad);
+		if (rc < 0) bad = "(line too long)";
+		if ((nv == 0) && (bad == NULL)) continue;       /* 空行 */
+		if (n == 0) {
+			if ((bad != NULL) && (nv == 0) && !isdigit((unsigned char)bad[0])) continue;   /* 見出し */
+			if ((bad == NULL) && (nv == 1)) continue;                                      /* 点数など */
+		}
+		if ((bad != NULL) || (nv < 2)) {
+			fprintf(stderr, "*** %s : line %d : %s : \"%.80s\"\n", path, line,
+				(bad == NULL) ? "a value is missing"
+				: ((nv == 0) && (strchr(bad, ',') != NULL))
+					? "decimal comma? (use a point, or commas only as separators)" : "not a number",
+				(bad == NULL) ? buf : bad);
+			p->ninbad++;
+			fclose(fp);
+			free(a);
+			free(b);
+			free(c);
+			return 0;
+		}
+		if (nv > maxcol) extra = 1;
 		if (n >= cap) {
 			cap = cap ? (2 * cap) : 64;
 			a = (double *)realloc(a, (size_t)cap * sizeof(double));
@@ -138,12 +295,23 @@ static int read_tablefile(const char *path, double **xl, double **y1, double **y
 			c = (double *)realloc(c, (size_t)cap * sizeof(double));
 			if ((a == NULL) || (b == NULL) || (c == NULL)) { fprintf(stderr, "*** out of memory\n"); exit(1); }
 		}
-		a[n] = lam;
-		b[n] = v1;
-		c[n] = (nv >= 3) ? v2 : 0.0;
+		a[n] = v[0];
+		b[n] = v[1];
+		c[n] = v[2];
 		n++;
 	}
+	if (extra) {
+		char msg[200];
+		sprintf(msg, "%.100s : only the first two columns (lambda, value) are used", path);
+		input_warn(p, msg);
+	}
 	fclose(fp);
+	if (!table_ascending(p, a, n, path)) {
+		free(a);
+		free(b);
+		free(c);
+		return 0;
+	}
 
 	*xl = a;
 	*y1 = b;
@@ -174,32 +342,38 @@ static int build_material(ppfd_t *p, pmat_t *m, char **tok, int ntok, int k)
 	*/
 	m->rhog = 0.0;
 	m->gexp = 0.0;
-	for (i = k; i + 2 < ntok; i++) {
-		if (streq_ci(tok[i], "glossy")) {
-			m->rhog = atof(tok[i + 1]);
-			m->gexp = atof(tok[i + 2]);
-			if (m->rhog < 0.0) m->rhog = 0.0;
-			if (m->rhog > 1.0) m->rhog = 1.0;
-			if (m->gexp < 0.0) m->gexp = 0.0;
-			ntok = i;
-			break;
-		}
+	/* モード名と最初の引数 (値・ファイル名) の後ろから探す。順序はどちらでもよい */
+	for (i = k + 2; i < ntok; i++) {
+		if (streq_ci(tok[i], "glossy") || streq_ci(tok[i], "specular") || streq_ci(tok[i], "mirror")) break;
 	}
-	for (i = k; i + 1 < ntok; i++) {
-		if (streq_ci(tok[i], "specular") || streq_ci(tok[i], "mirror")) {
-			m->rhos = atof(tok[i + 1]);
-			if (m->rhos < 0.0) m->rhos = 0.0;
-			if (m->rhos > 1.0) m->rhos = 1.0;
-			ntok = i;               /* 以降はモード引数から外す */
-			break;
+	{
+		int j = i;
+		while (j < ntok) {
+			if (streq_ci(tok[j], "glossy") && (j + 2 < ntok)) {
+				m->rhog = numf(p, tok[j + 1]);
+				m->gexp = numf(p, tok[j + 2]);
+				j += 3;
+			}
+			else if ((streq_ci(tok[j], "specular") || streq_ci(tok[j], "mirror")) && (j + 1 < ntok)) {
+				m->rhos = numf(p, tok[j + 1]);
+				j += 2;
+			}
+			else {
+				input_bad(p, "unexpected material option", tok[j]);
+				return 1;
+			}
 		}
+		/* 範囲外の値は 0..1 へ丸めずに弾く (1.5 を 1 と読むと別の材料になる) */
+		if ((m->rhog < 0.0) || (m->rhog > 1.0) || (m->rhos < 0.0) || (m->rhos > 1.0) || (m->gexp < 0.0)) return 1;
+		if (i < ntok) ntok = i;     /* 以降はモード引数から外す */
 	}
 
 	if (k >= ntok) return 1;
 
 	if (streq_ci(tok[k], "gray") || streq_ci(tok[k], "grey")) {
-		const double r = (k + 1 < ntok) ? atof(tok[k + 1]) : 0.0;
-		const double t = (k + 2 < ntok) ? atof(tok[k + 2]) : 0.0;
+		const double r = (k + 1 < ntok) ? numf(p, tok[k + 1]) : 0.0;
+		const double t = (k + 2 < ntok) ? numf(p, tok[k + 2]) : 0.0;
+		if ((k + 1 >= ntok) || (k + 3 < ntok)) return 1;
 		for (i = 0; i < p->nlam; i++) {
 			m->rho[i] = r;
 			m->tau[i] = t;
@@ -216,13 +390,13 @@ static int build_material(ppfd_t *p, pmat_t *m, char **tok, int ntok, int k)
 		y2 = (double *)xmalloc((size_t)nmax * sizeof(double));
 		for (j = k + 1; j < ntok; j++) {
 			double lam = 0, v1 = 0, v2 = 0;
-			if (parse_pair(tok[j], &lam, &v1, &v2) == 0) continue;
+			if (parse_pair(p, tok[j], &lam, &v1, &v2) == 0) continue;
 			xl[n] = lam;
 			y1[n] = v1;
 			y2[n] = v2;
 			n++;
 		}
-		if (n == 0) { free(xl); free(y1); free(y2); return 1; }
+		if ((n == 0) || !table_ascending(p, xl, n, "table")) { free(xl); free(y1); free(y2); return 1; }
 		resample(p, xl, y1, n, m->rho);
 		resample(p, xl, y2, n, m->tau);
 		free(xl); free(y1); free(y2);
@@ -232,7 +406,7 @@ static int build_material(ppfd_t *p, pmat_t *m, char **tok, int ntok, int k)
 		double *xl = NULL, *y1 = NULL, *y2 = NULL;
 		int     n;
 		if (k + 1 >= ntok) return 1;
-		n = read_tablefile(tok[k + 1], &xl, &y1, &y2);
+		n = read_tablefile(p, tok[k + 1], &xl, &y1, &y2, 3);
 		if (n == 0) return 1;
 		resample(p, xl, y1, n, m->rho);
 		resample(p, xl, y2, n, m->tau);
@@ -249,7 +423,7 @@ static int build_material(ppfd_t *p, pmat_t *m, char **tok, int ntok, int k)
 入る割合。範囲外の分は計算に乗らない : W 欄で与えた放射束 (スペクトル全体の
 値) にこの割合を掛けて範囲内の分だけを光源に持たせる (以前は範囲内のビンへ
 全量を押し込んでいたので、400-700 nm の計算に 730 nm の LED 1 W を入れると
-PPF が 2000 倍に、3000 K の黒体なら +56% になっていた)。外れが 1e-4 (0.01%)
+PPF が 2000 倍に、3000 K の黒体なら約 12 倍になっていた)。外れが 1e-4 (0.01%)
 未満なら厳密に 1 とする : 白色 LED の蛍光体のガウス形の裾 (380-780 nm の外へ
 1e-5 程度) のような無視できる分で値もログも変えない (ふつうの入力は 1 ビットも
 変わらない)。
@@ -301,8 +475,9 @@ static int build_spectrum(ppfd_t *p, spec_t *s, char **tok, int ntok, int k)
 		*/
 		double f;
 		int    i0;
-		if (k + 1 >= ntok) return 1;
-		f = (atof(tok[k + 1]) - p->lam0) / p->dlam;
+		if (ntok != k + 2) return 1;
+		s->mono = numf(p, tok[k + 1]);
+		f = (s->mono - p->lam0) / p->dlam;
 		if ((f < -EPS) || (f > (p->nlam - 1) + EPS)) return 2;   /* グリッド外 */
 		i0 = (int)f;
 		if (i0 >= p->nlam - 1) {
@@ -316,9 +491,9 @@ static int build_spectrum(ppfd_t *p, spec_t *s, char **tok, int ntok, int k)
 		return 0;
 	}
 	else if (streq_ci(tok[k], "gauss")) {
-		const double c = (k + 1 < ntok) ? atof(tok[k + 1]) : 0.0;
-		const double fw = (k + 2 < ntok) ? atof(tok[k + 2]) : 0.0;
-		if (fw <= 0.0) return 1;
+		const double c = (k + 1 < ntok) ? numf(p, tok[k + 1]) : 0.0;
+		const double fw = (k + 2 < ntok) ? numf(p, tok[k + 2]) : 0.0;
+		if ((fw <= 0.0) || (ntok != k + 3)) return 1;
 		for (i = 0; i < p->nlam; i++) {
 			const double t = (p->lam[i] - c) / fw;
 			s->w[i] = exp(-4.0 * log(2.0) * t * t);
@@ -332,11 +507,12 @@ static int build_spectrum(ppfd_t *p, spec_t *s, char **tok, int ntok, int k)
 		int j;
 		int npeak = 0;
 		double wsum = 0.0, wout = 0.0;
+		if (((ntok - k - 1) % 3) != 0) return 1;         /* 3 つ組になっていない */
 		for (j = k + 1; j + 2 < ntok; j += 3) {
-			const double c = atof(tok[j]);
-			const double fw = atof(tok[j + 1]);
-			const double a = atof(tok[j + 2]);
-			if (fw <= 0.0) continue;
+			const double c = numf(p, tok[j]);
+			const double fw = numf(p, tok[j + 1]);
+			const double a = numf(p, tok[j + 2]);
+			if ((fw <= 0.0) || (a < 0.0)) return 1;           /* 負の放射束は無い */
 			for (i = 0; i < p->nlam; i++) {
 				const double t = (p->lam[i] - c) / fw;
 				s->w[i] += a * exp(-4.0 * log(2.0) * t * t);
@@ -352,8 +528,8 @@ static int build_spectrum(ppfd_t *p, spec_t *s, char **tok, int ntok, int k)
 		return 0;
 	}
 	else if (streq_ci(tok[k], "blackbody")) {
-		const double T = (k + 1 < ntok) ? atof(tok[k + 1]) : 0.0;
-		if (T <= 0.0) return 1;
+		const double T = (k + 1 < ntok) ? numf(p, tok[k + 1]) : 0.0;
+		if ((T <= 0.0) || (ntok != k + 2)) return 1;
 		for (i = 0; i < p->nlam; i++) {
 			const double lm = p->lam[i] * 1e-9;
 			const double x = (H_PLANCK * C0) / (lm * K_BOLTZ * T);
@@ -385,10 +561,12 @@ static int build_spectrum(ppfd_t *p, spec_t *s, char **tok, int ntok, int k)
 	}
 	else if (streq_ci(tok[k], "table") || streq_ci(tok[k], "file")) {
 		double *xl = NULL, *y1 = NULL, *y2 = NULL;
+		double  neg = 0.0, pos = 0.0, ext = 0.0;
+		char    msg[256];
 		int     n = 0;
 		if (streq_ci(tok[k], "file")) {
 			if (k + 1 >= ntok) return 1;
-			n = read_tablefile(tok[k + 1], &xl, &y1, &y2);
+			n = read_tablefile(p, tok[k + 1], &xl, &y1, &y2, 2);
 		}
 		else {
 			int j;
@@ -399,14 +577,17 @@ static int build_spectrum(ppfd_t *p, spec_t *s, char **tok, int ntok, int k)
 			y2 = (double *)xmalloc((size_t)nmax * sizeof(double));
 			for (j = k + 1; j < ntok; j++) {
 				double lam = 0, v1 = 0, v2 = 0;
-				if (parse_pair(tok[j], &lam, &v1, &v2) == 0) continue;
+				if (parse_pair(p, tok[j], &lam, &v1, &v2) != 1) {
+					if (strchr(tok[j], ':') != NULL) input_bad(p, "a spectrum takes lambda:value", tok[j]);
+					continue;
+				}
 				xl[n] = lam;
 				y1[n] = v1;
 				y2[n] = v2;
 				n++;
 			}
 		}
-		if (n == 0) { free(xl); free(y1); free(y2); return 1; }
+		if ((n == 0) || !table_ascending(p, xl, n, "table")) { free(xl); free(y1); free(y2); return 1; }
 		/*
 		テーブルは分光放射束密度 [W/nm 相対]。グリッド中心で標本化して
 		ビン重みにする (どのみち総和 1 へ正規化するので dλ 倍は不要)。
@@ -415,7 +596,27 @@ static int build_spectrum(ppfd_t *p, spec_t *s, char **tok, int ntok, int k)
 		*/
 		resample(p, xl, y1, n, s->w);
 		for (i = 0; i < p->nlam; i++) {
-			if (s->w[i] < 0.0) s->w[i] = 0.0;
+			if (s->w[i] < 0.0) {
+				neg -= s->w[i];                 /* 実測の雑音なら僅か */
+				s->w[i] = 0.0;
+			}
+			pos += s->w[i];
+			if ((p->lam[i] < xl[0]) || (p->lam[i] > xl[n - 1])) ext += s->w[i];
+		}
+		if (pos <= 0.0) {
+			input_bad(p, "spectrum is zero over the computed wavelength range", s->name);
+			free(xl); free(y1); free(y2);
+			return 1;
+		}
+		if (neg > 0.01 * pos) {
+			sprintf(msg, "spectrum \"%s\" : negative values (%.3g %% of the total) are taken as 0",
+				s->name, 100.0 * neg / pos);
+			input_warn(p, msg);
+		}
+		if (ext > 0.01 * pos) {
+			sprintf(msg, "spectrum \"%s\" : the table covers %g - %g nm; its end values are held outside, which "
+				"is %.3g %% of the flux (add points with 0)", s->name, xl[0], xl[n - 1], 100.0 * ext / pos);
+			input_warn(p, msg);
 		}
 		spec_normalize(s->w, p->nlam);
 		/* 表の範囲のうち計算する波長範囲に入る割合 (表は区分線形、表の外は数えない) */
@@ -515,7 +716,8 @@ static int emitter_options(ppfd_t *p, emitter_t *e, char **tok, int ntok, int k)
 
 	while (k < ntok) {
 		if (streq_ci(tok[k], "beam") && (k + 1 < ntok)) {
-			e->mexp = atof(tok[k + 1]);
+			e->mexp = numf(p, tok[k + 1]);
+			if (e->mexp < 0.0) return 1;        /* 負は等方の印に使っている (等方は iso) */
 			k += 2;
 		}
 		else if (streq_ci(tok[k], "iso")) {
@@ -523,21 +725,26 @@ static int emitter_options(ppfd_t *p, emitter_t *e, char **tok, int ntok, int k)
 			k += 1;
 		}
 		else if (streq_ci(tok[k], "dir") && (k + 3 < ntok)) {
-			e->dir = v_unit(v_make(atof(tok[k + 1]), atof(tok[k + 2]), atof(tok[k + 3])));
+			const vec3_t dv = v_make(numf(p, tok[k + 1]), numf(p, tok[k + 2]), numf(p, tok[k + 3]));
+			if (v_norm(dv) <= 0.0) return 1;
+			e->dir = v_unit(dv);
 			k += 4;
 		}
 		else if (streq_ci(tok[k], "size") && (k + 2 < ntok)) {
-			e->wsize = atof(tok[k + 1]);
-			e->hsize = atof(tok[k + 2]);
+			e->wsize = numf(p, tok[k + 1]);
+			e->hsize = numf(p, tok[k + 2]);
+			if ((e->wsize < 0.0) || (e->hsize < 0.0)) return 1;
 			k += 3;
 			if ((k + 1 < ntok) && (tok[k][0] >= '0') && (tok[k][0] <= '9')) {
-				e->nu = atoi(tok[k]);
-				e->nv = atoi(tok[k + 1]);
+				e->nu = numi(p, tok[k]);
+				e->nv = numi(p, tok[k + 1]);
+				if ((e->nu < 1) || (e->nv < 1)) return 1;
 				k += 2;
 			}
 		}
 		else if (streq_ci(tok[k], "input") && (k + 1 < ntok)) {
-			e->watt = atof(tok[k + 1]);
+			e->watt = numf(p, tok[k + 1]);
+			if (e->watt < 0.0) return 1;
 			k += 2;
 		}
 		else if ((streq_ci(tok[k], "ies") || streq_ci(tok[k], "ldt")) && (k + 1 < ntok)) {
@@ -549,17 +756,27 @@ static int emitter_options(ppfd_t *p, emitter_t *e, char **tok, int ntok, int k)
 			k += 2;
 		}
 		else if (streq_ci(tok[k], "rot") && (k + 1 < ntok)) {
-			e->crot = atof(tok[k + 1]);
+			e->crot = numf(p, tok[k + 1]);
 			k += 2;
 		}
 		else if (streq_ci(tok[k], "ppf") && (k + 1 < ntok)) {
 			/* 放射束をカタログの PPF [µmol/s] で与える (W 欄は無視される) */
-			e->flux = flux_from_ppf(p, e->ispec, atof(tok[k + 1]));
+			const double q = numf(p, tok[k + 1]);
+			e->flux = flux_from_ppf(p, e->ispec, q);
+			if ((q > 0.0) && (e->flux <= 0.0)) {
+				/* 遠赤だけの光源など。以前は放射束 0 (消灯) として計算していた */
+				input_bad(p, "ppf given for a spectrum that emits no light in 400-700 nm", p->spec[e->ispec].name);
+			}
 			bycat = 1;
 			k += 2;
 		}
 		else if (streq_ci(tok[k], "lumens") && (k + 1 < ntok)) {
-			e->flux = flux_from_lm(p, e->ispec, atof(tok[k + 1]));
+			const double q = numf(p, tok[k + 1]);
+			e->flux = flux_from_lm(p, e->ispec, q);
+			if ((q > 0.0) && (e->flux <= 0.0)) {
+				/* 遠赤だけの光源など。以前は放射束 0 (消灯) として計算していた */
+				input_bad(p, "lumens given for a spectrum that emits no visible light", p->spec[e->ispec].name);
+			}
 			bycat = 1;
 			k += 2;
 		}
@@ -812,35 +1029,150 @@ static double panel_box_area(const panel_t *pn, const double *lo, const double *
 	return area;
 }
 
+/*
+知らないキー・読めない行の警告。前方互換のため計算は止めない (読み飛ばす) が、
+綴りの誤り (leafscater, photoperoid, actionspektrum) を黙って読み飛ばすと、
+意図した設定 (散乱、日長、作用曲線) が既定値のまま計算されて気づけない
+(photoperiod の綴りの誤りで DLI が 33% ずれる)。標準エラーとログに出す。
+*/
+static void input_warn(ppfd_t *p, const char *msg)
+{
+	fprintf(stderr, "*** warning : %s\n", msg);
+	if (p->ninwarn < 16) {
+		size_t n = strlen(msg);
+		if (n > sizeof(p->inwarn[0]) - 1) n = sizeof(p->inwarn[0]) - 1;
+		memcpy(p->inwarn[p->ninwarn], msg, n);
+		p->inwarn[p->ninwarn][n] = '\0';
+	}
+	p->ninwarn++;
+}
+
+/* 2 つの短い文字列の編集距離 (Levenshtein、大文字小文字を区別しない、64 文字まで) */
+static int edit_distance(const char *a, const char *b)
+{
+	int d[65][65];
+	int la = (int)strlen(a), lb = (int)strlen(b), i, j;
+	if (la > 64) la = 64;
+	if (lb > 64) lb = 64;
+	for (i = 0; i <= la; i++) d[i][0] = i;
+	for (j = 0; j <= lb; j++) d[0][j] = j;
+	for (i = 1; i <= la; i++) {
+		for (j = 1; j <= lb; j++) {
+			const int c = (tolower((unsigned char)a[i - 1]) == tolower((unsigned char)b[j - 1])) ? 0 : 1;
+			int m = d[i - 1][j] + 1;
+			if (d[i][j - 1] + 1 < m) m = d[i][j - 1] + 1;
+			if (d[i - 1][j - 1] + c < m) m = d[i - 1][j - 1] + c;
+			d[i][j] = m;
+		}
+	}
+	return d[la][lb];
+}
+
+/* 行末の # 以降はコメント。戻り値 = 残りのトークン数 */
+static int strip_comment(char **token, int ntok)
+{
+	int i;
+	for (i = 0; i < ntok; i++) {
+		if (token[i][0] == '#') return i;
+	}
+	return ntok;
+}
+
+/*
+値の個数の検査。省略できる組 (範囲の 4 個、div の 3 個) が途中で切れていると
+以前は組ごと黙って無視して既定値で計算していた。余分な値も、綴りの誤りや
+値のずれなので弾く。戻り値 0 = 正しい。
+*/
+static int check_count(ppfd_t *p, const char *key, int ntok)
+{
+	static const struct { const char *key; int n1, n2; } tbl[] = {     /* "key =" の後の個数 */
+		{"wavelength", 3, 3}, {"actionspectrum", 2, 2}, {"chamber", 3, 3}, {"patchdiv", 2, 2},
+		{"photoperiod", 1, 1}, {"solver", 1, 2}, {"quadrature", 1, 1}, {"targetsub", 1, 1}, {"patchsub", 1, 1}, {"specbounce", 1, 1},
+		{"montecarlo", 1, 2}, {"leafscatter", 1, 1}, {"leaflayers", 1, 1}, {"leafdiv", 2, 2}, {"band", 3, 3},
+		{"wall", 2, 5}, {"occluder", 8, 11}, {"panel", 11, 14}, {"canopy", 5, 9},
+		{"target", 4, 8}, {"sensor", 12, 12}
+	};
+	const int n = ntok - 2;
+	char what[80];
+	int  i;
+
+	for (i = 0; i < (int)(sizeof(tbl) / sizeof(tbl[0])); i++) {
+		if (strcmp(key, tbl[i].key)) continue;
+		if ((n == tbl[i].n1) || (n == tbl[i].n2)) return 0;
+		if (tbl[i].n1 == tbl[i].n2) sprintf(what, "%d values given, %d expected", n, tbl[i].n1);
+		else sprintf(what, "%d values given, %d or %d expected", n, tbl[i].n1, tbl[i].n2);
+		input_bad(p, what, key);
+		return 1;
+	}
+	return 0;
+}
+
+static void warn_unknown_key(ppfd_t *p, const char *key, int line)
+{
+	static const char *known[] = {
+		"title", "wavelength", "chamber", "patchdiv", "photoperiod", "solver", "quadrature", "targetsub", "patchsub",
+		"specbounce", "actionspectrum", "montecarlo", "material", "spectrum", "led", "array",
+		"wall", "occluder", "panel", "cylinder", "canopy", "leafscatter", "leaflayers", "leafdiv",
+		"target", "sensor", "band"
+	};
+	const int nk = (int)(sizeof(known) / sizeof(known[0]));
+	char msg[200];
+	int  k, best = -1, bd = 1000;
+	for (k = 0; k < nk; k++) {
+		const int dd = edit_distance(key, known[k]);
+		if (dd < bd) { bd = dd; best = k; }
+	}
+	if ((best >= 0) && (bd <= 3)) {
+		sprintf(msg, "line %d : unknown key \"%.40s\" ignored (did you mean \"%s\"?)", line, key, known[best]);
+	}
+	else {
+		sprintf(msg, "line %d : unknown key \"%.40s\" ignored", line, key);
+	}
+	input_warn(p, msg);
+}
+
+/* 1 度しか書けないキー (2 度書くと後の値だけが効く) */
+#define NSINGLE 15
+static const char *single_key[NSINGLE] = {
+	"wavelength", "actionspectrum", "chamber", "patchdiv", "photoperiod", "solver", "quadrature",
+	"targetsub", "patchsub", "specbounce", "montecarlo", "leafscatter", "leaflayers", "leafdiv", "title"
+};
+
 int input_data(FILE *fp, ppfd_t *p)
 {
-	int    nline = 0, ierr = 0;
-	char   strline[BUFSIZ], strsave[BUFSIZ];
+	int    nline = 0, ierr = 0, lineno = 0, ended = 0;
+	int    seen[NSINGLE];
+	char   strline[LINELEN], strsave[LINELEN];
 	char  *token[MAXTOKEN];
 	const char sep[] = " \t";
 	int    cmat = 0, cspec = 0, cemit = 0, ctarget = 0, cband = 0, cocc = 0, cslab = 0, cpanel = 0;
-	int    ccyl = 0;
+	int    ccyl = 0, ntok2;
 	int    i;
 	double *ax_lam = NULL, *ax_v = NULL, *ax_v2 = NULL;
 	int    nax = 0;
 
 	/* 既定値 */
 	memset(p, 0, sizeof(ppfd_t));
+	memset(seen, 0, sizeof(seen));
 	p->lam0 = 380.0;
 	p->dlam = 5.0;
 	p->nlam = 81;                   /* 380..780 nm */
 	p->Lx = p->Ly = p->Lz = 1.0;
 	p->ndivu = p->ndivv = 6;
 	p->photoperiod = 16.0;
-	p->maxiter = 200;
+	p->maxiter = 20000;   /* 上限。ふつうは数十〜数百回で収束して抜ける (実際の回数はログ) */
 	p->converg = 1e-6;
 	p->canopy.k0 = 0.5;
 	p->canopy.nlayer = 8;
+	p->canopy.ndivx = 1;
+	p->canopy.ndivy = 1;
+	p->targetsub = 1;
+	p->patchsub = 1;
 	p->mc_seed = 1;
 	p->specbounce = 2;
 
 	/* ---- 1 回目 : 分光グリッドと作用曲線を確定する ---------------- */
-	while (readline_norm(fp, strline, sizeof(strline))) {
+	while (readline_norm(p, fp, strline, sizeof(strline), &lineno, &ended)) {
 		int ntok;
 		strcpy(strsave, strline);
 		ntok = tokenize(strline, sep, token, MAXTOKEN);
@@ -849,12 +1181,14 @@ int input_data(FILE *fp, ppfd_t *p)
 			continue;
 		}
 		nline++;
+		p->inln = lineno;
+		ntok = strip_comment(token, ntok);
 		if ((ntok < 3) || strcmp(token[1], "=")) continue;
 
 		if (!strcmp(token[0], "wavelength") && (ntok >= 5)) {
-			const double l1 = atof(token[2]);
-			const double l2 = atof(token[3]);
-			const double dl = atof(token[4]);
+			const double l1 = numf(p, token[2]);
+			const double l2 = numf(p, token[3]);
+			const double dl = numf(p, token[4]);
 			if ((dl <= 0.0) || (l2 <= l1)) {
 				fprintf(stderr, "*** invalid wavelength data\n");
 				ierr = 1;
@@ -867,19 +1201,38 @@ int input_data(FILE *fp, ppfd_t *p)
 			}
 		}
 		else if (!strcmp(token[0], "actionspectrum") && (ntok >= 4) && streq_ci(token[2], "file")) {
-			nax = read_tablefile(token[3], &ax_lam, &ax_v, &ax_v2);
+			nax = read_tablefile(p, token[3], &ax_lam, &ax_v, &ax_v2, 2);
 			if (nax == 0) {
 				fprintf(stderr, "*** cannot read actionspectrum file : %s\n", token[3]);
 				ierr = 1;
 			}
 		}
 	}
-	if (ierr) return ierr;
+	if (ierr || (p->ninbad > 0)) return 1;
 
 	spectrum_grid(p);
 	if (nax > 0) {
 		p->action = (double *)xmalloc((size_t)p->nlam * sizeof(double));
 		resample(p, ax_lam, ax_v, nax, p->action);
+		{
+			/* % で書いた表 (YPFD が 100 倍) と、PAR を覆わない表を知らせる */
+			double vmax = 0.0, vmin = 0.0;
+			char   msg[200];
+			for (i = 0; i < nax; i++) {
+				if (ax_v[i] > vmax) vmax = ax_v[i];
+				if (ax_v[i] < vmin) vmin = ax_v[i];
+			}
+			if ((vmax > 1.5) || (vmin < 0.0)) {
+				sprintf(msg, "actionspectrum : values run from %g to %g; YPFD expects relative values with a peak of 1",
+					vmin, vmax);
+				input_warn(p, msg);
+			}
+			if ((ax_lam[0] > 400.0) || (ax_lam[nax - 1] < 700.0)) {
+				sprintf(msg, "actionspectrum : the table covers %g - %g nm; its end values are held over the rest of "
+					"400 - 700 nm", ax_lam[0], ax_lam[nax - 1]);
+				input_warn(p, msg);
+			}
+		}
 		free(ax_lam); free(ax_v); free(ax_v2);
 	}
 	spectrum_builtin(p);
@@ -895,7 +1248,8 @@ int input_data(FILE *fp, ppfd_t *p)
 	/* ---- 2 回目 : 本体 -------------------------------------------- */
 	rewind(fp);
 	nline = 0;
-	while (readline_norm(fp, strline, sizeof(strline))) {
+	lineno = 0;
+	while (readline_norm(p, fp, strline, sizeof(strline), &lineno, &ended)) {
 		int ntok;
 		strcpy(strsave, strline);
 		ntok = tokenize(strline, sep, token, MAXTOKEN);
@@ -904,8 +1258,32 @@ int input_data(FILE *fp, ppfd_t *p)
 			continue;
 		}
 		nline++;
-		if (ntok < 3) continue;
-		if (strcmp(token[1], "=")) continue;
+		p->inln = lineno;
+		if (ntok >= MAXTOKEN) {
+			input_bad(p, "too many values on one line", token[0]);
+			continue;
+		}
+		if ((ntok > 0) && strcmp(token[0], "title")) ntok = strip_comment(token, ntok);
+		if ((ntok < 3) || strcmp(token[1], "=")) {
+			/* "key = value" の形でない行 (= や値が抜けた行) */
+			char msg[200];
+			if (ntok == 0) continue;
+			sprintf(msg, "line %d : not of the form \"key = value\", ignored : %.120s", lineno, strsave);
+			input_warn(p, msg);
+			continue;
+		}
+
+		if (check_count(p, token[0], ntok)) continue;
+		for (i = 0; i < NSINGLE; i++) {
+			char msg[200];
+			if (strcmp(token[0], single_key[i])) continue;
+			if (seen[i] > 0) {
+				sprintf(msg, "line %d : \"%s\" was already given on line %d; the last one is used",
+					lineno, token[0], seen[i]);
+				input_warn(p, msg);
+			}
+			seen[i] = lineno;
+		}
 
 		if (!strcmp(token[0], "title")) {
 			const char *q = strstr(strsave, "=");
@@ -917,9 +1295,9 @@ int input_data(FILE *fp, ppfd_t *p)
 		}
 		else if (!strcmp(token[0], "chamber")) {
 			if (ntok < 5) { fprintf(stderr, "*** invalid chamber data\n"); ierr = 1; continue; }
-			p->Lx = atof(token[2]);
-			p->Ly = atof(token[3]);
-			p->Lz = atof(token[4]);
+			p->Lx = numf(p, token[2]);
+			p->Ly = numf(p, token[3]);
+			p->Lz = numf(p, token[4]);
 			if ((p->Lx <= 0) || (p->Ly <= 0) || (p->Lz <= 0)) {
 				fprintf(stderr, "*** invalid chamber data\n");
 				ierr = 1;
@@ -927,8 +1305,8 @@ int input_data(FILE *fp, ppfd_t *p)
 		}
 		else if (!strcmp(token[0], "patchdiv")) {
 			if (ntok < 4) { fprintf(stderr, "*** invalid patchdiv data\n"); ierr = 1; continue; }
-			p->ndivu = atoi(token[2]);
-			p->ndivv = atoi(token[3]);
+			p->ndivu = numi(p, token[2]);
+			p->ndivv = numi(p, token[3]);
 			if ((p->ndivu < 1) || (p->ndivv < 1)) {
 				fprintf(stderr, "*** invalid patchdiv data\n");
 				ierr = 1;
@@ -938,6 +1316,11 @@ int input_data(FILE *fp, ppfd_t *p)
 			pmat_t m;
 			memset(&m, 0, sizeof(m));
 			strncpy(m.name, token[2], NAMELEN - 1);
+			if (find_mat(p, m.name) >= 1) {
+				/* 先に書いた方だけが使われるので、2 つ目は黙って無視されていた */
+				input_bad(p, "material defined twice", m.name);
+				continue;
+			}
 			if (build_material(p, &m, token, ntok, 3)) {
 				fprintf(stderr, "*** invalid material data : %s\n", strsave);
 				ierr = 1;
@@ -951,6 +1334,11 @@ int input_data(FILE *fp, ppfd_t *p)
 			int    rc;
 			memset(&s, 0, sizeof(s));
 			strncpy(s.name, token[2], NAMELEN - 1);
+			if (find_spec(p, s.name) >= 0) {
+				/* 先に書いた方だけが使われるので、2 つ目は黙って無視されていた */
+				input_bad(p, "spectrum defined twice", s.name);
+				continue;
+			}
 			rc = build_spectrum(p, &s, token, ntok, 3);
 			if (rc == 2) {
 				fprintf(stderr, "*** spectrum \"%s\" : wavelength outside the [%g, %g] nm grid\n",
@@ -971,9 +1359,13 @@ int input_data(FILE *fp, ppfd_t *p)
 			/* wall = <面> <材料名> [div <nu> <nv>] */
 			int im, f, du = 0, dv = 0;
 			if (ntok < 4) { fprintf(stderr, "*** invalid wall data\n"); ierr = 1; continue; }
-			if ((ntok >= 7) && streq_ci(token[4], "div")) {
-				du = atoi(token[5]);
-				dv = atoi(token[6]);
+			if ((ntok >= 7) && !streq_ci(token[4], "div")) {
+				input_bad(p, "expected div", token[4]);
+				continue;
+			}
+			if (ntok >= 7) {
+				du = numi(p, token[5]);
+				dv = numi(p, token[6]);
 				if ((du < 1) || (dv < 1)) {
 					fprintf(stderr, "*** invalid wall div : %s %s\n", token[5], token[6]);
 					ierr = 1;
@@ -1017,8 +1409,8 @@ int input_data(FILE *fp, ppfd_t *p)
 			/* led = x y z W spectrum [options] */
 			if (ntok < 7) { fprintf(stderr, "*** invalid led data\n"); ierr = 1; continue; }
 			memset(&e, 0, sizeof(e));
-			e.pos = v_make(atof(token[2]), atof(token[3]), atof(token[4]));
-			e.flux = atof(token[5]);
+			e.pos = v_make(numf(p, token[2]), numf(p, token[3]), numf(p, token[4]));
+			e.flux = numf(p, token[5]);
 			e.ispec = find_spec(p, token[6]);
 			if (e.ispec < 0) {
 				fprintf(stderr, "*** unknown spectrum : %s\n", token[6]);
@@ -1043,15 +1435,15 @@ int input_data(FILE *fp, ppfd_t *p)
 			int    ax, ay, nxa, nya;
 			double x0, y0, z0, px, py;
 			if (ntok < 11) { fprintf(stderr, "*** invalid array data\n"); ierr = 1; continue; }
-			x0 = atof(token[2]);
-			y0 = atof(token[3]);
-			z0 = atof(token[4]);
-			nxa = atoi(token[5]);
-			nya = atoi(token[6]);
-			px = atof(token[7]);
-			py = atof(token[8]);
+			x0 = numf(p, token[2]);
+			y0 = numf(p, token[3]);
+			z0 = numf(p, token[4]);
+			nxa = numi(p, token[5]);
+			nya = numi(p, token[6]);
+			px = numf(p, token[7]);
+			py = numf(p, token[8]);
 			memset(&e0, 0, sizeof(e0));
-			e0.flux = atof(token[9]);
+			e0.flux = numf(p, token[9]);
 			e0.ispec = find_spec(p, token[10]);
 			if (e0.ispec < 0) {
 				fprintf(stderr, "*** unknown spectrum : %s\n", token[10]);
@@ -1082,15 +1474,15 @@ int input_data(FILE *fp, ppfd_t *p)
 			if (ntok < 6) { fprintf(stderr, "*** invalid target data\n"); ierr = 1; continue; }
 			memset(&t, 0, sizeof(t));
 			strncpy(t.name, token[2], NAMELEN - 1);
-			t.z = atof(token[3]);
-			t.nx = atoi(token[4]);
-			t.ny = atoi(token[5]);
+			t.z = numf(p, token[3]);
+			t.nx = numi(p, token[4]);
+			t.ny = numi(p, token[5]);
 			if ((t.nx < 1) || (t.ny < 1)) { fprintf(stderr, "*** invalid target data\n"); ierr = 1; continue; }
 			if (ntok >= 10) {
-				t.x0 = atof(token[6]);
-				t.x1 = atof(token[7]);
-				t.y0 = atof(token[8]);
-				t.y1 = atof(token[9]);
+				t.x0 = numf(p, token[6]);
+				t.x1 = numf(p, token[7]);
+				t.y0 = numf(p, token[8]);
+				t.y1 = numf(p, token[9]);
 			}
 			else {
 				t.x0 = 0.0;
@@ -1115,11 +1507,11 @@ int input_data(FILE *fp, ppfd_t *p)
 			memset(&t, 0, sizeof(t));
 			strncpy(t.name, token[2], NAMELEN - 1);
 			t.sensor = 1;
-			t.org = v_make(atof(token[3]), atof(token[4]), atof(token[5]));
-			t.eu  = v_sub(v_make(atof(token[6]), atof(token[7]), atof(token[8])), t.org);
-			t.ev  = v_sub(v_make(atof(token[9]), atof(token[10]), atof(token[11])), t.org);
-			t.nx = atoi(token[12]);
-			t.ny = atoi(token[13]);
+			t.org = v_make(numf(p, token[3]), numf(p, token[4]), numf(p, token[5]));
+			t.eu  = v_sub(v_make(numf(p, token[6]), numf(p, token[7]), numf(p, token[8])), t.org);
+			t.ev  = v_sub(v_make(numf(p, token[9]), numf(p, token[10]), numf(p, token[11])), t.org);
+			t.nx = numi(p, token[12]);
+			t.ny = numi(p, token[13]);
 			if ((t.nx < 1) || (t.ny < 1)) { fprintf(stderr, "*** invalid sensor data\n"); ierr = 1; continue; }
 			c = v_cross(t.eu, t.ev);
 			an = v_norm(c);
@@ -1140,9 +1532,9 @@ int input_data(FILE *fp, ppfd_t *p)
 			if (ntok < 10) { fprintf(stderr, "*** invalid occluder data\n"); ierr = 1; continue; }
 			memset(&o, 0, sizeof(o));
 			strncpy(o.name, token[2], NAMELEN - 1);
-			o.x0 = atof(token[3]);  o.x1 = atof(token[4]);
-			o.y0 = atof(token[5]);  o.y1 = atof(token[6]);
-			o.z0 = atof(token[7]);  o.z1 = atof(token[8]);
+			o.x0 = numf(p, token[3]);  o.x1 = numf(p, token[4]);
+			o.y0 = numf(p, token[5]);  o.y1 = numf(p, token[6]);
+			o.z0 = numf(p, token[7]);  o.z1 = numf(p, token[8]);
 			SORT2(o.x0, o.x1);
 			SORT2(o.y0, o.y1);
 			SORT2(o.z0, o.z1);
@@ -1153,9 +1545,13 @@ int input_data(FILE *fp, ppfd_t *p)
 				continue;
 			}
 			o.imat = im;
-			if ((ntok >= 13) && streq_ci(token[10], "div")) {
-				o.ndivu = atoi(token[11]);
-				o.ndivv = atoi(token[12]);
+			if ((ntok >= 13) && !streq_ci(token[10], "div")) {
+				input_bad(p, "expected div", token[10]);
+				continue;
+			}
+			if (ntok >= 13) {
+				o.ndivu = numi(p, token[11]);
+				o.ndivv = numi(p, token[12]);
 			}
 			if (((o.x1 - o.x0) <= 0.0) && ((o.y1 - o.y0) <= 0.0)) {
 				fprintf(stderr, "*** invalid occluder data (degenerate in 2 axes)\n");
@@ -1188,9 +1584,9 @@ int input_data(FILE *fp, ppfd_t *p)
 			if (ntok < 13) { fprintf(stderr, "*** invalid panel data\n"); ierr = 1; continue; }
 			memset(&pn, 0, sizeof(pn));
 			strncpy(pn.name, token[2], NAMELEN - 1);
-			pn.org = v_make(atof(token[3]), atof(token[4]), atof(token[5]));
-			pn.eu  = v_sub(v_make(atof(token[6]), atof(token[7]), atof(token[8])), pn.org);
-			pn.ev  = v_sub(v_make(atof(token[9]), atof(token[10]), atof(token[11])), pn.org);
+			pn.org = v_make(numf(p, token[3]), numf(p, token[4]), numf(p, token[5]));
+			pn.eu  = v_sub(v_make(numf(p, token[6]), numf(p, token[7]), numf(p, token[8])), pn.org);
+			pn.ev  = v_sub(v_make(numf(p, token[9]), numf(p, token[10]), numf(p, token[11])), pn.org);
 			im = find_mat(p, token[12]);
 			if (im < 0) {
 				fprintf(stderr, "*** unknown material : %s\n", token[12]);
@@ -1198,9 +1594,13 @@ int input_data(FILE *fp, ppfd_t *p)
 				continue;
 			}
 			pn.imat = im;
-			if ((ntok >= 16) && streq_ci(token[13], "div")) {
-				pn.ndivu = atoi(token[14]);
-				pn.ndivv = atoi(token[15]);
+			if ((ntok >= 16) && !streq_ci(token[13], "div")) {
+				input_bad(p, "expected div", token[13]);
+				continue;
+			}
+			if (ntok >= 16) {
+				pn.ndivu = numi(p, token[14]);
+				pn.ndivv = numi(p, token[15]);
 			}
 			c = v_cross(pn.eu, pn.ev);
 			an = v_norm(c);
@@ -1230,10 +1630,10 @@ int input_data(FILE *fp, ppfd_t *p)
 			if (ntok < 12) { fprintf(stderr, "*** invalid cylinder data\n"); ierr = 1; continue; }
 			memset(&cy, 0, sizeof(cy));
 			strncpy(cy.name, token[2], NAMELEN - 1);
-			a0 = v_make(atof(token[3]), atof(token[4]), atof(token[5]));
-			a1 = v_make(atof(token[6]), atof(token[7]), atof(token[8]));
-			r = atof(token[9]);
-			nseg = atoi(token[10]);
+			a0 = v_make(numf(p, token[3]), numf(p, token[4]), numf(p, token[5]));
+			a1 = v_make(numf(p, token[6]), numf(p, token[7]), numf(p, token[8]));
+			r = numf(p, token[9]);
+			nseg = numi(p, token[10]);
 			im = find_mat(p, token[11]);
 			if (im < 0) {
 				fprintf(stderr, "*** unknown material : %s\n", token[11]);
@@ -1242,14 +1642,17 @@ int input_data(FILE *fp, ppfd_t *p)
 			}
 			for (it = 12; it < ntok; it++) {
 				if (streq_ci(token[it], "arc") && (it + 2 < ntok)) {
-					d0 = atof(token[it + 1]);
-					d1 = atof(token[it + 2]);
+					d0 = numf(p, token[it + 1]);
+					d1 = numf(p, token[it + 2]);
 					it += 2;
 				}
 				else if (streq_ci(token[it], "div") && (it + 2 < ntok)) {
-					nu = atoi(token[it + 1]);
-					nv = atoi(token[it + 2]);
+					nu = numi(p, token[it + 1]);
+					nv = numi(p, token[it + 2]);
 					it += 2;
+				}
+				else {
+					input_bad(p, "unexpected cylinder option", token[it]);
 				}
 			}
 			ax = v_sub(a1, a0);
@@ -1307,17 +1710,17 @@ int input_data(FILE *fp, ppfd_t *p)
 				continue;
 			}
 			memset(&sl, 0, sizeof(sl));
-			sl.ztop = atof(token[2]);
-			sl.zbot = atof(token[3]);
-			sl.lai  = atof(token[4]);
-			sl.k0   = atof(token[5]);
+			sl.ztop = numf(p, token[2]);
+			sl.zbot = numf(p, token[3]);
+			sl.lai  = numf(p, token[4]);
+			sl.k0   = numf(p, token[5]);
 			sl.full = 1;
 			if (ntok >= 11) {
 				/* 範囲の検査はチャンバの寸法が決まってから (入力の読み終わり) */
-				sl.x0 = atof(token[7]);
-				sl.x1 = atof(token[8]);
-				sl.y0 = atof(token[9]);
-				sl.y1 = atof(token[10]);
+				sl.x0 = numf(p, token[7]);
+				sl.x1 = numf(p, token[8]);
+				sl.y0 = numf(p, token[9]);
+				sl.y1 = numf(p, token[10]);
 				sl.full = 0;
 			}
 			im = find_mat(p, token[6]);
@@ -1352,24 +1755,36 @@ int input_data(FILE *fp, ppfd_t *p)
 			if (ntok < 5) { fprintf(stderr, "*** invalid band data\n"); ierr = 1; continue; }
 			memset(&b, 0, sizeof(b));
 			strncpy(b.name, token[2], NAMELEN - 1);
-			b.lam1 = atof(token[3]);
-			b.lam2 = atof(token[4]);
+			b.lam1 = numf(p, token[3]);
+			b.lam2 = numf(p, token[4]);
+			if (b.lam2 <= b.lam1) input_bad(p, "band with lambda2 <= lambda1", b.name);
 			APPEND(p->band, p->nband, cband, band_t);
 			p->band[p->nband++] = b;
 		}
 		else if (!strcmp(token[0], "photoperiod")) {
-			p->photoperiod = atof(token[2]);
+			p->photoperiod = numf(p, token[2]);
+			if ((p->photoperiod < 0.0) || (p->photoperiod > 24.0)) input_bad(p, "photoperiod outside 0..24 h", token[2]);
 		}
 		else if (!strcmp(token[0], "montecarlo")) {
 			/* montecarlo = <光子数> [種] : 決定論の解法の代わりに光子追跡で解く */
-			const double nn = atof(token[2]);
-			p->mc_n = (nn > 2147483647.0) ? 2147483647 : ((nn < 0.0) ? 0 : (int)nn);
-			if (ntok >= 4) p->mc_seed = (unsigned long long)atof(token[3]);
+			const double nn = numf(p, token[2]);
+			const double sd = (ntok >= 4) ? numf(p, token[3]) : 1.0;
+			if ((nn < 0.0) || (nn > 2147483647.0) || (nn != floor(nn))) {
+				input_bad(p, "montecarlo photons must be an integer in 0..2147483647", token[2]);
+				continue;
+			}
+			if ((sd < 0.0) || (sd > 9007199254740992.0) || (sd != floor(sd))) {
+				input_bad(p, "montecarlo seed must be a non-negative integer", token[3]);
+				continue;
+			}
+			p->mc_n = (int)nn;
+			if (ntok >= 4) p->mc_seed = (unsigned long long)sd;
 		}
 		else if (!strcmp(token[0], "solver")) {
-			if (ntok >= 3) p->maxiter = atoi(token[2]);
-			if (ntok >= 4) p->converg = atof(token[3]);
-			if (p->maxiter < 1) p->maxiter = 1;
+			if (ntok >= 3) p->maxiter = numi(p, token[2]);
+			if (ntok >= 4) p->converg = numf(p, token[3]);
+			if (p->maxiter < 1) input_bad(p, "solver iterations below 1", token[2]);
+			if (p->converg <= 0.0) input_bad(p, "solver tolerance must be positive", token[3]);
 		}
 		else if (!strcmp(token[0], "leafscatter")) {
 			/*
@@ -1377,29 +1792,66 @@ int input_data(FILE *fp, ppfd_t *p)
 			キー名を canopy* にしないのは ppfd_check.sh が群落なしの変種を
 			grep -v '^canopy' で作っているため (巻き添えで消える)。
 			*/
+			if (!streq_ci(token[2], "on") && !streq_ci(token[2], "twostream") && !streq_ci(token[2], "off")) {
+				input_bad(p, "leafscatter must be on or off", token[2]);
+			}
 			p->canopy.scatter = (streq_ci(token[2], "on") || streq_ci(token[2], "twostream")) ? 1 : 0;
 		}
 		else if (!strcmp(token[0], "leaflayers")) {
-			p->canopy.nlayer = atoi(token[2]);
-			if (p->canopy.nlayer < 1) p->canopy.nlayer = 1;
-			if (p->canopy.nlayer > 256) p->canopy.nlayer = 256;
+			p->canopy.nlayer = numi(p, token[2]);
+			if ((p->canopy.nlayer < 1) || (p->canopy.nlayer > 256)) input_bad(p, "leaflayers outside 1..256", token[2]);
+		}
+		else if (!strcmp(token[0], "leafdiv")) {
+			/* 群落を横に分けて散乱場を解く数 (既定 1 x 1 : 横に一様) */
+			p->canopy.ndivx = numi(p, token[2]);
+			p->canopy.ndivy = numi(p, token[3]);
+			if ((p->canopy.ndivx < 1) || (p->canopy.ndivx > 16)) input_bad(p, "leafdiv outside 1..16", token[2]);
+			if ((p->canopy.ndivy < 1) || (p->canopy.ndivy > 16)) input_bad(p, "leafdiv outside 1..16", token[3]);
 		}
 		else if (!strcmp(token[0], "specbounce")) {
 			/* 上限は変換の数で決める (spec_fit_order が下げたらログに出す) */
-			p->specbounce = atoi(token[2]);
-			if (p->specbounce < 0) p->specbounce = 0;
+			p->specbounce = numi(p, token[2]);
+			if (p->specbounce < 0) input_bad(p, "negative specbounce", token[2]);
 			if (p->specbounce > 64) {
 				fprintf(stderr, "*** warning : specbounce %d -> 64\n", p->specbounce);
 				p->specbounce = 64;
 			}
 		}
-		else if (!strcmp(token[0], "quadrature")) {
-			p->msub = atoi(token[2]);
-			if (p->msub < 0) p->msub = 0;
+		else if (!strcmp(token[0], "targetsub")) {
+			p->targetsub = numi(p, token[2]);
+			if ((p->targetsub < 1) || (p->targetsub > 64)) input_bad(p, "targetsub outside 1..64", token[2]);
 		}
-		/* 未知のキーは黙って無視 (前方互換) */
+		else if (!strcmp(token[0], "patchsub")) {
+			p->patchsub = numi(p, token[2]);
+			if ((p->patchsub < 1) || (p->patchsub > 8)) input_bad(p, "patchsub outside 1..8", token[2]);
+		}
+		else if (!strcmp(token[0], "quadrature")) {
+			p->msub = numi(p, token[2]);
+			if (p->msub < 0) input_bad(p, "negative quadrature", token[2]);
+		}
+		else {
+			/* 未知のキーは読み飛ばす (前方互換) が、綴りの誤りに気づけるよう警告する */
+			warn_unknown_key(p, token[0], lineno);
+		}
 	}
-	if (ierr) return ierr;
+	if (!ended) {
+		input_warn(p, "no \"end\" line : the file may be cut short");
+	}
+	else {
+		/* end の後に書き足した行は効かない */
+		const int lend = lineno;
+		int nrest = 0;
+		while (read_line(fp, strline, sizeof(strline)) != 0) {
+			ntok2 = tokenize(strline, " \t\r\n", token, 1);
+			if ((ntok2 > 0) && (token[0][0] != '#')) nrest++;
+		}
+		if (nrest > 0) {
+			char msg[200];
+			sprintf(msg, "%d line(s) after \"end\" (line %d) are ignored", nrest, lend);
+			input_warn(p, msg);
+		}
+	}
+	if (ierr || (p->ninbad > 0)) return 1;
 
 	/* 帯域の既定値 (band キーが 1 つも無いとき) */
 	if (p->nband == 0) {
@@ -1439,6 +1891,122 @@ int input_data(FILE *fp, ppfd_t *p)
 			 || (c.z < -tol) || (c.z > p->Lz + tol)) {
 				fprintf(stderr, "*** sensor \"%s\" sticks out of the chamber "
 					"(corner %g %g %g)\n", t->name, c.x, c.y, c.z);
+				return 1;
+			}
+		}
+	}
+
+	/*
+	物理的にありえない入力を弾く (以前は黙って計算していた) :
+	  - 反射率・透過率が 0..1 の外、ρd + ρs + ρg > 1 (エネルギーを生む : 壁の
+	    反射率 1.2 で収支 +11.8%)
+	  - 葉の ρ + τ > 1 (散乱係数 ω > 1)、負の LAI・G (負の LAI で PPFD 3e94)
+	  - 負の放射束
+	  - チャンバの外の測定面 (外の値を読むか 0 になる)、同じ名前の測定面
+	    (分布の CSV が上書きされて片方が消える)
+	  - 光を吸収する面が無いキャビティ (全面が ρ = 1 や完全鏡面 : 光が
+	    いつまでも残り、反復が収束しない)
+	*/
+	{
+		const double tol = 1e-9 * (p->Lx + p->Ly + p->Lz);
+		int im, il, k;
+		for (im = 0; im < p->nmat; im++) {
+			const pmat_t *m = &p->mat[im];
+			for (il = 0; il < p->nlam; il++) {
+				if ((m->rho[il] < -1e-12) || (m->rho[il] > 1.0 + 1e-12)
+				 || (m->tau[il] < -1e-12) || (m->tau[il] > 1.0 + 1e-12)) {
+					fprintf(stderr, "*** material \"%s\" : reflectance / transmittance outside 0..1 "
+						"(%g / %g at %g nm)\n", m->name, m->rho[il], m->tau[il], p->lam[il]);
+					return 1;
+				}
+				if (m->rho[il] + m->rhos + m->rhog > 1.0 + 1e-12) {
+					fprintf(stderr, "*** material \"%s\" : rho_d + rho_s + rho_g = %g > 1 at %g nm\n",
+						m->name, m->rho[il] + m->rhos + m->rhog, p->lam[il]);
+					return 1;
+				}
+			}
+		}
+		for (k = 0; k < p->nslab; k++) {
+			const cslab_t *c = &p->slab[k];
+			const pmat_t *m = &p->mat[c->imat];
+			if ((c->lai < 0.0) || (c->k0 < 0.0)) {
+				fprintf(stderr, "*** canopy z = %g..%g : negative LAI or G (%g, %g)\n", c->zbot, c->ztop, c->lai, c->k0);
+				return 1;
+			}
+			for (il = 0; il < p->nlam; il++) {
+				if (m->rho[il] + m->tau[il] > 1.0 + 1e-12) {
+					fprintf(stderr, "*** leaf material \"%s\" : rho + tau = %g > 1 at %g nm\n",
+						m->name, m->rho[il] + m->tau[il], p->lam[il]);
+					return 1;
+				}
+			}
+		}
+		for (k = 0; k < p->nemit; k++) {
+			if (p->emit[k].flux < 0.0) {
+				fprintf(stderr, "*** light source %d : negative radiant flux (%g W)\n", k + 1, p->emit[k].flux);
+				return 1;
+			}
+		}
+		for (k = 0; k < p->ntarget; k++) {
+			const target_t *t = &p->target[k];
+			int j;
+			/* 名前は CSV のファイル名と列に使う。使えない文字は Windows の規則に合わせる */
+			for (j = 0; t->name[j] != '\0'; j++) {
+				if (((unsigned char)t->name[j] < 32) || (strchr("/\\:*?\"<>|,", t->name[j]) != NULL)) {
+					fprintf(stderr, "*** target / sensor name \"%s\" : '%c' cannot be used (the name goes into the "
+						"map CSV file name and the CSV columns)\n", t->name, t->name[j]);
+					return 1;
+				}
+			}
+			for (j = 0; j < k; j++) {
+				/* 大文字小文字だけの違いは Windows / macOS では同じファイルになる */
+				if (streq_ci(p->target[j].name, t->name)) {
+					fprintf(stderr, "*** two target / sensor planes are named \"%s\" (the map CSV would be overwritten%s)\n",
+						t->name, strcmp(p->target[j].name, t->name) ? " where file names ignore case" : "");
+					return 1;
+				}
+			}
+			if (t->sensor) continue;
+			if ((t->z < -tol) || (t->z > p->Lz + tol)) {
+				fprintf(stderr, "*** target \"%s\" : z = %g is outside the chamber (0..%g)\n", t->name, t->z, p->Lz);
+				return 1;
+			}
+			if (t->x1 >= t->x0) {
+				if ((t->x1 - t->x0 <= 0.0) || (t->y1 - t->y0 <= 0.0)
+				 || (t->x0 < -tol) || (t->x1 > p->Lx + tol) || (t->y0 < -tol) || (t->y1 > p->Ly + tol)) {
+					fprintf(stderr, "*** target \"%s\" : extent x %g..%g, y %g..%g is empty or outside the chamber\n",
+						t->name, t->x0, t->x1, t->y0, t->y1);
+					return 1;
+				}
+			}
+		}
+		/* どこかの面 (または葉) が光を吸収するか : 光源が光を出す波長ごとに */
+		for (il = 0; il < p->nlam; il++) {
+			int used = 0, absorbs = 0, f;
+			for (k = 0; k < p->nspec; k++) {
+				if (p->spec[k].w[il] > 0.0) used = 1;
+			}
+			if (!used) continue;
+			for (f = 0; f < 6; f++) {
+				const pmat_t *m = &p->mat[p->wallmat[f]];
+				if (1.0 - m->rho[il] - m->rhos - m->rhog > 1e-9) absorbs = 1;
+			}
+			for (k = 0; k < p->nocc; k++) {
+				const pmat_t *m = &p->mat[p->occ[k].imat];
+				if (1.0 - m->rho[il] - m->rhos - m->rhog > 1e-9) absorbs = 1;
+			}
+			for (k = 0; k < p->npanel; k++) {
+				const pmat_t *m = &p->mat[p->panel[k].imat];
+				if (1.0 - m->rho[il] - m->rhos - m->rhog > 1e-9) absorbs = 1;
+			}
+			for (k = 0; k < p->nslab; k++) {
+				const pmat_t *m = &p->mat[p->slab[k].imat];
+				if ((p->slab[k].lai > 0.0) && (p->slab[k].k0 > 0.0) && (1.0 - m->rho[il] - m->tau[il] > 1e-9)) absorbs = 1;
+			}
+			if (!absorbs) {
+				fprintf(stderr, "*** no surface or leaf absorbs light at %g nm : the light never leaves the chamber\n",
+					p->lam[il]);
+				fprintf(stderr, "    (give some surface a reflectance below 1)\n");
 				return 1;
 			}
 		}
@@ -1643,6 +2211,37 @@ int input_data(FILE *fp, ppfd_t *p)
 			}
 		}
 		/*
+		leafdiv : 散乱場を横に分けて解く。各スラブを同じ諸元の接するベッドに
+		割るだけで、間の拡散は canopy_exchange が運ぶ。光子追跡は 3 次元で
+		追うので割らない。
+		*/
+		for (j = 0; j < p->nslab; j++) p->slab[j].gn = 1;
+		if (p->canopy.scatter && (p->mc_n <= 0) && ((p->canopy.ndivx * p->canopy.ndivy) > 1)) {
+			const int nx = p->canopy.ndivx, ny = p->canopy.ndivy, n0 = p->nslab;
+			cslab_t *q = (cslab_t *)xmalloc((size_t)n0 * nx * ny * sizeof(cslab_t));
+			int ix, iy, n = 0;
+			for (j = 0; j < n0; j++) {
+				const cslab_t c = p->slab[j];
+				for (iy = 0; iy < ny; iy++) {
+					for (ix = 0; ix < nx; ix++) {
+						cslab_t d = c;
+						d.full = 0;
+						d.gn = ((ix == 0) && (iy == 0)) ? (nx * ny) : 0;
+						d.gx0 = c.x0; d.gx1 = c.x1;
+						d.gy0 = c.y0; d.gy1 = c.y1;
+						if (ix > 0)      d.x0 = c.x0 + (((c.x1 - c.x0) * ix) / nx);
+						if (ix < nx - 1) d.x1 = c.x0 + (((c.x1 - c.x0) * (ix + 1)) / nx);
+						if (iy > 0)      d.y0 = c.y0 + (((c.y1 - c.y0) * iy) / ny);
+						if (iy < ny - 1) d.y1 = c.y0 + (((c.y1 - c.y0) * (iy + 1)) / ny);
+						q[n++] = d;
+					}
+				}
+			}
+			free(p->slab);
+			p->slab = q;
+			p->nslab = n;
+		}
+		/*
 		減衰重み。消散係数は基準スラブの k = G_r a_r √(1-ω) のままにして、
 		段ごとの違いを経路長の側へ寄せる (w_r は厳密に 1.0 なので、スラブが
 		1 枚だけの入力は従来と 1 ビットも変わらない)。基準は G a > 0 の
@@ -1688,8 +2287,8 @@ int input_data(FILE *fp, ppfd_t *p)
 			段ごとに断面全体のスラブなら、隣り合う段と向かい合う面どうしで
 			拡散光をやりとりする (canopy_setup の cxup / cxdn)。栽培ベッドの段
 			(範囲を限ったスラブ、または同じ高さに並ぶ複数のスラブ) は :
-			  - ベッドの側面からの横方向の出入りは表現しない (上下の面だけ。
-			    断面全体のスラブの埋没パッチと同じ近似で、収支は閉じる)
+			  - 上下の面と、通路に面した側面から散乱光が出る (canopy.c の
+			    spread_faces)
 			  - 隣の段との間に断面いっぱいの棚板を要求する (ベッドの面から出た
 			    光が通路を抜けて別の段のベッドを通る経路を運べないため)
 			  - 床・天井の鏡面とは併用させない (面の鏡像が別のベッドの面へ戻る
@@ -1795,7 +2394,7 @@ int input_data(FILE *fp, ppfd_t *p)
 				}
 				if (!bedtier) continue;
 				if (zmir) {
-					fprintf(stderr, "*** leafscatter : canopy beds cannot be combined with a specular floor/ceiling\n");
+					fprintf(stderr, "*** leafscatter : canopy beds (or leafdiv) cannot be combined with a specular floor/ceiling\n");
 					return 1;
 				}
 				/* 隣の段との間の棚板 */
@@ -1814,7 +2413,7 @@ int input_data(FILE *fp, ppfd_t *p)
 						}
 					}
 					if (!shelf) {
-						fprintf(stderr, "*** leafscatter with canopy beds needs a shelf (occluder) covering the "
+						fprintf(stderr, "*** leafscatter with canopy beds (or leafdiv) needs a shelf (occluder) covering the "
 							"whole cross-section between z = %g and %g\n", zlo, zhi);
 						return 1;
 					}

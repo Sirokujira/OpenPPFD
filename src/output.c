@@ -73,6 +73,12 @@ void output_log(ppfd_t *p)
 	plog(p, "chamber      : %g x %g x %g m\n", p->Lx, p->Ly, p->Lz);
 	plog(p, "wavelength   : %g - %g nm, %g nm step (%d bins)\n",
 		p->lam0, p->lam0 + ((nl - 1) * p->dlam), p->dlam, nl);
+	if (p->ninwarn > 0) {
+		/* 読み飛ばしたキー・行 (綴りの誤りなら意図した設定が効いていない) */
+		int k;
+		for (k = 0; (k < p->ninwarn) && (k < 16); k++) plog(p, "* input warning : %s\n", p->inwarn[k]);
+		if (p->ninwarn > 16) plog(p, "* input warning : ... and %d more\n", p->ninwarn - 16);
+	}
 	plog(p, "sources      : %d\n", p->nemit - p->nimage);
 	if (p->nimage > 0) {
 		plog(p, "specular     : %d mirror images, %d bounces, truncated %.3e W\n",
@@ -151,6 +157,30 @@ void output_log(ppfd_t *p)
 					p->lam0 - (0.5 * p->dlam), p->lam[p->nlam - 1] + (0.5 * p->dlam));
 			}
 		}
+		/*
+		単色光は隣り合う 2 ビンへ線形に配る (光量子数は厳密)。ビンの中は一様と
+		みなして帯域の割合を数えるので、配った 2 ビンが PAR の端 (400 / 700 nm)
+		をまたぐと、帯域の中の線が一部しか数えられない (5 nm 刻みで 402.5 nm の
+		線は 75%、10 nm 刻みで 405 nm の線は 75%)。黙って欠けさせず示す。
+		*/
+		for (is = 0; is < p->nspec; is++) {
+			const spec_t *sc = &p->spec[is];
+			double cnt = 0.0, truth;
+			int    i2;
+			if (sc->mono <= 0.0) continue;
+			truth = ((sc->mono > 400.0) && (sc->mono < 700.0)) ? 1.0
+			      : (((fabs(sc->mono - 400.0) < 1e-9) || (fabs(sc->mono - 700.0) < 1e-9)) ? 0.5 : 0.0);
+			for (i2 = 0; i2 < p->nlam; i2++) cnt += sc->w[i2] * band_weight(p, i2, 400.0, 700.0);
+			if (fabs(cnt - truth) > 1e-9) {
+				plog(p, "  * warning : the %g nm line of spectrum \"%s\" is split across bins that straddle "
+					"the PAR edge; PPF counts %.1f %% of it (should be %.0f %%). Use a wavelength step that puts "
+					"the line on a bin centre\n", sc->mono, sc->name, 100.0 * cnt, 100.0 * truth);
+			}
+		}
+		if (p->dlam > 10.0 + 1e-9) {
+			plog(p, "  * warning : the wavelength step %g nm is coarser than the 10 nm R:FR bands "
+				"(655-665 / 725-735 nm); R:FR is not resolved\n", p->dlam);
+		}
 		if ((p->lam0 - (0.5 * p->dlam) > 400.0 + 1e-9) || (p->lam[p->nlam - 1] + (0.5 * p->dlam) < 700.0 - 1e-9)) {
 			plog(p, "  * warning : the wavelength range does not cover 400 - 700 nm; PPF / PPFD count only "
 				"the computed part of PAR\n");
@@ -161,8 +191,12 @@ void output_log(ppfd_t *p)
 	plog(p, "luminous flux     = %12.6g lm\n", lm_total);
 	if (p->watt_total > 0.0) {
 		plog(p, "input power       = %12.6g W\n", p->watt_total);
-		plog(p, "photon efficacy   = %12.6g umol/J\n", p->ppf_total / p->watt_total);
-		plog(p, "luminous efficacy = %12.6g lm/W\n", lm_total / p->watt_total);
+		plog(p, "photon efficacy   = %12.6g umol/J\n", p->ppf_watt / p->watt_total);
+		plog(p, "luminous efficacy = %12.6g lm/W\n", p->lm_watt / p->watt_total);
+		if (p->nwatt < p->nemit - p->nimage) {
+			plog(p, "  * note : %d of %d sources have no \"input <W>\"; input power and efficacy cover only "
+				"the other %d\n", p->nemit - p->nimage - p->nwatt, p->nemit - p->nimage, p->nwatt);
+		}
 	}
 	else {
 		plog(p, "input power       = (not given; add \"input <W>\" to a led/array key for efficacy)\n");
@@ -239,7 +273,8 @@ targets:
 		plog(p, "%-22s %12.5g\n", "illuminance [lx]", st.lux);
 		plog(p, "%-22s %12.5g\n", "uniformity min/avg", st.u0);
 		plog(p, "%-22s %12.5g\n", "CV (sigma/avg)", st.cv);
-		plog(p, "%-22s %12.5g\n", "R:FR (660/730)", st.rfr);
+		plog(p, "%-22s %12.5g%s\n", "R:FR (660/730)", st.rfr,
+			(calc_bandppf(p, st.espec, 725.0, 735.0) > 0.0) ? "" : "  (undefined : no photons in 725-735 nm)");
 		if (st.avg > 0.0) {
 			plog(p, "%-22s %12.5g\n", "YPFD/PPFD", st.ypfd / st.avg);
 			plog(p, "%-22s %12.5g\n", "lx per umol/m2/s", st.lux / st.avg);
@@ -254,27 +289,39 @@ targets:
 		}
 		free(st.espec);
 	}
-
-	plog(p, "\n=== normal end ===\n");
 }
 
-void output_csv(ppfd_t *p)
+/* 書けたかを確かめて閉じる (ディスクが一杯だと最後の fclose で初めて分かる) */
+static int close_csv(FILE *fp, const char *fn)
+{
+	int bad = (ferror(fp) != 0);
+	if (fclose(fp) != 0) bad = 1;
+	if (bad) fprintf(stderr, "*** cannot write : %s\n", fn);
+	return bad;
+}
+
+/* 戻り値 = 書けなかったファイルの数 */
+int output_csv(ppfd_t *p)
 {
 	const int nl = p->nlam;
 	FILE  *fp;
-	int    it, il;
+	int    it, il, nbad = 0;
 
 	/* --- 面ごとの分布 --- */
 	for (it = 0; it < p->ntarget; it++) {
 		target_t *t = &p->target[it];
 		const double dx = (t->x1 - t->x0) / t->nx;
 		const double dy = (t->y1 - t->y0) / t->ny;
-		char   fn[BUFSIZ];
+		char   fn[NAMELEN + 32];
 		int    ix, iy;
 
 		snprintf(fn, sizeof(fn), "ppfd_map_%s.csv", t->name);
 		fp = fopen(fn, "w");
-		if (fp == NULL) continue;
+		if (fp == NULL) {
+			fprintf(stderr, "*** cannot open : %s\n", fn);
+			nbad++;
+			continue;
+		}
 		/*
 		列 1-10 は target / sensor 共通 (5 列目が PPFD)。sensor は 3, 4 列目を
 		面内の座標 u, v [m] (隅からの eu, ev 方向の距離) にし、セル中心の
@@ -310,11 +357,15 @@ void output_csv(ppfd_t *p)
 				}
 			}
 		}
-		fclose(fp);
+		nbad += close_csv(fp, fn);
 	}
 
 	/* --- 面ごとの要約 --- */
 	fp = fopen(FN_SUMMARY, "w");
+	if (fp == NULL) {
+		fprintf(stderr, "*** cannot open : %s\n", FN_SUMMARY);
+		nbad++;
+	}
 	if (fp != NULL) {
 		fprintf(fp, "target,z_m,nx,ny,ppfd_avg,ppfd_min,ppfd_max,uniformity_min_avg,cv,"
 		            "dli_mol_m2_day,ypfd,epar,lux,irradiance_W_m2,r_fr\n");
@@ -328,11 +379,15 @@ void output_csv(ppfd_t *p)
 				st.ypfd, st.epar, st.lux, st.irr, st.rfr);
 			free(st.espec);
 		}
-		fclose(fp);
+		nbad += close_csv(fp, FN_SUMMARY);
 	}
 
 	/* --- 面平均スペクトル --- */
 	fp = fopen(FN_SPECTRUM, "w");
+	if (fp == NULL) {
+		fprintf(stderr, "*** cannot open : %s\n", FN_SPECTRUM);
+		nbad++;
+	}
 	if (fp != NULL) {
 		double **sp = (double **)xcalloc((size_t)p->ntarget, sizeof(double *));
 		fprintf(fp, "lambda_nm,action_mccree,v_lambda");
@@ -353,6 +408,7 @@ void output_csv(ppfd_t *p)
 		}
 		for (it = 0; it < p->ntarget; it++) free(sp[it]);
 		free(sp);
-		fclose(fp);
+		nbad += close_csv(fp, FN_SPECTRUM);
 	}
+	return nbad;
 }
