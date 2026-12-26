@@ -105,7 +105,9 @@ zmax→xmax は同じ点)。鏡映群は軸ごとの無限二面体群の直積�
 #define CANOPY_MAXSAMP 256
 #define CANOPY_SIDEDEPL 0.3         /* 側壁際の減光の係数 (拡散理論 3/π² = 0.304。canopy_column) */
 #define CANOPY_XMIN 0.05            /* 横の拡散の光学的な間隔 3 k Δ の下限 (canopy_exchange) */
-#define CANOPY_DIFFUSIVITY 2.0      /* 二流の拡散光の消散係数 / ビームの消散係数 (半球で一様な放射輝度) */
+#define CANOPY_CUTTAU 1.0           /* 群落の横の壁のパッチの、縦の光学厚さの上限 (canopy_cuts) */
+#define CANOPY_CUTMAX 16            /* 群落 1 枚あたりの縦の分割数の上限 */
+#define CANOPY_NQ 2                 /* 群落の拡散光の向きの数 (片側の半球。canopy_column) */
 
 #define MAXSPECT 512                /* 変換数の上限 (超えたらログに出して打ち切る) */
 typedef struct {
@@ -336,6 +338,7 @@ typedef struct {
 	double    carea;                /* 群落の水平断面積 [m²] */
 	double   *cnorm_up, *cnorm_dn;  /* [nslab] 正規化前の Σ A_i F_i / A_c (1 が理想) */
 	int       cnl;                  /* 層の通し数 = nslab * nlayer (散乱モデルのとき) */
+	double   *cqtop, *cqbot;        /* [nslab*nlam*CANOPY_NQ] cbtop / cbbot の向きごとの内訳 */
 	double   *crtop, *crbot;        /* [nslab] 面から出た放射が鏡面の天井 / 床で同じ面へ戻る割合 */
 	double   *cxup, *cxdn;          /* [nslab] 上面 / 下面から出た放射が隣のスラブの面へ届く割合 */
 	int      *cnup, *cndn;          /* [nslab] 面どうしでやりとりする上 / 下のスラブ (無ければ -1) */
@@ -448,7 +451,6 @@ int     find_mat(const ppfd_t *, const char *);
 int     find_spec(const ppfd_t *, const char *);
 
 /* canopy.c */
-void    canopy_kernel(double, double, double *, double *, double *, double *);
 int     canopy_selftest(void);
 double  canopy_omega(const ppfd_t *, int);
 double  canopy_omega_slab(const ppfd_t *, int, int);
@@ -461,7 +463,7 @@ double  canopy_deposit(const ppfd_t *, vec3_t, vec3_t, double, double *, double 
 double  plen_trans(const float *, double);
 double  canopy_face_point(const ppfd_t *, int, vec3_t, vec3_t, const strans_t *, int);
 double  canopy_plane_ff_point(const ppfd_t *, vec3_t, vec3_t, const vec3_t *, const int *);
-void    canopy_column(const ppfd_t *, int, double, const double *, double, double,
+void    canopy_column(const ppfd_t *, int, double, const double *, const double *, const double *,
                       double *, double *, double *, double *, double *, double *);
 
 /* geometry.c */

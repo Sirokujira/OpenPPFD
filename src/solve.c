@@ -836,9 +836,9 @@ void solve(ppfd_t *p)
 				p->npatch, nwall, p->npatch - nwall, p->nlam);
 		}
 		if ((p->nsnap_moved + p->nsnap_ins) > 0) {
-			/* 格子を変えたことは黙らない (接触する遮蔽物の外形の線へ寄せた) */
-			plog(p, "patch grid aligned to contact lines : %d lines moved, %d inserted\n",
-				p->nsnap_moved, p->nsnap_ins);
+			/* 格子を変えたことは黙らない (接触する遮蔽物の外形と群落の高さの線へ寄せた) */
+			plog(p, "patch grid aligned to contact lines%s : %d lines moved, %d inserted\n",
+				p->canopy.on ? " / canopy heights" : "", p->nsnap_moved, p->nsnap_ins);
 		}
 		if (p->nsnap_diag > 0) {
 			/* 斜めの接触線はそろえられない : パッチがまたぐので、そこを通して光が漏れうる */
