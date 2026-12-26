@@ -65,6 +65,33 @@ static const double canopy_mu[CANOPY_NQ] = { 0.21132486540518712, 0.788675134594
 static const double canopy_wq[CANOPY_NQ] = { 0.5, 0.5 };
 
 /*
+群落の側面から逃げる光の、一様な放射輝度 (側面の放射照度 = φ/4、φ は平均の全方向
+流束) に対する比。x = k a (a = 床面積 / 側面の長さ)。
+
+散乱光は側面から戻ってこない (壁で反射した光は壁のパッチが別に運ぶ) ので、側面の
+近くの光は外へ向かう向きに偏り、φ/4 より多く逃げる。いっぽう厚い群落では側面の
+近くだけ薄くなり、平均の φ で数えると多すぎる。幅 2a の板に一様な湧き出しを置いた
+拡散方程式 (外挿距離 β = 0.7104/k、κ² = 3 (1-ω)) の解
+
+    4J/φ = (4/3) κ T / (1 + β κ T - T/(κ x)),   T = tanh(κ x)
+
+(ω = 1 で 4/(3β + x)) に、拡散近似の成り立たない薄い板の補正を掛ける。板の積分方程式の
+厳密解と x = 0.25〜10、ω = 0〜1 で 4% 以内で合う (selftest)。
+*/
+static double side_ratio(double x, double omega)
+{
+	const double beta = 0.7104;
+	const double kp = sqrt(3.0 * (1.0 - omega));
+	const double thin = 1.0 - (0.4 / (1.0 + (2.3 * x) + (0.6 * x * x)));
+
+	if (kp * x < 1e-3) return (4.0 * thin) / ((3.0 * beta) + x);
+	{
+		const double t = tanh(kp * x);
+		return ((4.0 / 3.0) * kp * t * thin) / (1.0 + (beta * kp * t) - (t / (kp * x)));
+	}
+}
+
+/*
 カラムの解き方の自己検証 (oppfd --selftest)。
 
 幾何にも入力にも依存しないので、3 OS の CI で同じ値が出なければならない。
@@ -205,6 +232,19 @@ int canopy_selftest(void)
 			bad += st_chk("column : omega=0 transmits exp(-tau/mu)", fdn[8], e, 1e-12);
 			bad += st_chk("column : omega=0 reflects nothing", fup[0], 0.0, 0.0);
 			bad += st_chk("column : omega=0 absorbs the rest", ab, 1.0 - e, 1e-12);
+		}
+
+		/* 側面から逃げる光 : 幅 2a の板 (等方散乱) の積分方程式を 400 層で解いた値 */
+		{
+			static const double sx[4] = { 0.25, 1.0, 3.0, 10.0 }, sw[4] = { 0.0, 0.6, 0.95, 1.0 };
+			static const double sr[4][4] = { { 1.256, 1.251, 1.248, 1.248 }, { 1.228, 1.186, 1.152, 1.146 },
+				{ 1.090, 0.963, 0.797, 0.757 }, { 1.026, 0.848, 0.505, 0.329 } };
+			int j;
+			for (i = 0; i < 4; i++) {
+				for (j = 0; j < 4; j++) {
+					bad += st_chk("column : side leakage of a scattering slab", side_ratio(sx[i], sw[j]), sr[i][j], 4e-2);
+				}
+			}
 		}
 
 		/* 厚い群落に真上から入る光の反射率 = 1 - √(1-ω) H(1) (等方散乱の厳密解) */
@@ -1334,12 +1374,86 @@ static void canopy_sides(ppfd_t *p, const strans_t *tr, int nt)
 				const double ov = overlap(lo.z, hi.z, z1 - h, z1);
 				p->csfr[((size_t)i * p->cnl) + (js * nl) + m] = ((b - a) * ov) / q->area;
 				area += (b - a) * ov * (1.0 - p->mat[q->imat].rhos);
+				sl->sopen[is] += (b - a) * ov * (1.0 - p->mat[q->imat].rhos);
 			}
 		}
 		for (s = 0; s < p->nsf; s++) {
-			if (p->csf[s].js == js) area += p->csf[s].open;
+			const vec3_t fn = p->csf[s].q.n;
+			if (p->csf[s].js != js) continue;
+			area += p->csf[s].open;
+			sl->sopen[(fabs(fn.x) > 0.5) ? ((fn.x > 0.0) ? 1 : 0) : ((fn.y > 0.0) ? 3 : 2)] += p->csf[s].open;
 		}
 		sl->gside = area / (2.0 * (sl->ztop - sl->zbot) * slab_area(sl));
+	}
+}
+
+/*
+側面の近くの直接光が平均の何倍か (gedge)。
+
+1 本のカラムは湧き出しを横に一様とみなすが、側面から逃げるのは側面から平均自由行程
+ほどの幅で散乱した光である。中央に寄せた器具では壁ぎわが暗いので、平均で数えると
+逃げる光が多すぎる (黒い壁で群落の下が -7%)。側面から幅 d = min(1/k, 床面積 / 側面の
+長さ) の帯の直接光と全体の平均の比を、逃げる面積で重み付けして掛ける。
+
+層ごとに求める。帯の幅と標本の位置 (間隔 0.1 m、1 辺 40 点まで、層の中央) は群落を
+割っても鏡映しても変わらないので、割った群落 = 1 枚、鏡面 = 2 倍の幾何が保たれる。
+*/
+void canopy_edge(ppfd_t *p)
+{
+	const double step = 0.1;
+	const int nl = p->canopy.nlayer;
+	int g;
+
+	p->cgedge = (double *)xmalloc((size_t)p->cnl * sizeof(double));
+#ifdef _OPENMP
+#pragma omp parallel for schedule(dynamic)
+#endif
+	for (g = 0; g < p->cnl; g++) {
+		const cslab_t *sl = &p->slab[g / nl];
+		const double lx = sl->x1 - sl->x0, ly = sl->y1 - sl->y0;
+		const double z = sl->ztop - ((((g % nl) + 0.5) * (sl->ztop - sl->zbot)) / nl);
+		int nx = (int)ceil((lx / step) - 1e-6), ny = (int)ceil((ly / step) - 1e-6);
+		double d, s = 0.0, open = 0.0, near = 0.0, b[4] = {0.0, 0.0, 0.0, 0.0}, w[4] = {0.0, 0.0, 0.0, 0.0};
+		double *E;
+		int ix, iy, k;
+		p->cgedge[g] = 1.0;
+		if ((sl->gside <= 0.0) || (sl->k0 * sl->a <= 0.0)) continue;
+		E = (double *)xmalloc((size_t)p->nlam * sizeof(double));
+		if (nx < 1) nx = 1;
+		if (ny < 1) ny = 1;
+		if (nx > 40) nx = 40;
+		if (ny > 40) ny = 40;
+		d = fmin(1.0 / (sl->k0 * sl->a), 0.5 / sl->gside);
+		for (iy = 0; iy < ny; iy++) {
+			for (ix = 0; ix < nx; ix++) {
+				const double x0 = (lx * ix) / nx, x1 = (lx * (ix + 1)) / nx;
+				const double y0 = (ly * iy) / ny, y1 = (ly * (iy + 1)) / ny;
+				double f[4], q;                                       /* 帯に入る割合 */
+				f[0] = overlap(0.0, d, x0, x1) / (x1 - x0);
+				f[1] = overlap(lx - d, lx, x0, x1) / (x1 - x0);
+				f[2] = overlap(0.0, d, y0, y1) / (y1 - y0);
+				f[3] = overlap(ly - d, ly, y0, y1) / (y1 - y0);
+				memset(E, 0, (size_t)p->nlam * sizeof(double));
+				/* 葉は向きによらず受けるので、下からの光 (鏡面の床など) も数える */
+				direct_point(p, v_make(sl->x0 + (0.5 * (x0 + x1)), sl->y0 + (0.5 * (y0 + y1)), z), v_make(0.0, 0.0, 1.0), E);
+				direct_point(p, v_make(sl->x0 + (0.5 * (x0 + x1)), sl->y0 + (0.5 * (y0 + y1)), z), v_make(0.0, 0.0, -1.0), E);
+				q = calc_ppfd(p, E);
+				s += q / ((double)nx * ny);
+				for (k = 0; k < 4; k++) {
+					b[k] += f[k] * q;
+					w[k] += f[k];
+				}
+			}
+		}
+		free(E);
+		if (s <= 0.0) continue;
+		for (k = 0; k < 4; k++) {
+			if (w[k] <= 0.0) continue;
+			near += (sl->sopen[k] * b[k]) / w[k];
+			open += sl->sopen[k];
+		}
+		/* 光源がすぐ横にあるときに発散させない */
+		if (open > 0.0) p->cgedge[g] = fmin(near / (open * s), 2.0);
 	}
 }
 
@@ -1649,6 +1763,43 @@ static void solve_q(double M[CANOPY_NQ][CANOPY_NQ], double *b, int nb)
 	}
 }
 
+/* カラムの 1 層の応答 (canopy_column の説明の R, T, e, α, c)。cs は側壁が受ける割合 */
+typedef struct {
+	double R[CANOPY_NQ][CANOPY_NQ], T[CANOPY_NQ][CANOPY_NQ];
+	double es[CANOPY_NQ], cl[CANOPY_NQ], cs[CANOPY_NQ];
+	double pl, ps, al;              /* 湧き出しのうち同じ層で葉 / 側壁が受ける割合、α */
+} clay_t;
+
+static void layer_coef(double k0, double gs, double omega, double h, double tn, clay_t *L)
+{
+	double tr[CANOPY_NQ];
+	int i, j;
+
+	L->pl = L->ps = 0.0;
+	for (i = 0; i < CANOPY_NQ; i++) {
+		const double mu = canopy_mu[i], w = canopy_wq[i];
+		const double kl = k0 / mu;
+		const double ks = (gs * sqrt(1.0 - (mu * mu))) / (mu * tn);
+		const double x = (kl + ks) * h;
+		const double lf = (ks > 0.0) ? (kl / (kl + ks)) : 1.0;
+		const double c = -expm1(-x);
+		const double q = (x > 0.0) ? (c / x) : 1.0;
+		tr[i] = exp(-x);
+		L->es[i] = 0.5 * w * q;
+		L->cl[i] = c * lf;
+		L->cs[i] = c * (1.0 - lf);
+		L->pl += w * (1.0 - q) * lf;
+		L->ps += w * (1.0 - q) * (1.0 - lf);
+	}
+	L->al = 1.0 / (1.0 - (omega * L->pl));
+	for (i = 0; i < CANOPY_NQ; i++) {
+		for (j = 0; j < CANOPY_NQ; j++) {
+			L->R[i][j] = L->es[i] * L->al * omega * L->cl[j];
+			L->T[i][j] = L->R[i][j] + ((i == j) ? tr[i] : 0.0);
+		}
+	}
+}
+
 /*
 スラブ js の 1 本のカラムを解く (冒頭「カラムの解き方」)。
 
@@ -1672,10 +1823,7 @@ static void solve_q(double M[CANOPY_NQ][CANOPY_NQ], double *b, int nb)
 gside = (側壁の長さ)/(2 床面積) の割合で側壁に当たるので、その和が gside に
 なるように向きへ配る。鏡面の側壁は光を返すので含めない (gside = 0)。
 
-散乱光は壁際で薄くなるので、カラムの平均の流束で数えると厚い群落で引きすぎる。
-幅 2a の板の横方向の拡散 (D = 1/(3k)) の最低次の固有値 D (π/2a)² との内挿で
-    gs = gside / (1 + (3/π²) ω k a),   a = 床面積 / 側壁の長さ = 1/(2 gside)
-とする (散乱しない ω = 0 では放射輝度は一様なので減らない)。
+一様な放射輝度からのずれは side_ratio で補正する。
 */
 void canopy_column(const ppfd_t *p, int js, double omega, const double *Q, const double *din, const double *uin,
                    double *fdn, double *fup, double *qtop, double *qbot, double *aabs, double *side)
@@ -1685,11 +1833,9 @@ void canopy_column(const ppfd_t *p, int js, double omega, const double *Q, const
 	const int n = p->canopy.nlayer;
 	const double h = (sl->ztop - sl->zbot) / n;
 	const double k0 = sl->k0 * sl->a;
-	const double gs = (sl->gside > 0.0)
-		? (sl->gside / (1.0 + ((CANOPY_SIDEDEPL * omega * k0) / (2.0 * sl->gside)))) : 0.0;
-	double R[NQ][NQ], T[NQ][NQ], M[NQ][NQ];
-	double tr[NQ], es[NQ], cl[NQ], cs[NQ];      /* 素通し、片側へ抜ける割合、葉 / 側壁が受ける割合 */
-	double pl = 0.0, ps = 0.0, tn = 0.0, al;
+	const double gs = (sl->gside > 0.0) ? (sl->gside * side_ratio(k0 / (2.0 * sl->gside), omega)) : 0.0;
+	double M[NQ][NQ], tn = 0.0;
+	clay_t *lay = (clay_t *)xmalloc((size_t)n * sizeof(clay_t));
 	double *Rb = (double *)xcalloc((size_t)(n + 1) * NQ * NQ, sizeof(double));
 	double *Sb = (double *)xcalloc((size_t)(n + 1) * NQ, sizeof(double));
 	double *D = (double *)xcalloc((size_t)(n + 1) * NQ, sizeof(double));
@@ -1697,28 +1843,10 @@ void canopy_column(const ppfd_t *p, int js, double omega, const double *Q, const
 	int    m, i, j, k;
 
 	for (i = 0; i < NQ; i++) tn += 2.0 * canopy_wq[i] * sqrt(1.0 - (canopy_mu[i] * canopy_mu[i]));
-	for (i = 0; i < NQ; i++) {
-		const double mu = canopy_mu[i], w = canopy_wq[i];
-		const double kl = k0 / mu;
-		const double ks = (gs * sqrt(1.0 - (mu * mu))) / (mu * tn);
-		const double x = (kl + ks) * h;
-		const double lf = (ks > 0.0) ? (kl / (kl + ks)) : 1.0;
-		const double c = -expm1(-x);
-		const double q = (x > 0.0) ? (c / x) : 1.0;
-		tr[i] = exp(-x);
-		es[i] = 0.5 * w * q;
-		cl[i] = c * lf;
-		cs[i] = c * (1.0 - lf);
-		/* 湧き出しのうち同じ層で受け止められる分 : 葉 pl、側壁 ps */
-		pl += w * (1.0 - q) * lf;
-		ps += w * (1.0 - q) * (1.0 - lf);
-	}
-	al = 1.0 / (1.0 - (omega * pl));
-	for (i = 0; i < NQ; i++) {
-		for (j = 0; j < NQ; j++) {
-			R[i][j] = es[i] * al * omega * cl[j];
-			T[i][j] = R[i][j] + ((i == j) ? tr[i] : 0.0);
-		}
+	for (m = 0; m < n; m++) {
+		const double *ge = (p->cgedge != NULL) ? &p->cgedge[(js * n) + m] : NULL;
+		if ((m > 0) && ((gs <= 0.0) || (ge == NULL) || (ge[0] == ge[-1]))) lay[m] = lay[m - 1];
+		else layer_coef(k0, (ge != NULL) ? (gs * ge[0]) : gs, omega, h, tn, &lay[m]);
 	}
 
 	/* 下面より下 : 鏡面の床で戻る分だけ反射する (向きは変わらない)。uin は下のスラブから */
@@ -1727,18 +1855,19 @@ void canopy_column(const ppfd_t *p, int js, double omega, const double *Q, const
 		Sb[(n * NQ) + i] = uin[i];
 	}
 	for (m = n - 1; m >= 0; m--) {
+		const clay_t *L = &lay[m];
 		/* 層の下の界面 : d = T d0 + R u + s, u = Rb d + Sb -> (I - R Rb) d = T d0 + R Sb + s */
 		const double *B = &Rb[(size_t)(m + 1) * NQ * NQ];
 		const double *S = &Sb[(size_t)(m + 1) * NQ];
 		double d[NQ * (NQ + 1)], u[NQ][NQ + 1];
 		for (i = 0; i < NQ; i++) {
-			double a = es[i] * al * Q[m];
+			double a = L->es[i] * L->al * Q[m];
 			for (j = 0; j < NQ; j++) {
 				double g = 0.0;
-				for (k = 0; k < NQ; k++) g += R[i][k] * B[(k * NQ) + j];
+				for (k = 0; k < NQ; k++) g += L->R[i][k] * B[(k * NQ) + j];
 				M[i][j] = ((i == j) ? 1.0 : 0.0) - g;
-				d[(i * (NQ + 1)) + j] = T[i][j];
-				a += R[i][j] * S[j];
+				d[(i * (NQ + 1)) + j] = L->T[i][j];
+				a += L->R[i][j] * S[j];
 			}
 			d[(i * (NQ + 1)) + NQ] = a;
 		}
@@ -1752,8 +1881,8 @@ void canopy_column(const ppfd_t *p, int js, double omega, const double *Q, const
 		}
 		for (i = 0; i < NQ; i++) {
 			for (j = 0; j <= NQ; j++) {
-				double a = (j == NQ) ? (es[i] * al * Q[m]) : R[i][j];
-				for (k = 0; k < NQ; k++) a += T[i][k] * u[k][j];
+				double a = (j == NQ) ? (L->es[i] * L->al * Q[m]) : L->R[i][j];
+				for (k = 0; k < NQ; k++) a += L->T[i][k] * u[k][j];
 				if (j == NQ) Sb[(m * NQ) + i] = a;
 				else Rb[(((m * NQ) + i) * NQ) + j] = a;
 			}
@@ -1773,18 +1902,19 @@ void canopy_column(const ppfd_t *p, int js, double omega, const double *Q, const
 
 	*aabs = 0.0;
 	for (m = 0; m < n; m++) {
+		const clay_t *L = &lay[m];
 		const double *B = &Rb[(size_t)(m + 1) * NQ * NQ];
 		const double *S = &Sb[(size_t)(m + 1) * NQ];
 		const double *d0 = &D[(size_t)m * NQ];
 		double *d1 = &D[(size_t)(m + 1) * NQ], *u1 = &U[(size_t)(m + 1) * NQ];
 		double cap = 0.0, wall = 0.0, src;
 		for (i = 0; i < NQ; i++) {
-			d1[i] = es[i] * al * Q[m];
+			d1[i] = L->es[i] * L->al * Q[m];
 			for (j = 0; j < NQ; j++) {
 				double g = 0.0;
-				for (k = 0; k < NQ; k++) g += R[i][k] * B[(k * NQ) + j];
+				for (k = 0; k < NQ; k++) g += L->R[i][k] * B[(k * NQ) + j];
 				M[i][j] = ((i == j) ? 1.0 : 0.0) - g;
-				d1[i] += (T[i][j] * d0[j]) + (R[i][j] * S[j]);
+				d1[i] += (L->T[i][j] * d0[j]) + (L->R[i][j] * S[j]);
 			}
 		}
 		solve_q(M, d1, 1);
@@ -1794,12 +1924,12 @@ void canopy_column(const ppfd_t *p, int js, double omega, const double *Q, const
 		}
 		/* 層で受けた光。src = 散乱し直した分を含む湧き出しの総量 */
 		for (i = 0; i < NQ; i++) {
-			cap  += cl[i] * (d0[i] + u1[i]);
-			wall += cs[i] * (d0[i] + u1[i]);
+			cap  += L->cl[i] * (d0[i] + u1[i]);
+			wall += L->cs[i] * (d0[i] + u1[i]);
 		}
-		src = al * (Q[m] + (omega * cap));
-		*aabs += (1.0 - omega) * (cap + (pl * src));
-		if (side != NULL) side[m] = wall + (ps * src);
+		src = L->al * (Q[m] + (omega * cap));
+		*aabs += (1.0 - omega) * (cap + (L->pl * src));
+		if (side != NULL) side[m] = wall + (L->ps * src);
 	}
 
 	for (m = 0; m <= n; m++) {
@@ -1815,6 +1945,7 @@ void canopy_column(const ppfd_t *p, int js, double omega, const double *Q, const
 		qbot[i] = D[(n * NQ) + i];
 	}
 
+	free(lay);
 	free(Rb);
 	free(Sb);
 	free(D);

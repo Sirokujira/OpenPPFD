@@ -898,8 +898,8 @@ static void warn_leaf_uniform(ppfd_t *p)
 			const double z0 = t->sensor ? t->org.z : t->z;
 			const double zu = t->sensor ? t->eu.z : 0.0, zv = t->sensor ? t->ev.z : 0.0;
 			const double lo = z0 + ((zu < 0.0) ? zu : 0.0) + ((zv < 0.0) ? zv : 0.0);
-			const double hi = z0 + ((zu > 0.0) ? zu : 0.0) + ((zv > 0.0) ? zv : 0.0);
-			if ((hi > c->zbot) && (lo < c->ztop)) sees = 1;
+			/* 群落の中と下、群落から返る光を受ける下・横向きの面がずれる (真上向きの面は影響が小さい) */
+			if ((lo < c->ztop) || (t->n.z < 0.5)) sees = 1;
 		}
 	}
 	free(E);
@@ -909,7 +909,7 @@ static void warn_leaf_uniform(ppfd_t *p)
 		worst, ((p->canopy.ndivx * p->canopy.ndivy) > 1) ? "each division" : "the canopy");
 	if (sees) {
 		fprintf(stderr, "*** warning : leafscatter : the canopy is lit unevenly (edge / average = %.2f); "
-			"values inside and beside it are not resolved (use leafdiv = 4 4 or more)\n", worst);
+			"R:FR inside and below it and the light it returns may be off by 10 %% or more (use leafdiv = 4 4 or more)\n", worst);
 	}
 }
 
@@ -1007,6 +1007,7 @@ void solve(ppfd_t *p)
 	}
 
 	setup_images(p);
+	if (p->canopy.on && p->canopy.scatter) canopy_edge(p);
 	if (p->nimage > 0) {
 		plog(p, "specular : %d mirror images (%d bounces), truncated flux = %.3e W\n",
 			p->nimage, p->specbounce, p->spec_lost);
