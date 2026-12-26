@@ -40,8 +40,8 @@ static double sub_shift(int k, int n)
 /*
 マス (ix, iy) の中の ns x ns 点で平均した直接光を E へ入れる (加算ではなく上書き)。
 影の縁や配光の縁がマスの途中を通ると、中心 1 点ではマス全体が明るいか暗いかの
-どちらかになる。間接光は、物体が横切るマス (cell_crossed) のほかは滑らかなので
-中心の値のままでよい。
+どちらかになる。間接光は 2 x 2 点、物体が横切るマス (cell_crossed) だけは直接光と
+同じ細かさで平均する (indirect_cell)。
 */
 static void direct_cell(const ppfd_t *p, const target_t *t, int ix, int iy, int ns, double *E)
 {
@@ -153,8 +153,9 @@ static void add_quad(const ppfd_t *p, vec3_t x, vec3_t nz, const patch_t *q, con
 近い光源でパッチの中でも大きく変わる。配光の縁が壁のパッチの途中を通ると、暗い
 部分も平均の明るさで光り、近くの測定面の間接光が数 % ずれる (下向きの器具より
 上の、反射光だけを受ける面で -4.8%)。split = 1 なら、直接光の求積で得た小区画
-ごとの差 (esub、平均 0) に拡散反射率を掛けて小区画ごとに足す。差が平均の 2% に
-満たないパッチは 1 枚のまま。full = 0 は差の分だけを足す (確認用)。
+ごとの差 (esub、平均 0) に拡散反射率を掛けて小区画ごとに足す。patchsub では反射して
+届く光の差も入る (refine_patches)。差が平均の 0.2% (確認用は 2%) に満たない
+パッチは 1 枚のまま。full = 0 は差の分だけを足す (確認用)。
 */
 static void add_patch(const ppfd_t *p, vec3_t x, vec3_t nz, int ip, const strans_t *st, const double *kext,
                       int split, int full, double *E)
@@ -175,7 +176,7 @@ static void add_patch(const ppfd_t *p, vec3_t x, vec3_t nz, int ip, const strans
 			for (il = 0; il < nl; il++) d += rho[il] * eb[((size_t)k * nl) + il];
 			if (fabs(d) > dmax) dmax = fabs(d);
 		}
-		if (dmax > 0.02 * b0) {
+		if (dmax > ((p->patchsub > 1) ? 0.002 : 0.02) * b0) {
 			const vec3_t eu = v_scale(v_sub(q->p[1], q->p[0]), 1.0 / nb);
 			const vec3_t ev = v_scale(v_sub(q->p[3], q->p[0]), 1.0 / nb);
 			double *Bs = (double *)xmalloc((size_t)nl * sizeof(double));
@@ -235,9 +236,9 @@ static void warn_patch_uniform(ppfd_t *p, const target_t *t, const strans_t *str
 	}
 	if ((ss <= 0.0) || (fabs(sd) <= (0.01 * ss))) return;
 	plog(p, "* WARNING : target \"%s\" : direct light varies inside the wall patches; resolving it changes the "
-		"average PPFD by about %+.1f %% (use patchsub = 4 or a finer patchdiv)\n", t->name, 100.0 * sd / ss);
+		"average PPFD by about %+.1f %% (use patchsub = 2 or a finer patchdiv)\n", t->name, 100.0 * sd / ss);
 	fprintf(stderr, "*** warning : target \"%s\" : the average PPFD is off by about %.1f %% because the wall patches "
-		"are coarse (try patchsub = 4 or a finer patchdiv)\n", t->name, fabs(100.0 * sd / ss));
+		"are coarse (try patchsub = 2 or a finer patchdiv)\n", t->name, fabs(100.0 * sd / ss));
 }
 
 /* 点 x の間接光 (群落の散乱光・壁と遮蔽物の反射光・その鏡像) を E へ足す */
@@ -325,7 +326,7 @@ static void gather_indirect(const ppfd_t *p, vec3_t x, vec3_t nz, const strans_t
 
 /*
 マス (ix, iy) を遮蔽物・斜めの板・範囲を限った群落 (散乱あり) が横切るか。
-横切らないマスでは間接光は滑らかなので、中心の値でよい。
+横切らないマスの間接光は途切れないので、2 x 2 点の平均で足りる。
 */
 static int cell_crossed(const ppfd_t *p, const target_t *t, int ix, int iy)
 {
@@ -413,6 +414,78 @@ static void indirect_cell(const ppfd_t *p, const target_t *t, int ix, int iy, in
 	free(Es);
 }
 
+/*
+壁・遮蔽物のパッチへ反射して届く光を、小区画ごとに集め直す (patchsub)。
+
+棚板のすぐ下まで壁のパッチが届いていると、棚板の上に当たる強い反射光が下の暗い
+部分にも平均の明るさで広がり、狭いすき間から棚板の下へ入る光が多くなる (暗い
+床で +2%、patchdiv を 2 倍にしても減りにくい)。ラジオシティの解を出発点に、小区画の
+中心へ届く間接光を測定面と同じ手順で集め、小区画の放射発散度を置き換える。これを
+REFINE_PASS 回くり返す (小区画どうしの反射の反復にあたる)。p->B と収支の計算は
+変えない (測定面へ配る光だけに使う)。
+
+leafscatter では、群落の横の側壁に当たる散乱光をパッチの平均でだけ数えている
+(canopy_side_irr) ので、平均は変えずに小区画の間の比だけを使う (1 回)。
+*/
+#define REFINE_PASS 4
+
+static void refine_patches(ppfd_t *p, const strans_t *str, int nstr, const double *kext)
+{
+	const int nb = p->nbin, nb2 = nb * nb, nl = p->nlam;
+	const int keep = p->canopy.on && p->canopy.scatter;
+	const int npass = keep ? 1 : REFINE_PASS;
+	const size_t len = (size_t)p->npatch * nb2 * nl;
+	double *dir = (double *)xmalloc(len * sizeof(double));     /* 直接光の差 (direct_patch) */
+	double *add = (double *)xmalloc(len * sizeof(double));
+	size_t  m;
+	int     ip, pass;
+
+	for (m = 0; m < len; m++) dir[m] = p->esub[m];
+	for (pass = 0; pass < npass; pass++) {
+		for (m = 0; m < len; m++) add[m] = 0.0;
+#ifdef _OPENMP
+#pragma omp parallel for schedule(dynamic)
+#endif
+		for (ip = 0; ip < p->npatch; ip++) {
+			const patch_t *q = &p->patch[ip];
+			const double *rho = p->mat[q->imat].rho;
+			const vec3_t eu = v_sub(q->p[1], q->p[0]), ev = v_sub(q->p[3], q->p[0]);
+			double *a = &add[(size_t)ip * nb2 * nl];
+			double rmax = 0.0;
+			int    k, il;
+
+			for (il = 0; il < nl; il++) {
+				if (rho[il] > rmax) rmax = rho[il];
+			}
+			if (p->pcov[ip] || (rmax <= 0.0)) continue;    /* 光らないパッチは分けなくてよい */
+			for (k = 0; k < nb2; k++) {
+				const double u = ((k % nb) + 0.5) / nb, v = ((k / nb) + 0.5) / nb;
+				gather_indirect(p, v_add(q->p[0], v_add(v_scale(eu, u), v_scale(ev, v))), q->n,
+				                str, nstr, kext, &a[(size_t)k * nl]);
+			}
+			for (il = 0; il < nl; il++) {
+				/* ラジオシティの解でこのパッチに届いた間接光 */
+				const double ei = (rho[il] > 0.0)
+					? ((p->B[((size_t)ip * nl) + il] / rho[il]) - p->Ed[((size_t)ip * nl) + il]) : 0.0;
+				double g = 0.0;
+				for (k = 0; k < nb2; k++) g += a[((size_t)k * nl) + il];
+				g /= nb2;
+				for (k = 0; k < nb2; k++) {
+					double *w = &a[((size_t)k * nl) + il];
+					if (rho[il] <= 0.0) *w = 0.0;
+					else if (!keep) *w -= ei;
+					else *w = ((g > 0.0) && (ei > 0.0)) ? (ei * ((*w / g) - 1.0)) : 0.0;
+				}
+			}
+		}
+		/* 集め終えてから置き換える (途中で変えると結果がパッチの順とスレッド数で変わる) */
+		for (m = 0; m < len; m++) p->esub[m] = dir[m] + add[m];
+	}
+	plog(p, "patchsub : light on %d x %d sub-cells per patch, reflected light regathered %d times\n", nb, nb, npass);
+	free(dir);
+	free(add);
+}
+
 static void gather_target(ppfd_t *p)
 {
 	const int nl = p->nlam;
@@ -425,6 +498,7 @@ static void gather_target(ppfd_t *p)
 	if (p->canopy.on) {
 		for (i = 0; i < nl; i++) kext[i] = canopy_kext(p, i);
 	}
+	if (p->patchsub > 1) refine_patches(p, str, nstr, kext);
 
 	for (it = 0; it < p->ntarget; it++) {
 		target_t *t = &p->target[it];
@@ -461,9 +535,11 @@ static void gather_target(ppfd_t *p)
 			}
 
 			crossed = cell_crossed(p, t, ix, iy);
-			if (crossed && (p->targetsub > 1)) {
-				/* 物体の縁でマスの中の間接光も途切れる */
-				indirect_cell(p, t, ix, iy, (p->targetsub < 8) ? p->targetsub : 8, str, nstr, kext, E);
+			if (p->targetsub > 1) {
+				/* 物体の縁ではマスの中の間接光も途切れるので細かく、ほかは 2 x 2 で足りる
+				   (壁ぎわや棚板のすき間ではマス 1 個の中でも大きく変わる) */
+				const int nc = crossed ? p->targetsub : 2;
+				indirect_cell(p, t, ix, iy, (nc < 8) ? nc : 8, str, nstr, kext, E);
 			}
 			else {
 				gather_indirect(p, x, nz, str, nstr, kext, E);
@@ -483,7 +559,7 @@ static void gather_target(ppfd_t *p)
 			free(dq);
 		}
 		else {
-			plog(p, "target \"%s\" : direct light averaged over %d x %d points per cell\n",
+			plog(p, "target \"%s\" : light averaged inside each cell (direct %d x %d points)\n",
 				t->name, p->targetsub, p->targetsub);
 		}
 		if (p->patchsub <= 1) warn_patch_uniform(p, t, str, nstr, kext);

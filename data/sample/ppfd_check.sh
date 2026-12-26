@@ -1868,6 +1868,28 @@ run psmirref.ppfd
 cp "$WORK/ppfd_map_low.csv" "$WORK/map_psref.csv"
 run psmir.ppfd
 chkabs "patchsub: mirror == doubled box" "$(maxdiff map_psref.csv ppfd_map_low.csv)" 1e-5
+# 棚板の下の暗い床 : 狭いすき間から入る反射光だけが届く。壁のパッチとマスの中の反射光の
+# 明暗を分けないと光子追跡より 2 〜 3% 明るい (patchsub = 4 で直接光だけを分けても残る)
+cat > "$WORK/under.ppfd" <<EOT
+OpenPPFD 1 0
+wavelength = 540 570 15
+chamber    = 1.143 1.743 1.283
+patchdiv   = 6 6
+spectrum = g mono 555
+material = w gray 0.3
+material = q gray 0.8
+wall = all w
+led = 0.489 0.665 1.026 1 g beam 3
+occluder = s 0.227 1.109 0.112 1.58 0.381 0.381 q
+target = low 0.189 12 12
+end
+EOT
+sed 's/^patchdiv .*/&\nmontecarlo = 12000000 5/' "$WORK/under.ppfd" > "$WORK/undermc.ppfd"
+run undermc.ppfd
+qf=$(sumrow low 5)
+sed 's/^patchdiv .*/&\ntargetsub = 8\npatchsub = 2/' "$WORK/under.ppfd" > "$WORK/under2.ppfd"
+run under2.ppfd
+chk "patchsub: dark floor under a shelf == mc" "$(sumrow low 5)" "$qf" 1.2e-2
 
 echo
 if [ "$status" -ne 0 ]; then
