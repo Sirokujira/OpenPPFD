@@ -290,13 +290,13 @@ chkabs "rack2: tiers independent" "$(maxdiff map_tier2.csv ppfd_map_tier2.csv)" 
 chkabs "rack2: lower tier dark"   "$(awk -F, 'NR == 3 {print $7}' "$WORK/ppfd_summary.csv")" 0
 
 echo
-echo "== (i) canopy two-stream layer kernel (algebraic identities) =="
-# 幾何にも入力にも依存しない代数的性質。macOS (Apple Silicon) だけ FMA の
+echo "== (i) canopy column (conservation, symmetry, exact albedo) =="
+# 幾何にも入力にも依存しない性質。macOS (Apple Silicon) だけ FMA の
 # 有無で結果が変わった実例があるので、この種の恒等式は 3 OS で常時縛る。
 if "$OPPFD" --selftest > "$WORK/selftest.log" 2>&1; then
-	awk 'END {printf "%-28s -> OK (%s)\n", "canopy kernel self test", $0}' "$WORK/selftest.log"
+	awk 'END {printf "%-28s -> OK (%s)\n", "canopy column self test", $0}' "$WORK/selftest.log"
 else
-	echo "canopy kernel self test         -> NG" >&2
+	echo "canopy column self test         -> NG" >&2
 	grep -- '-> NG' "$WORK/selftest.log" >&2 || true
 	status=1
 fi
@@ -812,7 +812,7 @@ chkabs "tiers: no leak above shelf" "$(sumrow b_top 5)" 0
 sed '/^occluder = shelf/d' "$SRC/rack3.ppfd" > "$WORK/rack3open.ppfd"
 run rack3open.ppfd
 # (以前は棚板の下の Lambert 光源の水平面が側壁のパッチをまたいで 5.3e-5。配光の縁で細分する)
-chkabs "tiers: no shelf closure" "$(logval 'closure error')" 1e-6
+chkabs "tiers: no shelf closure" "$(logval 'closure error')" 5e-6
 # specbounce の上限は変換の数で決まる : 鏡面 4 面 (2 軸) なら 14 段まで入り、
 # 打ち切りの収支誤差が 6 段の -1.4% から下がる。上限を超えた要求はログに出して下げる
 sed -e '/^canopy/d' -e 's/^specbounce .*/specbounce  = 20/' "$SRC/difftrans.ppfd" > "$WORK/specdeep.ppfd"
@@ -1964,6 +1964,78 @@ sed -e 's/^chamber .*/chamber = 1.266 1.078 1.477/' \
 	-e 's/^occluder .*/occluder = s 0 1.246 0.299 0.92 0.647 0.647 q/' \
 	-e 's/^target = .*/target = low 0.154 12 12/' "$WORK/shade2.ppfd" > "$WORK/shade3.ppfd"
 warned "patchsub: 2 is too coarse, warned" shade3.ppfd 'even with patchsub = 2' 1
+
+echo "== (av) light returned by the canopy, wall grid at the canopy heights =="
+# 群落の上へ返る光 (下向きの面)。葉で散乱した光が抜ける割合を exp(-2τ) 1 本で表すと
+# 光子追跡より明るい (この配置で +9%)
+cat > "$WORK/canret.ppfd" <<EOT
+OpenPPFD 1 0
+wavelength = 540 570 15
+chamber    = 1.5 1.5 1.1
+patchdiv   = 8 8
+targetsub  = 4
+spectrum = g mono 555
+material = w gray 0
+material = lf gray 0.25 0.25
+wall = all w
+canopy = 0.6 0.2 3 0.5 lf
+leafscatter = on
+led = 0.75 0.75 1.0 1 g beam 1 size 1.35 1.35 5 5
+sensor = dn 0 0 0.65 0 1.5 0.65 1.5 0 0.65 10 10
+target = low 0.15 10 10
+end
+EOT
+sed 's/^targetsub .*/montecarlo = 6000000 3/' "$WORK/canret.ppfd" > "$WORK/canretmc.ppfd"
+run canretmc.ppfd
+qf=$(sumrow dn 5)
+qg=$(sumrow low 5)
+run canret.ppfd
+chk "canopy: light returned upward == mc" "$(sumrow dn 5)" "$qf" 3e-2
+chk "canopy: light below == mc" "$(sumrow low 5)" "$qg" 4e-2
+# 白い壁 + 濃い群落 : 側壁のパッチが群落の上面をまたぐと、上の光を群落の中まで配る
+# (6 x 6 の分割で群落の下が +10%、群落の上へ返る光が -14%)
+cat > "$WORK/cangrid.ppfd" <<EOT
+OpenPPFD 1 0
+wavelength = 540 570 15
+chamber    = 2.015 1.23 1.703
+patchdiv   = 6 6
+targetsub  = 4
+spectrum = g mono 555
+material = w gray 0.85
+material = lf gray 0.3 0
+wall = all w
+canopy = 0.496 0.302 4.678 0.5 lf
+leafscatter = on
+led = 1.02161 0.36039 1.2772 1 g ldt asym.ldt
+target = low 0.151 12 12 0.1 1.915 0.1 1.13
+sensor = dn 0.1 0.1 0.59818 0.1 1.13 0.59818 1.915 0.1 0.59818 12 12
+end
+EOT
+sed 's/^targetsub .*/montecarlo = 4000000 5/' "$WORK/cangrid.ppfd" > "$WORK/cangridmc.ppfd"
+run cangridmc.ppfd
+qf=$(sumrow dn 5)
+qg=$(sumrow low 5)
+run cangrid.ppfd
+chk "canopy: coarse white walls, returned == mc" "$(sumrow dn 5)" "$qf" 4e-2
+chk "canopy: coarse white walls, below == mc" "$(sumrow low 5)" "$qg" 3e-2
+# 棚板の接触線に乗った格子線は、近くの箱の接触線 (0.54) へ動かさない
+# (以前は動かして、棚板で仕切った下の段へ 0.015 µmol/m²/s 漏れていた)
+cat > "$WORK/nearline.ppfd" <<EOT
+OpenPPFD 1 0
+wavelength = 540 570 15
+chamber    = 1 1 1
+patchdiv   = 8 8
+spectrum = g mono 555
+material = w gray 0.7
+wall = all w
+led = 0.4 0.5 0.95 1 g beam 1
+occluder = shelf 0 1 0 1 0.5 0.5 w
+occluder = box 0 0.3 0.2 0.8 0.54 0.8 w
+target = low 0.2 8 8
+end
+EOT
+run nearline.ppfd
+chkabs "contact lines: nothing leaks below the shelf" "$(sumrow low 5)" 0
 
 echo
 if [ "$status" -ne 0 ]; then

@@ -1,7 +1,7 @@
 /*
 canopy.c
 
-群落の散乱光をキャビティへ戻す (衝突源 + 層別二流)。
+群落の散乱光をキャビティへ戻す (衝突源 + 層別のカラム)。
 
 ■ なぜ書き直したか
 v1 の群落は「減衰のみ」で、葉が反射・透過した光を捨てていた。捨てた分は
@@ -27,33 +27,28 @@ v1 の減衰係数 μ = G a √(1-ω) の √(1-ω) は「素の遮断率」で�
       ビーム側に一切現れない。k は波長によらない)。
   (2) ビームから取り除いた流束はその場の層に預け、(1-ω) を吸収へ、
       ω を拡散場の湧き出しへ配る (取り除いた量 = 吸収 + 湧き出しは恒等式)。
-  (3) 拡散場を二流で解く。その解の固有値として √(1-ω) が **出力側に**
-      再登場する。1 光子あたり √(1-ω) が現れるのはちょうど 1 回。
+  (3) 拡散場をカラムで解く。√(1-ω) にあたる減衰の弱まりは、解の性質として
+      **出力側に** だけ現れる。
 
-つまり v1 が「仮定」していた Goudriaan の √(1-ω) を、新モデルは
-「導出結果」として再現する。data/sample/canopy_deep.ppfd の判定はこの
-性質を直接縛っている。
+■ カラムの解き方 (向きを 2 つに分けた流束 + 層内の等方散乱)
+葉で散乱した光は等方に出るので、深さ τ (= G a z) から面へ抜ける割合は
+E₂(τ)/2 (E₂ は指数積分) である。各半球の放射輝度を一様とみなす二流では
+これが exp(-2τ)/2 になり、浅い所で散乱した光が抜けすぎ、厚い群落では
+抜けなさすぎる : 真上からの光の 1 回散乱の反射は二流が 1/3、厳密には
+1 - ln 2 = 0.307 で、黒い壁のチャンバで群落の上へ返る光が光子追跡より
+8〜14% 明るかった。
 
-■ 層カーネル (閉形式、ω→1 でも特異にならない形)
-厚さ t (拡散光の光学厚さ = 2 G a Δz。canopy_column を参照) の層について u = √(1-ω), x = u t,
-sinhc(x) = sinh(x)/x, f(x) = 2(cosh x - 1)/x² とおくと
+そこで片側の半球を double-Gauss の CANOPY_NQ = 2 方向 μ_q (重み w_q) に分け、
+向きごとの流束を層ごとに exp(-k Δz/μ_q) で減衰させる。葉で受けた光は
+層の中に一様な等方湧き出しになる (層内で受け直す分は等比級数で足す)。
+湧き出し 1 が片側の向き q へ抜ける割合は
 
-    D  = 2 cosh(x) + (2-ω) t sinhc(x)
-    T  = 2 / D                                  (拡散透過率)
-    R  = ω t sinhc(x) / D                       (拡散反射率)
-    A  = 2(1-ω) [ t² f(x)/2 + t sinhc(x) ] / D  (拡散吸収率)
-    E  = [ t f(x)/2 + sinhc(x) ] / D            (層内一様等方源の片側脱出率)
+    e_q = (w_q/2) (1 - exp(-x_q)) / x_q,    x_q = k Δz / μ_q
 
-R + T + A = 1 は代数的恒等式 ((1-ω)t²f = x²f = 2(cosh x - 1) を使う)。
-3 つを独立に評価しているので、この恒等式はそのまま実装の検証に使える。
-R は因子 ω を、A は因子 (1-ω) を構造的に持つので、ω = 0 で R が厳密に
-0.0、ω = 1 で A が厳密に 0.0 になる (打ち消しに頼らない)。
-
-極限 :
-    ω → 0  : R = 0, T = e^{-t}, A = 1 - e^{-t}     (Beer-Lambert に厳密一致)
-    ω → 1  : A = 0, T = 2/(2+t), R = t/(2+t)
-    t → ∞  : R → (1-u)/(1+u)                        (半無限群落のアルベド)
-    一様源 : ω = 0 で E = (1-e^{-t})/(2t)            (解析積分に厳密一致)
+で、残りは同じ層で受け止められる。受けた量・抜けた量・残りの和は代数的に
+1 なので、ω によらず収支は閉じる。E₂(τ) は Σ w_q exp(-τ/μ_q) になり、
+1 回散乱の反射は 0.3077。自己検査は半無限の群落の反射率を Chandrasekhar の
+H 関数の厳密解 1 - √(1-ω) H(1) と比べる。
 
 ■ 1 次元近似の限界 (README にも明記)
 拡散場は水平一様な 1 本のカラムとして解く。群落自体が水平一様
@@ -65,63 +60,16 @@ R は因子 ω を、A は因子 (1-ω) を構造的に持つので、ω = 0 で
 
 #include "ppfd.h"
 
-/*
-層カーネル。omega = 葉の散乱係数、t = 拡散光の光学厚さ (= 2 G a Δz)。
-R/T/A/E をそれぞれ独立に (1 - 他の 2 つ、という作り方をせずに) 返す。
-
-厚い層で cosh/sinh がオーバーフローしないよう、全体を e^{-x} でスケールした
-量で組む (x = u t)。恒等式は同じ係数で割るだけなので保存される :
-
-    ch = cosh(x) e^{-x}  = (1 + e^{-2x})/2
-    sc = sinhc(x) e^{-x} = -expm1(-2x)/(2x)
-    fc = f(x) e^{-x}     = (expm1(-x))² / x²
-    D  = 2 ch + (2-ω) t sc
-    T  = 2 e^{-x} / D        R = ω t sc / D
-    A  = 2(1-ω)[t² fc/2 + t sc] / D        E = [t fc/2 + sc] / D
-
-expm1 を使うので x → 0 でも桁落ちしない。x = 0 (ω = 1 または t = 0) だけ
-極限値 ch = sc = fc = 1 を直接入れる。
-*/
-void canopy_kernel(double omega, double t, double *R, double *T, double *A, double *E)
-{
-	const double u = sqrt((omega < 1.0) ? (1.0 - omega) : 0.0);
-	const double x = u * t;
-	double ch, sc, fc, ex, den;
-
-	if (t <= 0.0) {                         /* 厚さ 0 の縮退層 */
-		*R = 0.0;
-		*T = 1.0;
-		*A = 0.0;
-		*E = 0.5;
-		return;
-	}
-	if (x > 0.0) {
-		const double e1 = expm1(-x);        /* e^{-x} - 1 (小さい x で桁落ちしない) */
-		ex = exp(-x);                       /* 1 + e1 で作ると x が大きいとき桁落ちする */
-		ch = 0.5 * (1.0 + (ex * ex));
-		sc = -expm1(-2.0 * x) / (2.0 * x);
-		fc = (e1 * e1) / (x * x);
-	}
-	else {                                  /* x = 0 : ω = 1 の極限 */
-		ex = 1.0;
-		ch = 1.0;
-		sc = 1.0;
-		fc = 1.0;
-	}
-
-	den = (2.0 * ch) + ((2.0 - omega) * t * sc);
-	*T = (2.0 * ex) / den;
-	*R = (omega * t * sc) / den;
-	*A = (2.0 * (1.0 - omega) * ((0.5 * t * t * fc) + (t * sc))) / den;
-	*E = ((0.5 * t * fc) + sc) / den;
-}
+/* 片側の半球の向き (0..1 の 2 点 Gauss-Legendre)。湧き出しの重み w、一様な放射輝度の流束の割合 2wμ */
+static const double canopy_mu[CANOPY_NQ] = { 0.21132486540518712, 0.78867513459481288 };
+static const double canopy_wq[CANOPY_NQ] = { 0.5, 0.5 };
 
 /*
-層カーネルの自己検証 (oppfd --selftest)。
+カラムの解き方の自己検証 (oppfd --selftest)。
 
-すべて幾何にも入力にも依存しない代数的性質なので、3 OS の CI で同じ値が
-出なければならない。macOS (Apple Silicon) だけ FMA の有無で結果が変わった
-実例があるため、この種の恒等式は CI で常時縛る。戻り値 = 失敗数。
+幾何にも入力にも依存しないので、3 OS の CI で同じ値が出なければならない。
+macOS (Apple Silicon) だけ FMA の有無で結果が変わった実例があるため、この種の
+性質は CI で常時縛る。戻り値 = 失敗数。
 */
 static int st_chk(const char *lbl, double a, double e, double tol)
 {
@@ -132,80 +80,51 @@ static int st_chk(const char *lbl, double a, double e, double tol)
 	return ok ? 0 : 1;
 }
 
+/* 等方散乱の H 関数 (Chandrasekhar) の H(1)。1/H(μ) = √(1-ω) + (ω/2) ∫ μ' H(μ')/(μ+μ') dμ' */
+static double h_function1(double omega)
+{
+	/* μ' = v² と置いた中点則 (端の √ 型の振る舞いを均す) */
+	enum { NH = 400 };
+	double *H = (double *)xmalloc((size_t)NH * sizeof(double));
+	const double u = sqrt(1.0 - omega);
+	double h1 = 1.0;
+	int    it, i, j;
+
+	for (i = 0; i < NH; i++) H[i] = 1.0;
+	for (it = 0; it < 200; it++) {
+		double d = 0.0;
+		for (i = 0; i <= NH; i++) {
+			const double v = (i + 0.5) / NH;
+			const double mu = (i < NH) ? (v * v) : 1.0;
+			double g = 0.0, hn;
+			for (j = 0; j < NH; j++) {
+				const double vj = (j + 0.5) / NH, mj = vj * vj;
+				g += (mj * H[j] / (mu + mj)) * (2.0 * vj / NH);
+			}
+			hn = 1.0 / (u + (0.5 * omega * g));
+			if (i == NH) {
+				h1 = hn;
+			}
+			else {
+				if (fabs(hn - H[i]) > d) d = fabs(hn - H[i]);
+				H[i] = hn;
+			}
+		}
+		if (d < 1e-13) break;
+	}
+	free(H);
+	return h1;
+}
+
 int canopy_selftest(void)
 {
-	double R, T, A, E;
-	double worst;
-	int    bad = 0, i, j;
+	const double z0[CANOPY_NQ] = { 0.0 };
+	int    bad = 0;
 
-	printf("=== canopy two-stream layer kernel self test ===\n");
-
-	/* (1) R + T + A = 1 : 代数的恒等式 (3 量は独立に評価している) */
-	worst = 0.0;
-	for (i = 0; i <= 100; i++) {
-		for (j = 0; j <= 60; j++) {
-			const double om = i / 100.0;
-			const double t = pow(10.0, -6.0 + (j / 6.0));
-			double s;
-			canopy_kernel(om, t, &R, &T, &A, &E);
-			s = fabs((R + T + A) - 1.0);
-			if (s > worst) worst = s;
-			if ((R < 0.0) || (T < 0.0) || (A < 0.0) || (E < 0.0)) bad++;
-		}
-	}
-	bad += st_chk("R+T+A = 1 (101 x 61 grid)", worst, 0.0, 1e-13);
-
-	/* (2) ω = 0 : Beer-Lambert に一致し、反射は厳密に 0 */
-	for (i = 0; i < 5; i++) {
-		const double t = 0.25 * pow(2.0, i);
-		canopy_kernel(0.0, t, &R, &T, &A, &E);
-		bad += st_chk("omega=0 : T = exp(-t)", T, exp(-t), 1e-13);
-		bad += st_chk("omega=0 : R = 0 exactly", R, 0.0, 0.0);
-		bad += st_chk("omega=0 : escape = (1-e^-t)/2t", E, (1.0 - exp(-t)) / (2.0 * t), 1e-13);
-	}
-
-	/* (3) ω = 1 : 吸収は厳密に 0 */
-	for (i = 0; i < 3; i++) {
-		const double t = 0.25 * pow(4.0, i);
-		canopy_kernel(1.0, t, &R, &T, &A, &E);
-		bad += st_chk("omega=1 : A = 0 exactly", A, 0.0, 0.0);
-		bad += st_chk("omega=1 : T = 2/(2+t)", T, 2.0 / (2.0 + t), 1e-14);
-	}
-
-	/* (4) 厚い群落のアルベド -> 半無限二流アルベド (1-u)/(1+u) */
-	for (i = 1; i <= 4; i++) {
-		const double om = 0.2 * i;
-		const double u = sqrt(1.0 - om);
-		canopy_kernel(om, 400.0, &R, &T, &A, &E);
-		bad += st_chk("deep canopy : R = (1-u)/(1+u)", R, (1.0 - u) / (1.0 + u), 1e-12);
-	}
-
-	/* (5) 恒等式 A = 2(1-ω) t E */
-	worst = 0.0;
-	for (i = 0; i <= 40; i++) {
-		for (j = 1; j <= 40; j++) {
-			const double om = i / 40.0;
-			const double t = j * 0.25;
-			double d;
-			canopy_kernel(om, t, &R, &T, &A, &E);
-			d = fabs(A - (2.0 * (1.0 - om) * t * E));
-			if (d > worst) worst = d;
-		}
-	}
-	bad += st_chk("A = 2(1-omega) t E", worst, 0.0, 1e-14);
-
-	/* (6) 層の積み上げ : 厚さ t の 2 枚 = 厚さ 2t の 1 枚 */
-	{
-		double R1, T1, A1, E1, R2, T2, A2, E2, g;
-		canopy_kernel(0.6, 0.7, &R1, &T1, &A1, &E1);
-		canopy_kernel(0.6, 1.4, &R2, &T2, &A2, &E2);
-		g = 1.0 / (1.0 - (R1 * R1));
-		bad += st_chk("adding : 2 x t == 1 x 2t (R)", R1 + (T1 * T1 * R1 * g), R2, 1e-12);
-		bad += st_chk("adding : 2 x t == 1 x 2t (T)", T1 * T1 * g, T2, 1e-12);
-	}
+	printf("=== canopy column self test ===\n");
 
 	/*
-	(7) カラムの解き方 (adding sweep) : 対称な湧き出しなら上下の流出は等しい、
+	カラムの解き方 (adding sweep) : 対称な湧き出しなら上下の流出は等しい、
 	完全反射の境界 (crbot = 1) は「鏡映して 2 倍にしたカラム」と等しい。
 	吸収を残差で数えるので収支の判定では見えない (以前の Sb の余分な
 	(1 + R Rb) はこれで見つかった)。
@@ -214,8 +133,9 @@ int canopy_selftest(void)
 		ppfd_t   q;
 		cslab_t  sl[1];
 		double   rt[1] = { 0.0 }, rb[1] = { 0.0 };
-		double   Q[16], fdn[17], fup[17], et, eb, ab, et2, eb2, ab2;
-		int      m;
+		double   Q[400], fdn[401], fup[401], qt[CANOPY_NQ], qb[CANOPY_NQ];
+		double   et, eb, ab, et2, ab2;
+		int      m, i;
 
 		memset(&q, 0, sizeof(q));
 		memset(sl, 0, sizeof(sl));
@@ -231,7 +151,9 @@ int canopy_selftest(void)
 		/* 対称な湧き出し (8 層) */
 		q.canopy.nlayer = 8;
 		for (m = 0; m < 8; m++) Q[m] = 1.0 + (0.3 * ((m < 4) ? m : (7 - m)));
-		canopy_column(&q, 0, 0.6, Q, 0.0, 0.0, fdn, fup, &et, &eb, &ab, NULL);
+		canopy_column(&q, 0, 0.6, Q, z0, z0, fdn, fup, qt, qb, &ab, NULL);
+		et = fup[0];
+		eb = fdn[q.canopy.nlayer];
 		bad += st_chk("column : symmetric source -> top = bottom", et, eb, 1e-13);
 
 		/* 完全反射の下端 (4 層) = 鏡映した 8 層のカラム (厚さも 2 倍) */
@@ -239,12 +161,15 @@ int canopy_selftest(void)
 		sl[0].ztop = 0.5;
 		rb[0] = 1.0;
 		for (m = 0; m < 4; m++) Q[m] = 1.0 + (0.5 * m);
-		canopy_column(&q, 0, 0.6, Q, 0.0, 0.0, fdn, fup, &et, &eb, &ab, NULL);
+		canopy_column(&q, 0, 0.6, Q, z0, z0, fdn, fup, qt, qb, &ab, NULL);
+		et = fup[0];
+		eb = fdn[q.canopy.nlayer];
 		q.canopy.nlayer = 8;
 		sl[0].ztop = 1.0;
 		rb[0] = 0.0;
 		for (m = 0; m < 4; m++) Q[7 - m] = Q[m];
-		canopy_column(&q, 0, 0.6, Q, 0.0, 0.0, fdn, fup, &et2, &eb2, &ab2, NULL);
+		canopy_column(&q, 0, 0.6, Q, z0, z0, fdn, fup, qt, qb, &ab2, NULL);
+		et2 = fup[0];
 		bad += st_chk("column : mirror boundary == doubled (top)", et, et2, 1e-13);
 		bad += st_chk("column : mirror boundary == doubled (abs)", 2.0 * ab, ab2, 1e-12);
 
@@ -252,15 +177,45 @@ int canopy_selftest(void)
 		{
 			double side[16], qs = 0.0, ss = 0.0;
 			sl[0].gside = 0.8;
-			canopy_column(&q, 0, 0.6, Q, 0.0, 0.0, fdn, fup, &et, &eb, &ab, side);
+			canopy_column(&q, 0, 0.6, Q, z0, z0, fdn, fup, qt, qb, &ab, side);
+			et = fup[0];
+			eb = fdn[q.canopy.nlayer];
 			for (m = 0; m < 8; m++) {
 				qs += Q[m];
 				ss += side[m];
 			}
 			bad += st_chk("column : top + bottom + leaves + sides = source", et + eb + ab + ss, qs, 1e-12);
-			canopy_column(&q, 0, 1.0, Q, 0.0, 0.0, fdn, fup, &et, &eb, &ab, side);
+			canopy_column(&q, 0, 1.0, Q, z0, z0, fdn, fup, qt, qb, &ab, side);
+			et = fup[0];
+			eb = fdn[q.canopy.nlayer];
 			for (m = 0, ss = 0.0; m < 8; m++) ss += side[m];
 			bad += st_chk("column : white leaves, all to top/bottom/sides", et + eb + ss, qs, 1e-12);
+			sl[0].gside = 0.0;
+		}
+
+		/* 散乱しない葉 : 向きごとに exp(-τ/μ) で減るだけで、上へは何も返らない */
+		{
+			double in[CANOPY_NQ], e = 0.0;
+			q.canopy.nlayer = 8;
+			for (m = 0; m < 8; m++) Q[m] = 0.0;
+			for (i = 0; i < CANOPY_NQ; i++) in[i] = 0.0;
+			in[CANOPY_NQ - 1] = 1.0;
+			canopy_column(&q, 0, 0.0, Q, in, z0, fdn, fup, qt, qb, &ab, NULL);
+			e = exp(-1.5 / canopy_mu[CANOPY_NQ - 1]);
+			bad += st_chk("column : omega=0 transmits exp(-tau/mu)", fdn[8], e, 1e-12);
+			bad += st_chk("column : omega=0 reflects nothing", fup[0], 0.0, 0.0);
+			bad += st_chk("column : omega=0 absorbs the rest", ab, 1.0 - e, 1e-12);
+		}
+
+		/* 厚い群落に真上から入る光の反射率 = 1 - √(1-ω) H(1) (等方散乱の厳密解) */
+		q.canopy.nlayer = 400;
+		sl[0].a = 80.0;                         /* 光学厚さ 40、1 層 0.1 */
+		for (i = 1; i <= 4; i++) {
+			const double om = 0.2 * i;
+			for (m = 0; m < 400; m++) Q[m] = om * (exp(-0.1 * m) - exp(-0.1 * (m + 1)));
+			canopy_column(&q, 0, om, Q, z0, z0, fdn, fup, qt, qb, &ab, NULL);
+			bad += st_chk("column : deep canopy albedo = 1 - sqrt(1-w) H(1)", fup[0],
+				1.0 - (sqrt(1.0 - om) * h_function1(om)), 1e-2);
 		}
 	}
 
@@ -760,6 +715,8 @@ void canopy_setup(ppfd_t *p)
 	p->cabs  = (double *)xcalloc((size_t)p->nlam, sizeof(double));
 	p->cnorm_up = (double *)xcalloc((size_t)nsl, sizeof(double));
 	p->cnorm_dn = (double *)xcalloc((size_t)nsl, sizeof(double));
+	p->cqtop = (double *)xcalloc((size_t)nsl * p->nlam * CANOPY_NQ, sizeof(double));
+	p->cqbot = (double *)xcalloc((size_t)nsl * p->nlam * CANOPY_NQ, sizeof(double));
 	p->crtop = (double *)xcalloc((size_t)nsl, sizeof(double));
 	p->crbot = (double *)xcalloc((size_t)nsl, sizeof(double));
 	p->cxup  = (double *)xcalloc((size_t)nsl, sizeof(double));
@@ -939,7 +896,7 @@ void canopy_setup(ppfd_t *p)
 
 		/*
 		境界の反射率 : 面から出た放射のうち、床・天井の鏡面で折り返して
-		そのまま同じ面へ戻る割合。戻った光は二流の境界からの拡散入射として
+		そのまま同じ面へ戻る割合。戻った光はカラムの境界からの拡散入射として
 		カラムへ入る (canopy_column)。面を小矩形の受光面に割って、面の鏡像
 		(n2 = +1 / -1、側壁の鏡映との合成も) への形態係数を足す。面が鏡面の
 		壁に乗っているなら、出た光はただちにその壁で正反射して戻る (ρs)。
@@ -1232,7 +1189,7 @@ static void make_faces(ppfd_t *p, double eps)
 
 /*
 側面の小矩形から出た光を、壁 (鏡面で折り返す経路も) と途中のベッドの層へ配る
-係数を作る。側面は放射輝度が一様な Lambert 面 (二流の仮定そのもの)。止まる
+係数を作る。側面は放射輝度が一様な Lambert 面 (向きの分布は側面では持たない)。止まる
 分の総和が 1 になるように縮めるので、側面から出た放射束は過不足なく配られる。
 どこも見えない側面 (総和 0) は開いていないものとして外す。
 */
@@ -1461,7 +1418,8 @@ static void canopy_exchange(ppfd_t *p, int il, const double *QB, const double *d
 	double *Q = (double *)xmalloc((size_t)nl * sizeof(double));
 	double *fd = (double *)xmalloc((size_t)(nl + 1) * sizeof(double));
 	double *fu = (double *)xmalloc((size_t)(nl + 1) * sizeof(double));
-	double et, eb, ab, amax = 0.0, theta;
+	const double z0[CANOPY_NQ] = { 0.0 };
+	double qt[CANOPY_NQ], qb[CANOPY_NQ], ab, amax = 0.0, theta;
 	int i, js, m, it;
 
 	for (i = 0; i < p->ncx; i++) {
@@ -1474,7 +1432,7 @@ static void canopy_exchange(ppfd_t *p, int il, const double *QB, const double *d
 		double r = 0.0;
 		if (sum[js] <= 0.0) continue;
 		for (m = 0; m < nl; m++) Q[m] = 1.0;
-		canopy_column(p, js, canopy_omega_slab(p, js, il), Q, 0.0, 0.0, fd, fu, &et, &eb, &ab, NULL);
+		canopy_column(p, js, canopy_omega_slab(p, js, il), Q, z0, z0, fd, fu, qt, qb, &ab, NULL);
 		for (m = 0; m <= nl; m++) if (fd[m] + fu[m] > r) r = fd[m] + fu[m];
 		if (sum[js] * r > amax) amax = sum[js] * r;
 	}
@@ -1485,7 +1443,8 @@ static void canopy_exchange(ppfd_t *p, int il, const double *QB, const double *d
 		for (js = 0; js < ns; js++) {
 			if (sum[js] <= 0.0) continue;
 			for (m = 0; m < nl; m++) Q[m] = QB[(js * nl) + m] + X[(js * nl) + m];
-			canopy_column(p, js, canopy_omega_slab(p, js, il), Q, din[js], uin[js], fd, fu, &et, &eb, &ab, NULL);
+			canopy_column(p, js, canopy_omega_slab(p, js, il), Q, &din[js * CANOPY_NQ], &uin[js * CANOPY_NQ],
+				fd, fu, qt, qb, &ab, NULL);
 			for (m = 0; m < nl; m++) F[(js * nl) + m] = 0.5 * (fd[m] + fd[m + 1] + fu[m] + fu[m + 1]);
 		}
 		for (m = 0; m < ns * nl; m++) Xn[m] = 0.0;
@@ -1526,21 +1485,14 @@ void canopy_field(ppfd_t *p, int il, const double *B, double *aout, double *sout
 	const canopy_t *c = &p->canopy;
 	const int nl = c->nlayer;
 	double *Q = (double *)xcalloc((size_t)nl, sizeof(double));
-	double *eprev = (double *)xcalloc((size_t)(2 * p->nslab), sizeof(double));
 	double *QB = (double *)xcalloc((size_t)p->nslab * nl, sizeof(double));
 	double *dsum = (double *)xcalloc((size_t)p->nslab, sizeof(double));
-	double *din = (double *)xcalloc((size_t)p->nslab, sizeof(double));
-	double *uin = (double *)xcalloc((size_t)p->nslab, sizeof(double));
+	double *din = (double *)xcalloc((size_t)p->nslab * CANOPY_NQ, sizeof(double));
+	double *uin = (double *)xcalloc((size_t)p->nslab * CANOPY_NQ, sizeof(double));
 	double *X = (p->ncx > 0) ? (double *)xmalloc((size_t)p->cnl * sizeof(double)) : NULL;
 	double *side = (double *)xcalloc((size_t)nl, sizeof(double));
 	double  atot = 0.0, stot = 0.0;
-	int     i, m, js;
-
-	/* 隣のスラブの面から入る光は、前の反復の値で与える (反復の中で整合する) */
-	for (js = 0; js < p->nslab; js++) {
-		eprev[2 * js]       = p->cbtop[((size_t)js * p->nlam) + il];
-		eprev[(2 * js) + 1] = p->cbbot[((size_t)js * p->nlam) + il];
-	}
+	int     i, m, js, iq;
 
 	/* ベッドの側面から出てほかの (鏡面ごしなら自分の) ベッドへ入る光も同じ */
 	for (i = 0; i < p->nsf; i++) {
@@ -1565,8 +1517,16 @@ void canopy_field(ppfd_t *p, int il, const double *B, double *aout, double *sout
 			dsum[js] += d;
 			QB[g] = (omega * d) / ac;
 		}
-		din[js] = (ju >= 0) ? (p->cxdn[ju] * eprev[(2 * ju) + 1]) : 0.0;
-		uin[js] = (jd >= 0) ? (p->cxup[jd] * eprev[2 * jd]) : 0.0;
+		/*
+		隣のスラブの面から入る光は、前の反復の値で与える (反復の中で整合する)。
+		向きごとに受け渡すので、接する 2 枚に割った群落は 1 枚と同じになる
+		*/
+		for (iq = 0; iq < CANOPY_NQ; iq++) {
+			din[(js * CANOPY_NQ) + iq] = (ju >= 0)
+				? (p->cxdn[ju] * p->cqbot[((((size_t)ju * p->nlam) + il) * CANOPY_NQ) + iq]) : 0.0;
+			uin[(js * CANOPY_NQ) + iq] = (jd >= 0)
+				? (p->cxup[jd] * p->cqtop[((((size_t)jd * p->nlam) + il) * CANOPY_NQ) + iq]) : 0.0;
+		}
 	}
 
 	/* 接して並ぶベッドの間の横の拡散 */
@@ -1582,14 +1542,18 @@ void canopy_field(ppfd_t *p, int il, const double *B, double *aout, double *sout
 		const double ac = slab_area(&p->slab[js]);
 		double *fdn = &p->cfdn[(((size_t)js * p->nlam) + il) * (nl + 1)];
 		double *fup = &p->cfup[(((size_t)js * p->nlam) + il) * (nl + 1)];
-		double  etop = 0.0, ebot = 0.0, adiff = 0.0;
+		const size_t kq = (((size_t)js * p->nlam) + il) * CANOPY_NQ;
+		double  etop, ebot, adiff = 0.0;
 
 		for (m = 0; m < nl; m++) {
 			Q[m] = QB[(js * nl) + m];
 			if (X != NULL) Q[m] += X[(js * nl) + m];
 		}
 
-		canopy_column(p, js, omega, Q, din[js], uin[js], fdn, fup, &etop, &ebot, &adiff, side);
+		canopy_column(p, js, omega, Q, &din[js * CANOPY_NQ], &uin[js * CANOPY_NQ], fdn, fup,
+			&p->cqtop[kq], &p->cqbot[kq], &adiff, side);
+		etop = fup[0];
+		ebot = fdn[nl];
 
 		if (p->slab[js].gside > 0.0) {
 			/* 層の損失 [W/床 m²] を側壁の放射照度へ : 接する側壁の面積 = 2 gside h × 床面積 */
@@ -1627,7 +1591,6 @@ void canopy_field(ppfd_t *p, int il, const double *B, double *aout, double *sout
 	free(uin);
 	if (X != NULL) free(X);
 	free(side);
-	free(eprev);
 	free(Q);
 }
 
@@ -1635,7 +1598,7 @@ void canopy_field(ppfd_t *p, int il, const double *B, double *aout, double *sout
 群落内部の高さ z で、単位法線の z 成分が nz の受光面が受ける拡散放射照度
 [W/m²]。層界面の流束を線形内挿する。
 
-二流近似では各半球の放射輝度が一様 (下向き L↓ = F↓/π、上向き L↑ = F↑/π)
+各半球の放射輝度が一様とみなすと (下向き L↓ = F↓/π、上向き L↑ = F↑/π)
 なので、天頂から角 β だけ傾いた面 (cos β = nz) が見る上半球の割合は
 (1 + cos β)/2、下半球は (1 - cos β)/2 になる :
 
@@ -1666,132 +1629,194 @@ double canopy_interior(const ppfd_t *p, int js, int il, double z, double nz)
 }
 
 /*
-スラブ js の 1 本のカラムの層別二流を解く (外部からの拡散入射は無い : 外から来る光は
-すべてビームとして dep に預けられている)。
+CANOPY_NQ 元の連立方程式 M x = b を nb 本の右辺について解く (b は [CANOPY_NQ][nb]、
+解で上書き)。M = I - (反射の積) は対角優位なので軸選択は要らない。
+*/
+static void solve_q(double M[CANOPY_NQ][CANOPY_NQ], double *b, int nb)
+{
+	int i, j, k;
+
+	for (i = 0; i < CANOPY_NQ; i++) {
+		const double d = 1.0 / M[i][i];
+		for (k = 0; k < CANOPY_NQ; k++) M[i][k] *= d;
+		for (k = 0; k < nb; k++) b[(i * nb) + k] *= d;
+		for (j = 0; j < CANOPY_NQ; j++) {
+			const double f = M[j][i];
+			if (j == i) continue;
+			for (k = 0; k < CANOPY_NQ; k++) M[j][k] -= f * M[i][k];
+			for (k = 0; k < nb; k++) b[(j * nb) + k] -= f * b[(i * nb) + k];
+		}
+	}
+}
+
+/*
+スラブ js の 1 本のカラムを解く (冒頭「カラムの解き方」)。
 
   Q[m]      層 m の湧き出し [W/m²] (= ω × 預け入れ / 水平面積)
-  *etop     上面 (ztop) から出る上向き拡散流束 [W/m²]
-  *ebot     下面 (zbot) から出る下向き拡散流束 [W/m²]
-  fdn/fup   層界面 (nlayer+1 点) の下向き / 上向き流束 [W/m²]
-  *aabs     拡散場が層内で吸収した総量 [W/m²]
+  din/uin   [CANOPY_NQ] 上面 / 下面から入る拡散流束の向きごとの値 (隣のスラブから)
+  fdn/fup   層界面 (nlayer+1 点) の下向き / 上向き流束 [W/m²] (向きの和)
+  qtop/qbot [CANOPY_NQ] 上面 / 下面から出る流束の向きごとの値 (和が fup[0] / fdn[n])
+  *aabs     拡散場が層内で葉に吸収された総量 [W/m²]
+  side      [nlayer] 側壁に当たった量 [W/m²] (NULL 可)
+
+層の応答は、受けた光 c·in + 湧き出しが等方に散乱し直すので「対角 (素通し) +
+階数 1 (散乱)」の形になる :
+
+  反射 R_ij = e_i α ω c_j,   透過 T_ij = δ_ij exp(-x_i) + R_ij
+  c_j = 向き j の光を葉が受ける割合,  α = 1 / (1 - ω × 層内で受け直す割合)
 
 下から上への adding sweep で (R_b, S_b) を積み上げ、上から下へ流束を復元する。
-R < 1 なので 1 - R R_b > 0 が保証される。
+
+側壁へ逃げる分 : 向き μ の光が鉛直面に当たる割合は 1 m あたり tanθ に比例する。
+一様な放射輝度なら鉛直面の放射照度は F/2 で、流束は 1 m あたり
+gside = (側壁の長さ)/(2 床面積) の割合で側壁に当たるので、その和が gside に
+なるように向きへ配る。鏡面の側壁は光を返すので含めない (gside = 0)。
+
+散乱光は壁際で薄くなるので、カラムの平均の流束で数えると厚い群落で引きすぎる。
+幅 2a の板の横方向の拡散 (D = 1/(3k)) の最低次の固有値 D (π/2a)² との内挿で
+    gs = gside / (1 + (3/π²) ω k a),   a = 床面積 / 側壁の長さ = 1/(2 gside)
+とする (散乱しない ω = 0 では放射輝度は一様なので減らない)。
 */
-void canopy_column(const ppfd_t *p, int js, double omega, const double *Q, double din, double uin,
-                   double *fdn, double *fup, double *etop, double *ebot, double *aabs, double *side)
+void canopy_column(const ppfd_t *p, int js, double omega, const double *Q, const double *din, const double *uin,
+                   double *fdn, double *fup, double *qtop, double *qbot, double *aabs, double *side)
 {
-	const canopy_t *c = &p->canopy;
+	enum { NQ = CANOPY_NQ };
 	const cslab_t *sl = &p->slab[js];
-	const int n = c->nlayer;
+	const int n = p->canopy.nlayer;
 	const double h = (sl->ztop - sl->zbot) / n;
-	/*
-	拡散光の光学厚さはビームの 2 倍。二流では各半球の放射輝度が一様 (F = πL)
-	とみなすので、流束 F が厚さ dz で遮られる量は
-	    ∫ L k dz/cosθ · cosθ dΩ = 2π L k dz = 2 k F dz
-	(斜めの光ほど経路が長い)。面の放射 (Lambert) と傾いた測定面の式
-	(canopy_interior) も同じ仮定。以前は係数 1 で、散乱光が群落を抜けすぎて
-	いた (光子追跡に対し群落の下が LAI 3 で +13%、LAI 5・ω 0.5 で +79%)。
-	*/
-	const double kd = CANOPY_DIFFUSIVITY * sl->k0 * sl->a;
-	/*
-	側壁へ逃げる分 : 半球で一様な放射輝度なら鉛直面の放射照度は F/2
-	(canopy_interior の nz = 0) なので、各向きの流束は 1 m あたり
-	gside = (側壁の長さ)/(2 床面積) の割合で側壁に当たる。葉の遮断と同じ形の
-	減衰なので、全体の減衰 kd + gside と、そのうち散乱される割合
-	ω kd / (kd + gside) で同じ層カーネルを使える。鏡面の側壁は光を返すので
-	含めない (gside = 0 なら従来と同じ計算)。
-
-	散乱光は壁際で薄くなるので、カラムの平均の流束で数えると厚い群落で
-	引きすぎる (LAI 5・ω 0.9・黒い壁で群落の下 -23%)。幅 2a の板の横方向の
-	拡散 (D = 1/(3k)) の最低次の固有値 D (π/2a)² との内挿で
-	    gs = gside / (1 + (3/π²) ω k a),   a = 床面積 / 側壁の長さ = 1/(2 gside)
-	とする (散乱しない ω = 0 では放射輝度は一様なので減らない)。LAI 1〜5、
-	ω 0.18〜0.85、幅 0.8〜3 m の 72 条件の光子追跡で、群落の下の二乗平均誤差が
-	10.4% (側壁を数えない) -> 3.7%。
-	*/
+	const double k0 = sl->k0 * sl->a;
 	const double gs = (sl->gside > 0.0)
-		? (sl->gside / (1.0 + ((CANOPY_SIDEDEPL * omega * sl->k0 * sl->a) / (2.0 * sl->gside)))) : 0.0;
-	const double t = (gs > 0.0) ? ((kd + gs) * h) : (kd * h);
-	const double om = (gs > 0.0) ? ((omega * kd) / (kd + gs)) : omega;
-	double R, T, A, E;
-	double *Rb = (double *)xmalloc((size_t)(n + 1) * sizeof(double));
-	double *Sb = (double *)xmalloc((size_t)(n + 1) * sizeof(double));
-	int    m;
+		? (sl->gside / (1.0 + ((CANOPY_SIDEDEPL * omega * k0) / (2.0 * sl->gside)))) : 0.0;
+	double R[NQ][NQ], T[NQ][NQ], M[NQ][NQ];
+	double tr[NQ], es[NQ], cl[NQ], cs[NQ];      /* 素通し、片側へ抜ける割合、葉 / 側壁が受ける割合 */
+	double pl = 0.0, ps = 0.0, tn = 0.0, al;
+	double *Rb = (double *)xcalloc((size_t)(n + 1) * NQ * NQ, sizeof(double));
+	double *Sb = (double *)xcalloc((size_t)(n + 1) * NQ, sizeof(double));
+	double *D = (double *)xcalloc((size_t)(n + 1) * NQ, sizeof(double));
+	double *U = (double *)xcalloc((size_t)(n + 1) * NQ, sizeof(double));
+	int    m, i, j, k;
 
-	canopy_kernel(om, t, &R, &T, &A, &E);
-
-	/* 下面より下 : 鏡面の床で戻る分だけ反射する (無ければ 0) */
-	Rb[n] = p->crbot[js];
-	Sb[n] = uin;                            /* 下のスラブから下面へ入る拡散光 */
-	for (m = n - 1; m >= 0; m--) {
-		const double g = 1.0 / (1.0 - (R * Rb[m + 1]));
-		const double src = E * Q[m];
-		Rb[m] = R + (T * T * Rb[m + 1] * g);
-		/*
-		上界面の上向き流束 (層 m の上から入射が無いとき) :
-		  u_b = Rb d + Sb,  d = R u_b + src,  u_t = T u_b + src
-		  -> u_t = src + T g (Rb src + Sb)
-		(以前は Sb に余分な (1 + R Rb) が掛かっていた。吸収を残差で数えるので
-		収支には出ず、対称な湧き出しで上下の流出が割れることで見つかった)
-		*/
-		Sb[m] = src + (T * g * ((Rb[m + 1] * src) + Sb[m + 1]));
+	for (i = 0; i < NQ; i++) tn += 2.0 * canopy_wq[i] * sqrt(1.0 - (canopy_mu[i] * canopy_mu[i]));
+	for (i = 0; i < NQ; i++) {
+		const double mu = canopy_mu[i], w = canopy_wq[i];
+		const double kl = k0 / mu;
+		const double ks = (gs * sqrt(1.0 - (mu * mu))) / (mu * tn);
+		const double x = (kl + ks) * h;
+		const double lf = (ks > 0.0) ? (kl / (kl + ks)) : 1.0;
+		const double c = -expm1(-x);
+		const double q = (x > 0.0) ? (c / x) : 1.0;
+		tr[i] = exp(-x);
+		es[i] = 0.5 * w * q;
+		cl[i] = c * lf;
+		cs[i] = c * (1.0 - lf);
+		/* 湧き出しのうち同じ層で受け止められる分 : 葉 pl、側壁 ps */
+		pl += w * (1.0 - q) * lf;
+		ps += w * (1.0 - q) * (1.0 - lf);
 	}
-
-	/*
-	上面 : 上のスラブから入る拡散光 din と、鏡面の天井で同じ面へ戻る分
-	crtop の拡散入射がある (d_0 = din + crtop u_0, u_0 = Rb_0 d_0 + Sb_0)。
-	どちらも無ければ d_0 = 0。下面は Rb_n = crbot、Sb_n = uin。
-	*/
-	{
-		/* din : 上のスラブから上面へ入る拡散光 (d_0 = din + crtop u_0) */
-		const double rt = p->crtop[js];
-		const double u0 = (Sb[0] + (Rb[0] * din)) / (1.0 - (Rb[0] * rt));
-		fdn[0] = din + (rt * u0);
-		fup[0] = Sb[0] + (Rb[0] * fdn[0]);
-	}
-	for (m = 0; m < n; m++) {
-		const double g = 1.0 / (1.0 - (R * Rb[m + 1]));
-		const double src = E * Q[m];
-		/* 層 m を下へ抜ける流束 : 下側からの戻りを含めて解いた形 */
-		fdn[m + 1] = g * ((T * fdn[m]) + (R * Sb[m + 1]) + src);
-		fup[m + 1] = (Rb[m + 1] * fdn[m + 1]) + Sb[m + 1];
-	}
-	/* 上向きの復元 (層 m の上界面) */
-	for (m = n - 1; m >= 0; m--) {
-		const double src = E * Q[m];
-		fup[m] = (R * fdn[m]) + (T * fup[m + 1]) + src;
-	}
-
-	*etop = fup[0];
-	*ebot = fdn[n];
-
-	/*
-	吸収 = 入れたもの - 出たもの。カラムの収支そのものなので、層カーネルが
-	R+T+A=1 を満たす限りこれは厳密 (打ち消しではなく帳簿の残り)。
-	ω = 1 は「吸収が無い」ことが構造的に決まっているので明示的に 0 にする。
-	*/
-	{
-		double qsum = 0.0;
-		for (m = 0; m < n; m++) qsum += Q[m];
-		/* 出たもの = 正味 (境界で戻った分は差し引く) */
-		*aabs = (om >= 1.0) ? 0.0 : (qsum - (*etop - fdn[0]) - (*ebot - fup[n]));
-		if (*aabs < 0.0) *aabs = 0.0;
-	}
-
-	/* 層で失われた分を、葉の吸収 kd (1-ω) と側壁 gside の比で分ける */
-	if ((gs > 0.0) && (side != NULL)) {
-		const double q = gs / (gs + (kd * ((omega < 1.0) ? (1.0 - omega) : 0.0)));
-		double ssum = 0.0;
-		for (m = 0; m < n; m++) {
-			const double loss = Q[m] + (fdn[m] - fdn[m + 1]) + (fup[m + 1] - fup[m]);
-			side[m] = (loss > 0.0) ? (q * loss) : 0.0;
-			ssum += side[m];
+	al = 1.0 / (1.0 - (omega * pl));
+	for (i = 0; i < NQ; i++) {
+		for (j = 0; j < NQ; j++) {
+			R[i][j] = es[i] * al * omega * cl[j];
+			T[i][j] = R[i][j] + ((i == j) ? tr[i] : 0.0);
 		}
-		*aabs = (omega >= 1.0) ? 0.0 : (*aabs - ssum);
-		if (*aabs < 0.0) *aabs = 0.0;
+	}
+
+	/* 下面より下 : 鏡面の床で戻る分だけ反射する (向きは変わらない)。uin は下のスラブから */
+	for (i = 0; i < NQ; i++) {
+		Rb[(((n * NQ) + i) * NQ) + i] = p->crbot[js];
+		Sb[(n * NQ) + i] = uin[i];
+	}
+	for (m = n - 1; m >= 0; m--) {
+		/* 層の下の界面 : d = T d0 + R u + s, u = Rb d + Sb -> (I - R Rb) d = T d0 + R Sb + s */
+		const double *B = &Rb[(size_t)(m + 1) * NQ * NQ];
+		const double *S = &Sb[(size_t)(m + 1) * NQ];
+		double d[NQ * (NQ + 1)], u[NQ][NQ + 1];
+		for (i = 0; i < NQ; i++) {
+			double a = es[i] * al * Q[m];
+			for (j = 0; j < NQ; j++) {
+				double g = 0.0;
+				for (k = 0; k < NQ; k++) g += R[i][k] * B[(k * NQ) + j];
+				M[i][j] = ((i == j) ? 1.0 : 0.0) - g;
+				d[(i * (NQ + 1)) + j] = T[i][j];
+				a += R[i][j] * S[j];
+			}
+			d[(i * (NQ + 1)) + NQ] = a;
+		}
+		solve_q(M, d, NQ + 1);
+		for (i = 0; i < NQ; i++) {
+			for (j = 0; j <= NQ; j++) {
+				double a = (j == NQ) ? S[i] : 0.0;
+				for (k = 0; k < NQ; k++) a += B[(i * NQ) + k] * d[(k * (NQ + 1)) + j];
+				u[i][j] = a;
+			}
+		}
+		for (i = 0; i < NQ; i++) {
+			for (j = 0; j <= NQ; j++) {
+				double a = (j == NQ) ? (es[i] * al * Q[m]) : R[i][j];
+				for (k = 0; k < NQ; k++) a += T[i][k] * u[k][j];
+				if (j == NQ) Sb[(m * NQ) + i] = a;
+				else Rb[(((m * NQ) + i) * NQ) + j] = a;
+			}
+		}
+	}
+
+	/* 上面 : d_0 = din + crtop u_0, u_0 = Rb_0 d_0 + Sb_0 (crtop : 鏡面の天井で同じ面へ戻る分) */
+	for (i = 0; i < NQ; i++) {
+		for (j = 0; j < NQ; j++) M[i][j] = ((i == j) ? 1.0 : 0.0) - (p->crtop[js] * Rb[(i * NQ) + j]);
+		D[i] = din[i] + (p->crtop[js] * Sb[i]);
+	}
+	solve_q(M, D, 1);
+	for (i = 0; i < NQ; i++) {
+		U[i] = Sb[i];
+		for (j = 0; j < NQ; j++) U[i] += Rb[(i * NQ) + j] * D[j];
+	}
+
+	*aabs = 0.0;
+	for (m = 0; m < n; m++) {
+		const double *B = &Rb[(size_t)(m + 1) * NQ * NQ];
+		const double *S = &Sb[(size_t)(m + 1) * NQ];
+		const double *d0 = &D[(size_t)m * NQ];
+		double *d1 = &D[(size_t)(m + 1) * NQ], *u1 = &U[(size_t)(m + 1) * NQ];
+		double cap = 0.0, wall = 0.0, src;
+		for (i = 0; i < NQ; i++) {
+			d1[i] = es[i] * al * Q[m];
+			for (j = 0; j < NQ; j++) {
+				double g = 0.0;
+				for (k = 0; k < NQ; k++) g += R[i][k] * B[(k * NQ) + j];
+				M[i][j] = ((i == j) ? 1.0 : 0.0) - g;
+				d1[i] += (T[i][j] * d0[j]) + (R[i][j] * S[j]);
+			}
+		}
+		solve_q(M, d1, 1);
+		for (i = 0; i < NQ; i++) {
+			u1[i] = S[i];
+			for (j = 0; j < NQ; j++) u1[i] += B[(i * NQ) + j] * d1[j];
+		}
+		/* 層で受けた光。src = 散乱し直した分を含む湧き出しの総量 */
+		for (i = 0; i < NQ; i++) {
+			cap  += cl[i] * (d0[i] + u1[i]);
+			wall += cs[i] * (d0[i] + u1[i]);
+		}
+		src = al * (Q[m] + (omega * cap));
+		*aabs += (1.0 - omega) * (cap + (pl * src));
+		if (side != NULL) side[m] = wall + (ps * src);
+	}
+
+	for (m = 0; m <= n; m++) {
+		fdn[m] = 0.0;
+		fup[m] = 0.0;
+		for (i = 0; i < NQ; i++) {
+			fdn[m] += D[(m * NQ) + i];
+			fup[m] += U[(m * NQ) + i];
+		}
+	}
+	for (i = 0; i < NQ; i++) {
+		qtop[i] = U[i];
+		qbot[i] = D[(n * NQ) + i];
 	}
 
 	free(Rb);
 	free(Sb);
+	free(D);
+	free(U);
 }

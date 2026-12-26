@@ -214,9 +214,50 @@ static void face_contacts(const ppfd_t *p, int owner, vec3_t org, vec3_t ue, vec
 }
 
 /*
+群落に接する鉛直な面 (原点 org、2 辺 e と o) の、z に平行な辺 e に沿った分割点の
+候補に、群落の上面・下面と、その間を光学厚さ CANOPY_CUTTAU 以下に割る線を足す。
+群落の中では光が深さとともに指数的に減るので、上面をまたぐパッチは上の明るい
+部分の光を群落の中まで配ってしまう (白い壁・LAI 4.7 の既定の 6 x 6 分割で、
+群落の下が +10%、群落の上へ返る光が -14%)。c は [0, 1] の候補、戻り値は個数。
+*/
+static int canopy_cuts(const ppfd_t *p, vec3_t org, vec3_t e, vec3_t o, double *c, int nc)
+{
+	const double tol = 1e-9 * (p->Lx + p->Ly + p->Lz);
+	const int ax = (fabs(o.x) > fabs(o.y)) ? 0 : 1;       /* 面内の水平な軸 */
+	int js, i, k;
+
+	if (!p->canopy.on || (fabs(e.z) <= tol) || (fabs(e.x) + fabs(e.y) > tol) || (fabs(o.z) > tol)) return nc;
+	for (js = 0; js < p->nslab; js++) {
+		const cslab_t *sl = &p->slab[js];
+		const double w = ax ? org.x : org.y;              /* 面の平面の位置 */
+		const double s0 = ax ? sl->x0 : sl->y0, s1 = ax ? sl->x1 : sl->y1;
+		const double t0 = ax ? sl->y0 : sl->x0, t1 = ax ? sl->y1 : sl->x1;
+		const double b0 = ax ? org.y : org.x, b1 = b0 + (ax ? o.y : o.x);
+		const double tau = sl->k0 * sl->a * (sl->ztop - sl->zbot);
+		int n;
+		if ((fabs(w - s0) > tol) && (fabs(w - s1) > tol)) continue;
+		if ((((b0 > b1) ? b0 : b1) <= t0 + tol) || (((b0 < b1) ? b0 : b1) >= t1 - tol)) continue;
+		n = (tau >= CANOPY_CUTTAU * CANOPY_CUTMAX) ? CANOPY_CUTMAX : (int)ceil((tau / CANOPY_CUTTAU) - 1e-9);
+		if (n < 1) n = 1;
+		for (k = 0; k <= n; k++) {
+			const double z = (k == n) ? sl->ztop : (sl->zbot + (((sl->ztop - sl->zbot) * k) / n));
+			const double u = (z - org.z) / e.z;
+			int on = 0;
+			if ((u <= 1e-9) || (u >= 1.0 - 1e-9)) continue;
+			for (i = 0; i < nc; i++) {
+				if (fabs(c[i] - u) <= 1e-9) on = 1;
+			}
+			if (!on) c[nc++] = u;
+		}
+	}
+	return nc;
+}
+
+/*
 n 等分の分割点 cut[0..n] (= k/n) を接触線 c[0..nc-1] にそろえる。最寄りの
 内側の分割点が半セル以内でまだ動かしていなければそこへ動かし、そうでなければ
-挿入する。すでに分割点に乗っている接触線は何もしない (等分の値のまま)。
+挿入する。すでに分割点に乗っている接触線は、その点を動かさないように印を付ける
+(等分の値のまま。印が無いと、近くの別の線へ動かされて接触線の方が消える)。
 cut の大きさは n + nc + 1 以上。戻り値 = 分割数。
 */
 static int snap_cuts(double *cut, int n, const double *c, int nc, double tol, int *nmoved, int *nins)
@@ -228,7 +269,10 @@ static int snap_cuts(double *cut, int n, const double *c, int nc, double tol, in
 	for (i = 0; i < nc; i++) {
 		int on = 0;
 		for (j = 0; j < m; j++) {
-			if (fabs(cut[j] - c[i]) <= tol) on = 1;
+			if (fabs(cut[j] - c[i]) <= tol) {
+				on = 1;
+				if (j <= n) moved[j] = 1;       /* 接触線に乗っている点をほかの線へ動かさない */
+			}
 		}
 		if (on) continue;
 		k = (int)floor((c[i] * n) + 0.5);
@@ -257,6 +301,7 @@ void setup_patch(ppfd_t *p)
 	/* 面 : 原点 org と 2 辺 ue, ve。ue × ve が内向き法線を向くよう並べる */
 	vec3_t org[6], ue[6], ve[6], nrm[6];
 	int    f, k, io, n, g, nface, cap;
+	const int ncl = (2 * (p->nocc + p->npanel)) + 1 + (p->canopy.on ? (p->nslab * (CANOPY_CUTMAX + 1)) : 0);
 	double *cuts, *cl;
 	int    *nfu, *nfv;
 
@@ -284,7 +329,7 @@ void setup_patch(ppfd_t *p)
 	面 g の分割点は cuts[g] の先頭 (nfu[g] + 1 個) と cuts[g] + cap の先頭。
 	*/
 	nface = 6 + (6 * p->nocc);
-	cap = (2 * (p->nocc + p->npanel)) + 1;
+	cap = ncl;
 	for (f = 0; f < 6; f++) {
 		if (p->wdivu[f] + 1 > cap) cap = p->wdivu[f] + 1;
 		if (p->wdivv[f] + 1 > cap) cap = p->wdivv[f] + 1;
@@ -293,11 +338,11 @@ void setup_patch(ppfd_t *p)
 		if (p->occ[io].ndivu + 1 > cap) cap = p->occ[io].ndivu + 1;
 		if (p->occ[io].ndivv + 1 > cap) cap = p->occ[io].ndivv + 1;
 	}
-	cap += (2 * (p->nocc + p->npanel)) + 1;
+	cap += ncl;
 	cuts = (double *)xmalloc((size_t)nface * 2 * (size_t)cap * sizeof(double));
 	nfu = (int *)xcalloc((size_t)nface, sizeof(int));
 	nfv = (int *)xcalloc((size_t)nface, sizeof(int));
-	cl  = (double *)xmalloc((size_t)(2 * (2 * (p->nocc + p->npanel) + 1)) * sizeof(double));
+	cl  = (double *)xmalloc((size_t)(2 * ncl) * sizeof(double));
 	p->nsnap_moved = 0;
 	p->nsnap_ins = 0;
 	p->nsnap_diag = 0;
@@ -305,7 +350,7 @@ void setup_patch(ppfd_t *p)
 		const double tol = 1e-12;
 		double *cu = &cuts[(size_t)g * 2 * cap];
 		double *cv = cu + cap;
-		double *clu = cl, *clv = cl + (2 * (p->nocc + p->npanel) + 1);
+		double *clu = cl, *clv = cl + ncl;
 		int     ncu = 0, ncv = 0, du, dv, owner;
 		vec3_t  fo, fu, fv, fn;
 		if (g < 6) {
@@ -322,6 +367,8 @@ void setup_patch(ppfd_t *p)
 			du = o->ndivu; dv = o->ndivv;
 		}
 		face_contacts(p, owner, fo, fu, fv, clu, &ncu, clv, &ncv, &p->nsnap_diag);
+		ncu = canopy_cuts(p, fo, fu, fv, clu, ncu);
+		ncv = canopy_cuts(p, fo, fv, fu, clv, ncv);
 		nfu[g] = snap_cuts(cu, du, clu, ncu, tol, &p->nsnap_moved, &p->nsnap_ins);
 		nfv[g] = snap_cuts(cv, dv, clv, ncv, tol, &p->nsnap_moved, &p->nsnap_ins);
 		n += nfu[g] * nfv[g];
