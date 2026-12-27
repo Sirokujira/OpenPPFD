@@ -253,6 +253,36 @@ static int canopy_cuts(const ppfd_t *p, vec3_t org, vec3_t e, vec3_t o, double *
 	return nc;
 }
 
+/* 遮蔽物 (箱と板) 全部の外接箱。丸めより十分大きい余裕を付ける */
+static void occ_bounds(ppfd_t *p)
+{
+	const double m = 1e-9 * (p->Lx + p->Ly + p->Lz);
+	vec3_t lo = v_make(1e300, 1e300, 1e300), hi = v_make(-1e300, -1e300, -1e300);
+	int io, v;
+
+	for (io = 0; io < p->nocc + p->npanel; io++) {
+		vec3_t c[4];
+		if (io < p->nocc) {
+			const occluder_t *o = &p->occ[io];
+			c[0] = c[2] = v_make(o->x0, o->y0, o->z0);
+			c[1] = c[3] = v_make(o->x1, o->y1, o->z1);
+		}
+		else {
+			const panel_t *pn = &p->panel[io - p->nocc];
+			c[0] = pn->org;
+			c[1] = v_add(pn->org, pn->eu);
+			c[2] = v_add(c[1], pn->ev);
+			c[3] = v_add(pn->org, pn->ev);
+		}
+		for (v = 0; v < 4; v++) {
+			lo = v_make(fmin(lo.x, c[v].x), fmin(lo.y, c[v].y), fmin(lo.z, c[v].z));
+			hi = v_make(fmax(hi.x, c[v].x), fmax(hi.y, c[v].y), fmax(hi.z, c[v].z));
+		}
+	}
+	p->occlo = v_sub(lo, v_make(m, m, m));
+	p->occhi = v_add(hi, v_make(m, m, m));
+}
+
 /*
 n 等分の分割点 cut[0..n] (= k/n) を接触線 c[0..nc-1] にそろえる。最寄りの
 内側の分割点が半セル以内でまだ動かしていなければそこへ動かし、そうでなければ
@@ -305,6 +335,7 @@ void setup_patch(ppfd_t *p)
 	double *cuts, *cl;
 	int    *nfu, *nfv;
 
+	occ_bounds(p);
 	org[0] = v_make(0,     0,     0);      ue[0] = v_make(0, p->Ly, 0); ve[0] = v_make(0, 0, p->Lz); nrm[0] = v_make( 1, 0, 0);
 	org[1] = v_make(p->Lx, 0,     0);      ue[1] = v_make(0, 0, p->Lz); ve[1] = v_make(0, p->Ly, 0); nrm[1] = v_make(-1, 0, 0);
 	org[2] = v_make(0,     0,     0);      ue[2] = v_make(0, 0, p->Lz); ve[2] = v_make(p->Lx, 0, 0); nrm[2] = v_make(0,  1, 0);
@@ -500,19 +531,17 @@ static int slab(double a, double d, double lo, double hi, double *t0, double *t1
 /*
 線分 a + t d (t ∈ (teps, 1-teps)) が平行四辺形 org + u eu + v ev
 (u, v ∈ [0, 1]) を横切るか。N = eu x ev (正規化しない)。
-平面に平行な線分 (面内を走るものを含む) は遮らない扱い : 厚さ 0 の板を
+dl = |d|。平面に平行な線分 (面内を走るものを含む) は遮らない扱い : 厚さ 0 の板を
 真横から見る光線なので、遮る面積は 0。
 */
-static int panel_hit(vec3_t a, vec3_t d, vec3_t org, vec3_t eu, vec3_t ev, double teps)
+static inline int panel_hit_n(vec3_t a, vec3_t d, double dl, vec3_t org, vec3_t eu, vec3_t ev, vec3_t N, double nn, double sn, double teps)
 {
 	const double geps = 1e-12;
-	const vec3_t N = v_cross(eu, ev);
-	const double nn = v_dot(N, N);
 	const double dn = v_dot(d, N);
 	double t, u, v;
 	vec3_t w;
 
-	if (fabs(dn) <= (1e-15 * sqrt(nn) * (v_norm(d) + 1e-300))) return 0;
+	if (fabs(dn) <= (1e-15 * sn * (dl + 1e-300))) return 0;
 	t = v_dot(v_sub(org, a), N) / dn;
 	if ((t <= teps) || (t >= (1.0 - teps))) return 0;
 	w = v_sub(v_add(a, v_scale(d, t)), org);
@@ -522,12 +551,26 @@ static int panel_hit(vec3_t a, vec3_t d, vec3_t org, vec3_t eu, vec3_t ev, doubl
 	return (u >= -geps) && (u <= (1.0 + geps)) && (v >= -geps) && (v <= (1.0 + geps));
 }
 
+static inline int panel_hit(vec3_t a, vec3_t d, double dl, vec3_t org, vec3_t eu, vec3_t ev, double teps)
+{
+	const vec3_t N = v_cross(eu, ev);
+	const double nn = v_dot(N, N);
+	return panel_hit_n(a, d, dl, org, eu, ev, N, nn, sqrt(nn), teps);
+}
+
 int occ_blocked(const ppfd_t *p, vec3_t a, vec3_t b)
 {
 	const double teps = 1e-9;
 	const vec3_t d = v_sub(b, a);
+	const double dl = v_norm(d);
+	double b0 = 0.0, b1 = 1.0;
 	int    io;
 
+	if (!occ_any(p)) return 0;
+	/* 全部の外接箱 (余裕つき) を通らない光線は 1 個ずつ調べるまでもない */
+	if (!slab(a.x, d.x, p->occlo.x, p->occhi.x, &b0, &b1)
+	 || !slab(a.y, d.y, p->occlo.y, p->occhi.y, &b0, &b1)
+	 || !slab(a.z, d.z, p->occlo.z, p->occhi.z, &b0, &b1)) return 0;
 	for (io = 0; io < p->nocc; io++) {
 		const occluder_t *o = &p->occ[io];
 		double t0 = teps, t1 = 1.0 - teps;
@@ -538,7 +581,7 @@ int occ_blocked(const ppfd_t *p, vec3_t a, vec3_t b)
 	}
 	for (io = 0; io < p->npanel; io++) {
 		const panel_t *pn = &p->panel[io];
-		if (panel_hit(a, d, pn->org, pn->eu, pn->ev, teps)) return 1;
+		if (panel_hit(a, d, dl, pn->org, pn->eu, pn->ev, teps)) return 1;
 	}
 	return 0;
 }
@@ -558,6 +601,20 @@ static vec3_t map_copy(const ppfd_t *p, vec3_t c, int k0, int k1, int k2)
 
 
 /*
+線分が複製 (k0, k1, k2) の「遮蔽物全部の外接箱」を通りうるか。通らない複製は
+1 個ずつ調べるまでもない。箱は余裕 (occ_bounds) を付けて広げてあるので、当たる
+ものを落とすことはない。
+*/
+static int ray_copy_box(const ppfd_t *p, vec3_t a, vec3_t d, int k0, int k1, int k2)
+{
+	const vec3_t u = map_copy(p, p->occlo, k0, k1, k2), v = map_copy(p, p->occhi, k0, k1, k2);
+	double t0 = 0.0, t1 = 1.0;
+	return slab(a.x, d.x, (u.x < v.x) ? u.x : v.x, (u.x < v.x) ? v.x : u.x, &t0, &t1)
+	    && slab(a.y, d.y, (u.y < v.y) ? u.y : v.y, (u.y < v.y) ? v.y : u.y, &t0, &t1)
+	    && slab(a.z, d.z, (u.z < v.z) ? u.z : v.z, (u.z < v.z) ? v.z : u.z, &t0, &t1);
+}
+
+/*
 鏡像への直線 a-b が遮蔽物に当たるか。n = 鏡像の展開指数
 (NULL または全 0 なら実在の線分なので occ_blocked と同じ)。
 
@@ -573,6 +630,7 @@ int occ_blocked_img(const ppfd_t *p, vec3_t a, vec3_t b, const int *n)
 {
 	const double teps = 1e-9;
 	const vec3_t d = v_sub(b, a);
+	const double dl = v_norm(d);
 	int    m0, m1, m2, j0, j1, j2, io;
 
 	if ((n == NULL) || ((n[0] == 0) && (n[1] == 0) && (n[2] == 0))) {
@@ -589,6 +647,7 @@ int occ_blocked_img(const ppfd_t *p, vec3_t a, vec3_t b, const int *n)
 			const int k1 = (n[1] < 0) ? -j1 : j1;
 			for (j2 = 0; j2 <= m2; j2++) {
 				const int k2 = (n[2] < 0) ? -j2 : j2;
+				if (!ray_copy_box(p, a, d, k0, k1, k2)) continue;
 				for (io = 0; io < p->nocc; io++) {
 					const occluder_t *o = &p->occ[io];
 					const double xa = spec_axis_map(o->x0, p->Lx, k0), xb = spec_axis_map(o->x1, p->Lx, k0);
@@ -606,7 +665,7 @@ int occ_blocked_img(const ppfd_t *p, vec3_t a, vec3_t b, const int *n)
 					const vec3_t o0 = map_copy(p, pn->org, k0, k1, k2);
 					const vec3_t o1 = map_copy(p, v_add(pn->org, pn->eu), k0, k1, k2);
 					const vec3_t o3 = map_copy(p, v_add(pn->org, pn->ev), k0, k1, k2);
-					if (panel_hit(a, d, o0, v_sub(o1, o0), v_sub(o3, o0), teps)) return 1;
+					if (panel_hit(a, d, dl, o0, v_sub(o1, o0), v_sub(o3, o0), teps)) return 1;
 				}
 			}
 		}
@@ -621,67 +680,264 @@ static int span_overlap(double a0, double a1, double b0, double b1)
 	return (a0 <= (b1 + e)) && (b0 <= (a1 + e));
 }
 
+/* fmin / fmax は NaN の扱いのためライブラリ呼び出しになる : 最内側では比較だけにする */
+static inline double dmin2(double a, double b) { return (a < b) ? a : b; }
+static inline double dmax2(double a, double b) { return (a > b) ? a : b; }
+
 /*
-軸並行の箱 [lo, hi] がどれかの遮蔽物 (棚板 / 斜めの板。n が非 NULL なら
-通りうる複製それぞれにあるその鏡像) と重なるか。
+光線の束に当たりうる遮蔽物 (n が非 NULL なら通りうる複製それぞれにあるその鏡像) を
+選ぶ。x[0..nx-1] は光線の両端を全部含む凸包の頂点 (両端のパッチの角)。
 
-可視率の推定で「1 本も当たりえない」ことを幾何で先に確定させるための判定。
-保守的 (重なっても実際には当たらないことがある) でよい : 重なると判定
-された対は全光線で数えるので、当たらなければ厳密に 1 が返る。
+落とすのは幾何で当たりえないと決まるものだけ : 束の外接箱と離れているもの、板の
+平面の片側に束が全部あるもの。どちらも丸めより十分大きい余裕を付けるので、残りだけを
+調べても判定は全部を調べた場合と変わらない (式も occ_blocked / occ_blocked_img と同じ)。
+0 が返れば、どの光線も遮られない。候補が MAXOCAND を超えたら -1 (occ_hit は全部を調べる)。
 */
-int occ_aabb_overlap(const ppfd_t *p, vec3_t lo, vec3_t hi, const int *n)
+int occ_cull(const ppfd_t *p, const vec3_t *x, int nx, const int *n, ocull_t *c)
 {
-	int m0, m1, m2, j0, j1, j2, io;
+	const double m = 1e-9 * (p->Lx + p->Ly + p->Lz);
+	const int real = (n == NULL) || ((n[0] == 0) && (n[1] == 0) && (n[2] == 0));
+	const int m0 = real ? 0 : abs(n[0]), m1 = real ? 0 : abs(n[1]), m2 = real ? 0 : abs(n[2]);
+	vec3_t lo = x[0], hi = x[0];
+	int j0, j1, j2, io, i, v;
 
+	c->nc = 0;
 	if (!occ_any(p)) return 0;
-
-	m0 = (n == NULL) ? 0 : ((n[0] < 0) ? -n[0] : n[0]);
-	m1 = (n == NULL) ? 0 : ((n[1] < 0) ? -n[1] : n[1]);
-	m2 = (n == NULL) ? 0 : ((n[2] < 0) ? -n[2] : n[2]);
+	for (i = 1; i < nx; i++) {
+		lo = v_make(dmin2(lo.x, x[i].x), dmin2(lo.y, x[i].y), dmin2(lo.z, x[i].z));
+		hi = v_make(dmax2(hi.x, x[i].x), dmax2(hi.y, x[i].y), dmax2(hi.z, x[i].z));
+	}
+	lo = v_sub(lo, v_make(m, m, m));
+	hi = v_add(hi, v_make(m, m, m));
 	for (j0 = 0; j0 <= m0; j0++) {
-		const int k0 = ((n != NULL) && (n[0] < 0)) ? -j0 : j0;
+		const int k0 = (!real && (n[0] < 0)) ? -j0 : j0;
 		for (j1 = 0; j1 <= m1; j1++) {
-			const int k1 = ((n != NULL) && (n[1] < 0)) ? -j1 : j1;
+			const int k1 = (!real && (n[1] < 0)) ? -j1 : j1;
 			for (j2 = 0; j2 <= m2; j2++) {
-				const int k2 = ((n != NULL) && (n[2] < 0)) ? -j2 : j2;
-				for (io = 0; io < p->nocc; io++) {
-					const occluder_t *o = &p->occ[io];
-					const vec3_t a = map_copy(p, v_make(o->x0, o->y0, o->z0), k0, k1, k2);
-					const vec3_t b = map_copy(p, v_make(o->x1, o->y1, o->z1), k0, k1, k2);
-					if (span_overlap(lo.x, hi.x, (a.x < b.x) ? a.x : b.x, (a.x < b.x) ? b.x : a.x)
-					 && span_overlap(lo.y, hi.y, (a.y < b.y) ? a.y : b.y, (a.y < b.y) ? b.y : a.y)
-					 && span_overlap(lo.z, hi.z, (a.z < b.z) ? a.z : b.z, (a.z < b.z) ? b.z : a.z)) {
-						return 1;
+				const int k2 = (!real && (n[2] < 0)) ? -j2 : j2;
+				const vec3_t u = map_copy(p, p->occlo, k0, k1, k2), w = map_copy(p, p->occhi, k0, k1, k2);
+				if (!span_overlap(lo.x, hi.x, dmin2(u.x, w.x), dmax2(u.x, w.x))
+				 || !span_overlap(lo.y, hi.y, dmin2(u.y, w.y), dmax2(u.y, w.y))
+				 || !span_overlap(lo.z, hi.z, dmin2(u.z, w.z), dmax2(u.z, w.z))) continue;
+				for (io = 0; io < p->nocc + p->npanel; io++) {
+					ocand_t q;
+					vec3_t e[4], plo, phi;
+					if (io < p->nocc) {
+						const occluder_t *o = &p->occ[io];
+						const vec3_t a = map_copy(p, v_make(o->x0, o->y0, o->z0), k0, k1, k2);
+						const vec3_t b = map_copy(p, v_make(o->x1, o->y1, o->z1), k0, k1, k2);
+						q.box = 1;
+						plo = v_make((a.x < b.x) ? a.x : b.x, (a.y < b.y) ? a.y : b.y, (a.z < b.z) ? a.z : b.z);
+						phi = v_make((a.x < b.x) ? b.x : a.x, (a.y < b.y) ? b.y : a.y, (a.z < b.z) ? b.z : a.z);
+						q.org = plo;
+						q.eu = phi;
+						q.ev = q.N = v_make(0.0, 0.0, 0.0);
+						q.nn = q.sn = 0.0;
 					}
-				}
-				for (io = 0; io < p->npanel; io++) {
-					const panel_t *pn = &p->panel[io];
-					vec3_t c[4], plo, phi;
-					int    v;
-					c[0] = pn->org;
-					c[1] = v_add(pn->org, pn->eu);
-					c[2] = v_add(c[1], pn->ev);
-					c[3] = v_add(pn->org, pn->ev);
-					for (v = 0; v < 4; v++) c[v] = map_copy(p, c[v], k0, k1, k2);
-					plo = c[0];
-					phi = c[0];
-					for (v = 1; v < 4; v++) {
-						if (c[v].x < plo.x) plo.x = c[v].x;
-						if (c[v].y < plo.y) plo.y = c[v].y;
-						if (c[v].z < plo.z) plo.z = c[v].z;
-						if (c[v].x > phi.x) phi.x = c[v].x;
-						if (c[v].y > phi.y) phi.y = c[v].y;
-						if (c[v].z > phi.z) phi.z = c[v].z;
+					else {
+						const panel_t *pn = &p->panel[io - p->nocc];
+						q.box = 0;
+						if (real) {
+							q.org = pn->org;
+							q.eu = pn->eu;
+							q.ev = pn->ev;
+						}
+						else {
+							/* 板の鏡像も平行四辺形 : 3 隅を写して辺を作り直す */
+							q.org = map_copy(p, pn->org, k0, k1, k2);
+							q.eu = v_sub(map_copy(p, v_add(pn->org, pn->eu), k0, k1, k2), q.org);
+							q.ev = v_sub(map_copy(p, v_add(pn->org, pn->ev), k0, k1, k2), q.org);
+						}
+						q.N = v_cross(q.eu, q.ev);
+						q.nn = v_dot(q.N, q.N);
+						q.sn = sqrt(q.nn);
+						e[0] = q.org;
+						e[1] = v_add(q.org, q.eu);
+						e[2] = v_add(e[1], q.ev);
+						e[3] = v_add(q.org, q.ev);
+						plo = phi = e[0];
+						for (v = 1; v < 4; v++) {
+							plo = v_make(dmin2(plo.x, e[v].x), dmin2(plo.y, e[v].y), dmin2(plo.z, e[v].z));
+							phi = v_make(dmax2(phi.x, e[v].x), dmax2(phi.y, e[v].y), dmax2(phi.z, e[v].z));
+						}
 					}
-					if (span_overlap(lo.x, hi.x, plo.x, phi.x) && span_overlap(lo.y, hi.y, plo.y, phi.y)
-					 && span_overlap(lo.z, hi.z, plo.z, phi.z)) {
-						return 1;
+					if (!span_overlap(lo.x, hi.x, plo.x, phi.x) || !span_overlap(lo.y, hi.y, plo.y, phi.y)
+					 || !span_overlap(lo.z, hi.z, plo.z, phi.z)) continue;
+					if (!q.box) {
+						double smin = 1e300, smax = -1e300;
+						for (i = 0; i < nx; i++) {
+							const double h = v_dot(v_sub(x[i], q.org), q.N);
+							smin = dmin2(smin, h);
+							smax = dmax2(smax, h);
+						}
+						if ((smin > m * q.sn) || (smax < -m * q.sn)) continue;
 					}
+					if (c->nc == MAXOCAND) return c->nc = -1;
+					plo = v_sub(plo, v_make(m, m, m));
+					phi = v_add(phi, v_make(m, m, m));
+					if (c->nc == 0) {
+						c->lo = plo;
+						c->hi = phi;
+					}
+					else {
+						c->lo = v_make(dmin2(c->lo.x, plo.x), dmin2(c->lo.y, plo.y), dmin2(c->lo.z, plo.z));
+						c->hi = v_make(dmax2(c->hi.x, phi.x), dmax2(c->hi.y, phi.y), dmax2(c->hi.z, phi.z));
+					}
+					c->c[c->nc++] = q;
 				}
 			}
 		}
 	}
+	return c->nc;
+}
+
+/* 線分 a-b が occ_cull の候補のどれかに当たるか (nc < 0 なら全部を調べる) */
+int occ_hit(const ppfd_t *p, const ocull_t *c, vec3_t a, vec3_t b, const int *n)
+{
+	const double teps = 1e-9;
+	const vec3_t d = v_sub(b, a);
+	const double dl = v_norm(d);
+	int i;
+
+	if (c->nc < 0) return occ_blocked_img(p, a, b, n);
+	if (c->nc > 1) {
+		double t0 = 0.0, t1 = 1.0;
+		if (!slab(a.x, d.x, c->lo.x, c->hi.x, &t0, &t1) || !slab(a.y, d.y, c->lo.y, c->hi.y, &t0, &t1)
+		 || !slab(a.z, d.z, c->lo.z, c->hi.z, &t0, &t1)) return 0;
+	}
+	for (i = 0; i < c->nc; i++) {
+		const ocand_t *q = &c->c[i];
+		if (q->box) {
+			double t0 = teps, t1 = 1.0 - teps;
+			if (!slab(a.x, d.x, q->org.x, q->eu.x, &t0, &t1)) continue;
+			if (!slab(a.y, d.y, q->org.y, q->eu.y, &t0, &t1)) continue;
+			if (!slab(a.z, d.z, q->org.z, q->eu.z, &t0, &t1)) continue;
+			return 1;
+		}
+		if (panel_hit_n(a, d, dl, q->org, q->eu, q->ev, q->N, q->nn, q->sn, teps)) return 1;
+	}
 	return 0;
+}
+
+/* 自己検査の乱数 (0..1、splitmix64) */
+static double st_rand(unsigned long long *s)
+{
+	unsigned long long z = (*s += 0x9E3779B97F4A7C15ULL);
+	z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ULL;
+	z = (z ^ (z >> 27)) * 0x94D049BB133111EBULL;
+	return (double)((z ^ (z >> 31)) >> 11) / 9007199254740992.0;
+}
+
+/* 小数 2 桁の座標 (板の辺や角にちょうど乗る光線を作る) */
+static double st_grid(unsigned long long *s, double lo, double hi)
+{
+	return floor((lo + ((hi - lo) * st_rand(s))) * 100.0 + 0.5) / 100.0;
+}
+
+/*
+枝刈りの自己検査 (oppfd --selftest) : occ_blocked_img と occ_cull + occ_hit の判定が、
+すべての複製のすべての遮蔽物を 1 個ずつ調べた結果と 1 本も違わないこと。落としすぎると
+影が黙って消える。戻り値 = 違った配置の数。
+*/
+int occ_selftest(void)
+{
+	const double teps = 1e-9;
+	unsigned long long s = 20261227ULL;
+	ppfd_t *p = (ppfd_t *)xcalloc(1, sizeof(ppfd_t));
+	int cfg, t, i, v, bad = 0;
+	long nray = 0, nhit = 0, nover = 0, ncull = 0;
+
+	p->Lx = 1.2;
+	p->Ly = 0.8;
+	p->Lz = 1.0;
+	p->occ = (occluder_t *)xcalloc(3, sizeof(occluder_t));
+	p->panel = (panel_t *)xcalloc(80, sizeof(panel_t));
+	for (cfg = 0; cfg < 40; cfg++) {
+		int wrong = 0;
+		p->nocc = cfg % 4;
+		p->npanel = (cfg % 10 == 9) ? 80 : ((cfg % 5) + ((p->nocc == 0) ? 1 : 0));
+		for (i = 0; i < p->nocc; i++) {
+			occluder_t *o = &p->occ[i];
+			o->x0 = st_grid(&s, 0.0, 0.7);
+			o->x1 = o->x0 + st_grid(&s, 0.05, 0.5);
+			o->y0 = st_grid(&s, 0.0, 0.4);
+			o->y1 = o->y0 + st_grid(&s, 0.05, 0.4);
+			o->z0 = st_grid(&s, 0.0, 0.7);
+			o->z1 = o->z0 + ((i == 1) ? 0.0 : st_grid(&s, 0.05, 0.3));
+		}
+		for (i = 0; i < p->npanel; i++) {
+			panel_t *q = &p->panel[i];
+			q->org = v_make(st_grid(&s, 0.2, 0.8), st_grid(&s, 0.2, 0.5), st_grid(&s, 0.2, 0.7));
+			q->eu = v_make(st_grid(&s, 0.05, 0.3), 0.0, (i % 2) ? st_grid(&s, -0.2, 0.2) : 0.0);
+			q->ev = v_make(0.0, st_grid(&s, 0.05, 0.3), (i % 3) ? st_grid(&s, -0.2, 0.2) : 0.0);
+		}
+		occ_bounds(p);
+		for (t = 0; t < 400; t++) {
+			int n[3], j0, j1, j2;
+			vec3_t e[8];
+			ocull_t c;
+			for (i = 0; i < 3; i++) n[i] = (t % 3) ? ((int)(5.0 * st_rand(&s)) - 2) : 0;
+			for (v = 0; v < 2; v++) {
+				/* 軸に平行な矩形 2 枚 (放射側は鏡像) */
+				const int ax = (int)(3.0 * st_rand(&s));
+				const vec3_t o = v_make(st_grid(&s, 0.0, 0.9), st_grid(&s, 0.0, 0.5), st_grid(&s, 0.0, 0.7));
+				const double a = st_grid(&s, 0.05, 0.3), b = st_grid(&s, 0.05, 0.3);
+				const vec3_t eu = (ax == 0) ? v_make(0.0, a, 0.0) : v_make(a, 0.0, 0.0);
+				const vec3_t ev = (ax == 2) ? v_make(0.0, b, 0.0) : v_make(0.0, 0.0, b);
+				e[(4 * v) + 0] = o;
+				e[(4 * v) + 1] = v_add(o, eu);
+				e[(4 * v) + 2] = v_add(v_add(o, eu), ev);
+				e[(4 * v) + 3] = v_add(o, ev);
+			}
+			for (v = 4; v < 8; v++) e[v] = map_copy(p, e[v], n[0], n[1], n[2]);
+			occ_cull(p, e, 8, n, &c);
+			if (c.nc < 0) nover++;
+			else if (c.nc == 0) ncull++;
+			for (v = 0; v < 20; v++) {
+				/* 4 本に 1 本は角どうし (端が板の面や辺に乗る) */
+				const double u0 = (v % 4) ? st_rand(&s) : 0.0, v0 = (v % 4) ? st_rand(&s) : 0.0;
+				const double u1 = (v % 4) ? st_rand(&s) : 1.0, v1 = (v % 4) ? st_rand(&s) : 0.0;
+				const vec3_t a = v_add(e[0], v_add(v_scale(v_sub(e[1], e[0]), u0), v_scale(v_sub(e[3], e[0]), v0)));
+				const vec3_t b = v_add(e[4], v_add(v_scale(v_sub(e[5], e[4]), u1), v_scale(v_sub(e[7], e[4]), v1)));
+				const vec3_t d = v_sub(b, a);
+				const double dl = v_norm(d);
+				int hit = 0;
+				for (j0 = 0; j0 <= abs(n[0]); j0++) for (j1 = 0; j1 <= abs(n[1]); j1++) for (j2 = 0; j2 <= abs(n[2]); j2++) {
+					const int k0 = (n[0] < 0) ? -j0 : j0, k1 = (n[1] < 0) ? -j1 : j1, k2 = (n[2] < 0) ? -j2 : j2;
+					for (i = 0; i < p->nocc; i++) {
+						const occluder_t *o = &p->occ[i];
+						const vec3_t g = map_copy(p, v_make(o->x0, o->y0, o->z0), k0, k1, k2);
+						const vec3_t h = map_copy(p, v_make(o->x1, o->y1, o->z1), k0, k1, k2);
+						double t0 = teps, t1 = 1.0 - teps;
+						if (slab(a.x, d.x, dmin2(g.x, h.x), dmax2(g.x, h.x), &t0, &t1)
+						 && slab(a.y, d.y, dmin2(g.y, h.y), dmax2(g.y, h.y), &t0, &t1)
+						 && slab(a.z, d.z, dmin2(g.z, h.z), dmax2(g.z, h.z), &t0, &t1)) hit = 1;
+					}
+					for (i = 0; i < p->npanel; i++) {
+						const panel_t *q = &p->panel[i];
+						const vec3_t o0 = map_copy(p, q->org, k0, k1, k2);
+						const int real = (n[0] == 0) && (n[1] == 0) && (n[2] == 0);
+						const vec3_t eu = real ? q->eu : v_sub(map_copy(p, v_add(q->org, q->eu), k0, k1, k2), o0);
+						const vec3_t ev = real ? q->ev : v_sub(map_copy(p, v_add(q->org, q->ev), k0, k1, k2), o0);
+						if (panel_hit(a, d, dl, o0, eu, ev, teps)) hit = 1;
+					}
+				}
+				nray++;
+				nhit += hit;
+				if (occ_blocked_img(p, a, b, n) != hit) wrong = 1;
+				if (occ_hit(p, &c, a, b, n) != hit) wrong = 1;
+			}
+		}
+		bad += wrong;
+	}
+	/* 当たる光線・当たらない光線・候補なし・候補の溢れのどれも試していること */
+	if ((nhit == 0) || (nhit == nray) || (ncull == 0) || (nover == 0)) bad++;
+	printf("%-40s %ld rays, %ld blocked, %ld bundles culled, %ld overflowed -> %s\n",
+		"occlusion : culled == exhaustive", nray, nhit, ncull, nover, bad ? "NG" : "OK");
+	free(p->occ);
+	free(p->panel);
+	free(p);
+	return bad;
 }
 
 void setup_target(ppfd_t *p)

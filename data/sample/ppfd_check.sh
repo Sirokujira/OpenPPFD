@@ -300,6 +300,13 @@ else
 	grep -- '-> NG' "$WORK/selftest.log" >&2 || true
 	status=1
 fi
+# 遮蔽の枝刈り : 当たるものを落とすと影が黙って消える
+if grep -q '^occlusion : .*-> OK' "$WORK/selftest.log"; then
+	echo "occlusion culling self test  -> OK (culled == exhaustive)"
+else
+	echo "occlusion culling self test  -> NG" >&2
+	status=1
+fi
 
 echo
 echo "== (j) canopy scattering returned to the cavity =="
