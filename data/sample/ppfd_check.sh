@@ -1967,6 +1967,10 @@ target = low 0.189 12 12
 end
 EOT
 warned "patchsub: 2 is enough, quiet" shade2.ppfd 'warning : target' 0
+# 同じ配置で壁の反射率 0.6、patchsub なし : 光子追跡より 3% 明るい。明暗が反射をくり返して
+# 効く分まで見積もらないと 0.7% とみなして警告が出ない
+sed -e '/^patchsub/d' -e 's/^material = w .*/material = w gray 0.6/' "$WORK/shade2.ppfd" > "$WORK/shade1.ppfd"
+warned "patchsub: dark floor without it, warned" shade1.ppfd 'wall patches are coarse' 1
 # 棚板の下へほとんど光が届かない配置 : patchsub = 2 でも光子追跡より 2% 明るい
 sed -e 's/^chamber .*/chamber = 1.266 1.078 1.477/' \
 	-e 's/^led .*/led = 0.834 0.751 1.0339 1 g ies asym.ies rot 173 size 0.27 0.159 6 6/' \
