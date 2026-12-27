@@ -33,6 +33,88 @@ static double canopy_side_irr(const ppfd_t *p, int i, int il)
 	return g;
 }
 
+/* 群落を通る経路の減衰を掛けた形態係数 M [n*n] (鏡面で折り返す経路も足す) */
+static void canopy_matrix(const ppfd_t *p, double kext, double *M)
+{
+	const int n = p->npatch;
+	int i, j, t;
+
+#ifdef _OPENMP
+#pragma omp parallel for private(j) schedule(static)
+#endif
+	for (i = 0; i < n; i++) {
+		for (j = 0; j < n; j++) {
+			const size_t k = ((size_t)i * n) + j;
+			M[k] = p->ff[k] * plen_trans(&p->plen[k * PLEN_N], kext);
+		}
+	}
+	/* 鏡面拡張 : 鏡像経路それぞれの経路長で減衰させて加算する */
+	for (t = 0; t < p->nst; t++) {
+		const double *fs = &p->ffs[(size_t)t * n * n];
+		const float  *ps = &p->plens[(size_t)t * n * n * PLEN_N];
+#ifdef _OPENMP
+#pragma omp parallel for private(j) schedule(static)
+#endif
+		for (i = 0; i < n; i++) {
+			for (j = 0; j < n; j++) {
+				const size_t k = ((size_t)i * n) + j;
+				M[k] += fs[k] * plen_trans(&ps[k * PLEN_N], kext);
+			}
+		}
+	}
+}
+
+/*
+パッチの放射照度の小さなずれ e [npatch*nlam] を、くり返し反射した後のずれに置き換える :
+x = e + F (ρ x)。解そのものではなく警告の見積もり (refine_patches) に使うので、残りが
+1% になれば止める (群落の散乱で戻る分は含まない)。
+*/
+void radiosity_spread(const ppfd_t *p, double *e)
+{
+	const int n = p->npatch, nl = p->nlam;
+	double *M = p->canopy.on ? (double *)xmalloc((size_t)n * n * sizeof(double)) : NULL;
+	double *b = (double *)xmalloc((size_t)n * sizeof(double));     /* 直前の反射で増えた分 */
+	double *g = (double *)xmalloc((size_t)n * sizeof(double));
+	int    il, i, iter;
+
+	for (il = 0; il < nl; il++) {
+		const double *F = p->ff;
+		double e0 = 0.0;
+		for (i = 0; i < n; i++) {
+			b[i] = e[((size_t)i * nl) + il];
+			if (fabs(b[i]) > e0) e0 = fabs(b[i]);
+		}
+		if (e0 <= 0.0) continue;
+		if (M != NULL) {
+			canopy_matrix(p, canopy_kext(p, il), M);
+			F = M;
+		}
+		for (iter = 0; iter < 500; iter++) {
+			double d = 0.0;
+			for (i = 0; i < n; i++) b[i] *= p->mat[p->patch[i].imat].rho[il];
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static)
+#endif
+			for (i = 0; i < n; i++) {
+				const double *Fi = &F[(size_t)i * n];
+				double s = 0.0;
+				int    j;
+				for (j = 0; j < n; j++) s += Fi[j] * b[j];
+				g[i] = s;
+			}
+			for (i = 0; i < n; i++) {
+				b[i] = g[i];
+				e[((size_t)i * nl) + il] += g[i];
+				if (fabs(g[i]) > d) d = fabs(g[i]);
+			}
+			if (d <= 0.01 * e0) break;
+		}
+	}
+	if (M != NULL) free(M);
+	free(b);
+	free(g);
+}
+
 void solve_radiosity(ppfd_t *p)
 {
 	const int n = p->npatch;
@@ -89,34 +171,8 @@ void solve_radiosity(ppfd_t *p)
 		if ((emax <= 0.0) && !scat) continue;
 
 		if (p->canopy.on) {
-			int j;
 			kext = canopy_kext(p, il);
-#ifdef _OPENMP
-#pragma omp parallel for private(j) schedule(static)
-#endif
-			for (i = 0; i < n; i++) {
-				for (j = 0; j < n; j++) {
-					const size_t k = ((size_t)i * n) + j;
-					M[k] = p->ff[k] * plen_trans(&p->plen[k * PLEN_N], kext);
-				}
-			}
-			/* 鏡面拡張 : 鏡像経路それぞれの経路長で減衰させて加算する */
-			if (p->nst > 0) {
-				int t;
-				for (t = 0; t < p->nst; t++) {
-					const double *fs = &p->ffs[(size_t)t * n * n];
-					const float  *ps = &p->plens[(size_t)t * n * n * PLEN_N];
-#ifdef _OPENMP
-#pragma omp parallel for private(j) schedule(static)
-#endif
-					for (i = 0; i < n; i++) {
-						for (j = 0; j < n; j++) {
-							const size_t k = ((size_t)i * n) + j;
-							M[k] += fs[k] * plen_trans(&ps[k * PLEN_N], kext);
-						}
-					}
-				}
-			}
+			canopy_matrix(p, kext, M);
 			F = M;
 		}
 		else {

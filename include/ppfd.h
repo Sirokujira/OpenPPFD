@@ -300,6 +300,7 @@ typedef struct {
 	int       patchsub;             /* 測定面へ届く反射光で、パッチの中の直接光の明暗を分ける数 (1 辺。1 = 分けない) */
 	int       nbin;                 /* esub の 1 辺の数 (patchsub、1 なら確認用に 2 か 3) */
 	double   *esub;                 /* [npatch*nbin*nbin*nlam] 小区画の直接光 - パッチの平均 [W/m²] (平均 0) */
+	double   *emean;                /* [npatch*nlam] 小区画の明暗が反射をくり返してパッチの平均を変える分 (警告の見積もり用。patchsub > 1 なら NULL) */
 	int       inln;                 /* 読んでいる行の番号 (値の誤りの報告に使う) */
 	int       ninbad;               /* 数値として読めない値・余分な引数などの数 (0 でなければ計算しない) */
 	int       ninwarn;              /* 警告の数 (16 を超えた分は数だけ数える) */
@@ -536,6 +537,7 @@ void    mc_solve(ppfd_t *);
 
 /* radiosity.c */
 void    solve_radiosity(ppfd_t *);
+void    radiosity_spread(const ppfd_t *, double *);
 
 /* solve.c */
 void    solve(ppfd_t *);

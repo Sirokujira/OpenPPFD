@@ -220,6 +220,18 @@ static void add_patch(const ppfd_t *p, vec3_t x, vec3_t nz, int ip, const strans
 	if (full) add_quad(p, x, nz, q, B, st, kext, E);
 }
 
+/* 点 x へ届く反射光のうち、パッチの中の明暗 (小区画の差 esub) による分だけを E へ足す */
+static void gather_uneven(const ppfd_t *p, vec3_t x, vec3_t nz, const strans_t *str, int nstr,
+                          const double *kext, double *E)
+{
+	int ip, i2;
+
+	for (ip = 0; ip < p->npatch; ip++) {
+		add_patch(p, x, nz, ip, NULL, kext, 1, 0, E);
+		for (i2 = 0; i2 < nstr; i2++) add_patch(p, x, nz, ip, &str[i2], kext, 1, 0, E);
+	}
+}
+
 /*
 パッチの中の明暗を無視してよいか : 測定面の一部のマス (最大 5 x 5) で、小区画に
 分けたときの差を求め、面の平均の 1% を超えるなら知らせる (値は変えない)。
@@ -230,7 +242,7 @@ static void warn_patch_uniform(ppfd_t *p, const target_t *t, const strans_t *str
 {
 	const int nl = p->nlam;
 	const int mx = (t->nx < 5) ? t->nx : 5, my = (t->ny < 5) ? t->ny : 5;
-	double d[25], s[25], sd = 0.0, ss = 0.0;
+	double d[25], r[25], s[25], sd = 0.0, sr = 0.0, ss = 0.0;
 	int    k;
 
 #ifdef _OPENMP
@@ -243,19 +255,38 @@ static void warn_patch_uniform(ppfd_t *p, const target_t *t, const strans_t *str
 		const vec3_t ev = t->sensor ? t->ev : v_make(0.0, t->y1 - t->y0, 0.0);
 		const vec3_t x = v_add(org, v_add(v_scale(eu, (ix + 0.5) / t->nx), v_scale(ev, (iy + 0.5) / t->ny)));
 		double *E = (double *)xcalloc((size_t)nl, sizeof(double));
-		int ip, i2;
-		for (ip = 0; ip < p->npatch; ip++) {
-			add_patch(p, x, t->n, ip, NULL, kext, 1, 0, E);
-			for (i2 = 0; i2 < nstr; i2++) add_patch(p, x, t->n, ip, &str[i2], kext, 1, 0, E);
-		}
+		gather_uneven(p, x, t->n, str, nstr, kext, E);
 		d[k] = calc_ppfd(p, E);
+		r[k] = 0.0;
+		if (p->emean != NULL) {
+			/* 明暗がほかのパッチの平均を変えた分 */
+			double *B = (double *)xmalloc((size_t)nl * sizeof(double));
+			int    ip, i2, il;
+			for (il = 0; il < nl; il++) E[il] = 0.0;
+			for (ip = 0; ip < p->npatch; ip++) {
+				const patch_t *q = &p->patch[ip];
+				for (il = 0; il < nl; il++) B[il] = p->mat[q->imat].rho[il] * p->emean[((size_t)ip * nl) + il];
+				add_quad(p, x, t->n, q, B, NULL, kext, E);
+				for (i2 = 0; i2 < nstr; i2++) {
+					if (!spec_on_mirror(p, &str[i2], q)) add_quad(p, x, t->n, q, B, &str[i2], kext, E);
+				}
+			}
+			r[k] = calc_ppfd(p, E);
+			free(B);
+		}
 		s[k] = calc_ppfd(p, &t->E[(size_t)((iy * t->nx) + ix) * nl]);
 		free(E);
 	}
 	for (k = 0; k < mx * my; k++) {
 		sd += d[k];
+		sr += r[k];
 		ss += s[k];
 	}
+	/*
+	明暗が 1 回届いた分と、反射をくり返した分は打ち消し合うことがあり、そのときほど
+	見積もりは当てにならない。どちらかが 1% を超えれば知らせ、大きいほうを書く。
+	*/
+	if (fabs(sd + sr) > fabs(sd)) sd += sr;
 	if (p->patchsub > 1) sd /= p->patchsub * sqrt((double)p->patchsub);
 	if ((ss <= 0.0) || (fabs(sd) <= (0.01 * ss))) return;
 	if (p->patchsub > 1) {
@@ -556,6 +587,38 @@ static double indirect_spread(const ppfd_t *p, const target_t *t, const strans_t
 }
 
 /*
+小区画の明暗のせいで、ほかのパッチの平均の放射照度がどれだけ変わるか (patchsub なしの
+警告の見積もり)。明暗が最初に届く分をパッチの中心で集め、そのあとのくり返しの反射は
+パッチの形態係数で最後まで足す。結果は emean [npatch*nlam] に置く。
+
+これを数えないと、棚板の下のように反射光だけが届く面で +2〜3% のずれを 0.5% 前後と
+見積もり、警告が出なかった。
+*/
+static void uneven_mean(ppfd_t *p, const strans_t *str, int nstr, const double *kext)
+{
+	const int nl = p->nlam;
+	double *e = (double *)xcalloc((size_t)p->npatch * nl, sizeof(double));
+	int    ip;
+
+	p->emean = e;
+#ifdef _OPENMP
+#pragma omp parallel for schedule(dynamic)
+#endif
+	for (ip = 0; ip < p->npatch; ip++) {
+		const patch_t *q = &p->patch[ip];
+		const double *rho = p->mat[q->imat].rho;
+		double rmax = 0.0;
+		int    il;
+		for (il = 0; il < nl; il++) {
+			if (rho[il] > rmax) rmax = rho[il];
+		}
+		if (p->pcov[ip] || (rmax <= 0.0)) continue;
+		gather_uneven(p, q->c, q->n, str, nstr, kext, &e[(size_t)ip * nl]);
+	}
+	radiosity_spread(p, e);
+}
+
+/*
 壁・遮蔽物のパッチへ反射して届く光を、小区画ごとに集め直す (patchsub)。
 
 棚板のすぐ下まで壁のパッチが届いていると、棚板の上に当たる強い反射光が下の暗い
@@ -564,7 +627,8 @@ static double indirect_spread(const ppfd_t *p, const target_t *t, const strans_t
 中心へ届く間接光を測定面と同じ手順で集め、小区画の放射発散度を置き換える。これを
 REFINE_PASS 回くり返す (小区画どうしの反射の反復にあたる)。p->B と収支の計算は
 変えない (測定面へ配る光だけに使う)。patchsub を付けないときは値に使わず、
-warn_patch_uniform がずれを見積もるために 1 回だけ行う。
+warn_patch_uniform がずれを見積もるために 1 回だけ行う。明暗がほかの
+パッチの平均を変える分は uneven_mean で別に求める。
 
 leafscatter では、群落の横の側壁に当たる散乱光をパッチの平均でだけ数えている
 (canopy_side_irr) ので、平均は変えずに小区画の間の比だけを使う (1 回)。
@@ -575,7 +639,8 @@ static void refine_patches(ppfd_t *p, const strans_t *str, int nstr, const doubl
 {
 	const int nb = p->nbin, nb2 = nb * nb, nl = p->nlam;
 	const int keep = p->canopy.on && p->canopy.scatter;
-	const int npass = (keep || (p->patchsub <= 1)) ? 1 : REFINE_PASS;
+	const int est = (p->patchsub <= 1);                        /* 警告の見積もりだけに使う */
+	const int npass = (keep || est) ? 1 : REFINE_PASS;
 	const size_t len = (size_t)p->npatch * nb2 * nl;
 	double *dir = (double *)xmalloc(len * sizeof(double));     /* 直接光の差 (direct_patch) */
 	double *add = (double *)xmalloc(len * sizeof(double));
@@ -623,6 +688,7 @@ static void refine_patches(ppfd_t *p, const strans_t *str, int nstr, const doubl
 		/* 集め終えてから置き換える (途中で変えると結果がパッチの順とスレッド数で変わる) */
 		for (m = 0; m < len; m++) p->esub[m] = dir[m] + add[m];
 	}
+	if (est) uneven_mean(p, str, nstr, kext);
 	if (p->patchsub > 1) plog(p, "patchsub : light on %d x %d sub-cells per patch, reflected light regathered %d times\n", nb, nb, npass);
 	free(dir);
 	free(add);
