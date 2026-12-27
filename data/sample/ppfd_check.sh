@@ -2130,6 +2130,40 @@ else
 fi
 
 echo
+echo "== (ay) light scattered back by the leaves without leafscatter =="
+# 葉は遠赤色の 8 割を散乱する。leafscatter を付けないと群落が返す分を捨てるので、PPFD は
+# 数 % でも R:FR が 40% 高く出る。値は変えず、測定面ごとに大きさを知らせる
+cat > "$WORK/leafoff.ppfd" <<EOT
+OpenPPFD 1 0
+wavelength = 440 760 10
+chamber    = 1.2 1.0 1.2
+patchdiv   = 6 6
+targetsub  = 4
+spectrum = l table 430:0 450:1 470:0 640:0 660:3 680:0 710:0 730:0.8 750:0
+material = w gray 0.8
+material = lf table 400:0.05:0.02 450:0.05:0.02 500:0.06:0.03 550:0.15:0.10 600:0.08:0.04 660:0.05:0.02 690:0.10:0.08 700:0.22:0.20 720:0.42:0.42 780:0.47:0.47
+wall = all w
+canopy = 0.45 0.15 3 0.5 lf
+led = 0.6 0.5 1.05 1 l beam 1
+target = above 0.48 6 6
+sensor = up 0.1 0.1 1.15 0.1 0.9 1.15 1.1 0.1 1.15 6 6
+end
+EOT
+sed 's/^canopy .*/&\nleafscatter = on/' "$WORK/leafoff.ppfd" > "$WORK/leafon.ppfd"
+sed 's/^canopy .*/&\nmontecarlo = 4000000 7/' "$WORK/leafoff.ppfd" > "$WORK/leafmc.ppfd"
+sed 's/^material = lf .*/material = lf gray 0/' "$WORK/leafoff.ppfd" > "$WORK/leafblack.ppfd"
+warned "leaf return: warned without leafscatter" leafoff.ppfd 'scattered back by the leaves' 1
+rf=$(sumrow up 15)
+est=$(sed -n 's/.*"up" : light scattered back.* and \([0-9]*\) % in R:FR.*/\1/p' "$WORK/ppfd.log")
+warned "leaf return: quiet with leafscatter" leafon.ppfd 'scattered back by the leaves' 0
+ro=$(sumrow up 15)
+# 警告に書いた R:FR のずれ = leafscatter を付けたときの実際の変化
+chkabs "leaf return: R:FR estimate" "$(awk -v a="$rf" -v b="$ro" -v e="${est:-999}" 'BEGIN {print (1 - (b / a)) - (e / 100)}')" 0.06
+warned "leaf return: quiet for black leaves" leafblack.ppfd 'scattered back by the leaves' 0
+run leafmc.ppfd
+chk "leaf return: leafscatter R:FR == mc" "$ro" "$(sumrow up 15)" 8e-2
+
+echo
 if [ "$status" -ne 0 ]; then
 	echo "*** PPFD validation FAILED" >&2
 else
