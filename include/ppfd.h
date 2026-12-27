@@ -273,6 +273,7 @@ typedef struct {
 	photdist_t *dist;
 	occluder_t *occ;
 	panel_t   *panel;               /* [npanel] 斜めの板 */
+	vec3_t    occlo, occhi;         /* 遮蔽物と板の全部の外接箱 (occ_bounds) */
 	int        mc_n;                /* montecarlo の光子数 (0 = 決定論の解法) */
 	unsigned long long mc_seed;     /* 乱数の種 */
 	double     mc_lost;             /* 相互作用の上限で打ち切った放射束 [W] */
@@ -481,7 +482,25 @@ void    canopy_trans(const ppfd_t *, double, double *);
 int     occ_blocked(const ppfd_t *, vec3_t, vec3_t);
 int     occ_any(const ppfd_t *);
 int     occ_blocked_img(const ppfd_t *, vec3_t, vec3_t, const int *);
-int     occ_aabb_overlap(const ppfd_t *, vec3_t, vec3_t, const int *);
+/*
+光線の束に当たりうる遮蔽物の候補 (鏡像の座標は写し終えたもの)。
+box = 1 : 軸並行の箱 [org, eu]、0 : 平行四辺形 org + u eu + v ev
+*/
+#define MAXOCAND 64
+typedef struct {
+	int     box;
+	vec3_t  org, eu, ev;
+	vec3_t  N;                      /* eu x ev (正規化しない) */
+	double  nn, sn;                 /* |N|^2, |N| */
+} ocand_t;
+typedef struct {
+	int     nc;                     /* 候補の数 (0 : どの光線も遮られない、-1 : 多すぎるので全部を調べる) */
+	vec3_t  lo, hi;                 /* 候補全部の外接箱 (余裕つき) */
+	ocand_t c[MAXOCAND];
+} ocull_t;
+int     occ_cull(const ppfd_t *, const vec3_t *, int, const int *, ocull_t *);
+int     occ_selftest(void);
+int     occ_hit(const ppfd_t *, const ocull_t *, vec3_t, vec3_t, const int *);
 
 /* formfactor.c */
 double  ff_point_poly(vec3_t, vec3_t, const vec3_t *, int);

@@ -20,7 +20,7 @@ V(λ) ではなく McCree 作用曲線、lm ではなく µmol/m²/s。この 2 
 cmake -B build -DCMAKE_BUILD_TYPE=Release
 cmake --build build -j"$(nproc)"
 
-# 検証 : 解析解・SI 定義値との比較 (全 353 判定)
+# 検証 : 解析解・SI 定義値との比較 (全 354 判定)
 sh data/sample/ppfd_check.sh bin/oppfd /tmp/ppfd-check
 ```
 
@@ -475,6 +475,13 @@ sh data/sample/ppfd_check.sh bin/oppfd /tmp/ppfd-check
   警告する。小区画の境は求積の小矩形の境にそろえる。判定 (at) (au) が縛る。
 - **ベクトル演算と `spec_axis_map` はヘッダの `static inline` に置く**。遮蔽判定の
   最内ループで呼ぶので、別の翻訳単位の関数にすると計算時間が 2 倍になる。
+- **遮蔽の枝刈りは「幾何で当たりえないもの」だけを落とし、結果を変えない**
+  (`occ_cull` / `occ_hit` / `ray_copy_box`)。パッチの組ごとに 256 本の光線を飛ばすので、
+  光線ごとに全部の板の鏡像を写し直すと形態係数と測定面の計算の大半を占める。束の外接箱と
+  離れた板・板の平面の片側に束が全部ある板だけを、余裕 `1e-9 (Lx+Ly+Lz)` を付けて外し、
+  残りは同じ式で判定する (CSV はビット一致)。落としすぎると影が黙って消えるので、
+  `--selftest` が全部を調べた判定と 1 本も違わないことを縛る。判定の式を変えるときは
+  `panel_hit_n` / `slab` の 1 箇所で変える。
 - **IES の光度分布型 A / B は器具の座標で角度を測る** (`photdist_dir`)。
   x = 配光軸、z = 上 (+z を直交させた向き、鉛直なら cx)、y = z × x、`rot` で
   配光軸まわりに回す。型 A : V = asin(z)、H = atan2(y, x)、`dΩ = cos V dV dH`。

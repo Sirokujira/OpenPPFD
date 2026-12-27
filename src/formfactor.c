@@ -283,13 +283,16 @@ n は q が鏡像パッチのときの展開指数 (実在のパッチなら NUL
 double vis_point_patch(const ppfd_t *p, vec3_t x, vec3_t nx, const patch_t *q, const int *n, int *refined)
 {
 	const int nsub = 4;
-	vec3_t lo = x, hi = x;
+	ocull_t c;
+	vec3_t e[5];
 	double wv = 0.0, wt = 0.0;
-	int    nvis = 0, nfr = 0, ju, jv, v;
+	int    nvis = 0, nfr = 0, nc, ju, jv, v;
 
 	if (!occ_any(p)) return 1.0;
-	for (v = 0; v < 4; v++) bbox_add(&lo, &hi, q->p[v]);
-	if (!occ_aabb_overlap(p, lo, hi, n)) return 1.0;
+	e[4] = x;
+	for (v = 0; v < 4; v++) e[v] = q->p[v];
+	nc = occ_cull(p, e, 5, n, &c);
+	if (nc == 0) return 1.0;
 
 	for (jv = 0; jv < nsub; jv++) {
 		for (ju = 0; ju < nsub; ju++) {
@@ -298,7 +301,7 @@ double vis_point_patch(const ppfd_t *p, vec3_t x, vec3_t nx, const patch_t *q, c
 			if (w <= 0.0) continue;
 			nfr++;
 			wt += w;
-			if (!occ_blocked_img(p, x, y, n)) {
+			if (!occ_hit(p, &c, x, y, n)) {
 				nvis++;
 				wv += w;
 			}
@@ -313,14 +316,18 @@ double vis_point_patch(const ppfd_t *p, vec3_t x, vec3_t nx, const patch_t *q, c
 double vis_patch_patch(const ppfd_t *p, const patch_t *qi, const patch_t *qj, const int *n, int *refined)
 {
 	const int nsub = 4;
-	vec3_t lo = qi->p[0], hi = qi->p[0];
+	ocull_t c;
+	vec3_t e[8];
 	double wv = 0.0, wt = 0.0;
-	int    nvis = 0, nfr = 0, iu, iv, ju, jv, v;
+	int    nvis = 0, nfr = 0, nc, iu, iv, ju, jv, v;
 
 	if (!occ_any(p)) return 1.0;
-	for (v = 1; v < 4; v++) bbox_add(&lo, &hi, qi->p[v]);
-	for (v = 0; v < 4; v++) bbox_add(&lo, &hi, qj->p[v]);
-	if (!occ_aabb_overlap(p, lo, hi, n)) return 1.0;
+	for (v = 0; v < 4; v++) {
+		e[v] = qi->p[v];
+		e[v + 4] = qj->p[v];
+	}
+	nc = occ_cull(p, e, 8, n, &c);
+	if (nc == 0) return 1.0;
 
 	for (iv = 0; iv < nsub; iv++) {
 		for (iu = 0; iu < nsub; iu++) {
@@ -332,7 +339,7 @@ double vis_patch_patch(const ppfd_t *p, const patch_t *qi, const patch_t *qj, co
 					if (w <= 0.0) continue;
 					nfr++;
 					wt += w;
-					if (!occ_blocked_img(p, si, y, n)) {
+					if (!occ_hit(p, &c, si, y, n)) {
 						nvis++;
 						wv += w;
 					}
@@ -404,12 +411,17 @@ static int canopy_samples(const ppfd_t *p, const vec3_t *xr, const double *wr, i
 	const double *gw = (m == 4) ? gw4 : gw2;
 	vec3_t lo = q4[0], hi = q4[0];
 	double wsum = 0.0;
-	int    ns = 0, occl, a, iu, iv, v;
+	ocull_t c;
+	vec3_t e[20];
+	int    ns = 0, nc, a, iu, iv, v;
 
 	for (v = 1; v < 4; v++) bbox_add(&lo, &hi, q4[v]);
 	for (a = 0; a < nr; a++) bbox_add(&lo, &hi, xr[a]);
 	if (!canopy_may_cross(p, lo.z, hi.z)) return 0;
-	occl = occ_aabb_overlap(p, lo, hi, tn);
+	/* 受光側の点は最大 16 個 (4 x 4 の Gauss 点) */
+	for (a = 0; a < nr; a++) e[a] = xr[a];
+	for (v = 0; v < 4; v++) e[nr + v] = q4[v];
+	nc = occ_cull(p, e, nr + 4, tn, &c);
 
 	for (a = 0; a < nr; a++) {
 		for (iv = 0; iv < m; iv++) {
@@ -421,7 +433,7 @@ static int canopy_samples(const ppfd_t *p, const vec3_t *xr, const double *wr, i
 				const double cj = -v_dot(nj, d);
 				double w;
 				if ((ci <= 0.0) || (cj <= 0.0) || (r2 <= 0.0)) continue;
-				if (occl && occ_blocked_img(p, xr[a], y, tn)) continue;
+				if ((nc != 0) && occ_hit(p, &c, xr[a], y, tn)) continue;
 				w = wr[a] * gw[iu] * gw[iv] * ci * cj / (r2 * r2);
 				xa[ns] = xr[a];
 				yb[ns] = y;
