@@ -293,35 +293,65 @@ typedef struct {
 	double D[5];                        /* 影 : N·(y - x) > D */
 } cone_t;
 
-/* 受光点を原点とした凸な面 v[4] の影の錐。N0 は面から向こうを向く単位法線、d は面までの距離 */
-static void face_cone(const vec3_t *v, vec3_t N0, double d, cone_t *k)
+/*
+受光点を原点とした凸な面 v[4] の影の錐。N0 は面から向こうを向く単位法線、d は面までの距離。
+多角形 y が丸ごと錐の外にあると決まれば 0 を返す (visible_part が何もしない錐なので、
+捨てても結果は 1 ビットも変わらない。平方根より前に判定するので速い)。
+*/
+static int face_cone(const vec3_t *v, vec3_t N0, double d, const vec3_t *y, int ny, cone_t *k)
 {
 	const vec3_t g = v_add(v_add(v[0], v[1]), v_add(v[2], v[3]));
-	int i;
+	int i, j;
 
+	for (j = 0; j < ny; j++) {
+		if ((v_dot(N0, y[j]) - d) > 0.0) break;
+	}
+	if (j == ny) return 0;
 	k->n = 1;
 	k->N[0] = N0;
 	k->D[0] = d;
 	for (i = 0; i < 4; i++) {
 		vec3_t c = v_cross(v[i], v[(i + 1) % 4]);
-		const double l = v_norm(c);
+		const double sg = (v_dot(c, g) < 0.0) ? -1.0 : 1.0;
+		double l;
+		for (j = 0; j < ny; j++) {
+			if ((sg * v_dot(c, y[j])) > 0.0) break;
+		}
+		l = v_norm(c);
 		if (l <= 0.0) continue;
-		c = v_scale(c, ((v_dot(c, g) < 0.0) ? -1.0 : 1.0) / l);
+		if (j == ny) return 0;
+		c = v_scale(c, sg / l);
 		k->N[k->n] = c;
 		k->D[k->n++] = 0.0;
 	}
+	return 1;
 }
 
-/* 候補 c が点 x から作る影の錐 (箱は表側の面ごとに最大 3 個)。戻り値 = 数、-1 = x は箱の中 */
-static int shadow_cones(const ocull_t *c, vec3_t x, double eps, cone_t *k)
+/*
+候補 c が点 x から作る影の錐 (箱は表側の面ごとに最大 3 個) のうち、多角形 y (x が原点) に
+かかりうるもの。戻り値 = 数、-1 = x は箱の中
+*/
+static int shadow_cones(const ocull_t *c, vec3_t x, const vec3_t *y, int ny, double eps, cone_t *k)
 {
-	int ic, nk = 0;
+	int    ic, j, nk = 0;
+	vec3_t l = v_make(0.0, 0.0, 0.0), h3 = l;    /* 受光点と y の外接箱 */
 
+	for (j = 0; j < ny; j++) {
+		if (y[j].x < l.x) l.x = y[j].x;
+		if (y[j].y < l.y) l.y = y[j].y;
+		if (y[j].z < l.z) l.z = y[j].z;
+		if (y[j].x > h3.x) h3.x = y[j].x;
+		if (y[j].y > h3.y) h3.y = y[j].y;
+		if (y[j].z > h3.z) h3.z = y[j].z;
+	}
 	for (ic = 0; ic < c->nc; ic++) {
 		const ocand_t *q = &c->c[ic];
 		vec3_t v[4];
 		if (q->box) {
 			const vec3_t a = v_sub(q->org, x), b = v_sub(q->eu, x);
+			/* 外接箱が離れていれば、どの光線も当たりえない */
+			if ((a.x > h3.x + eps) || (b.x < l.x - eps) || (a.y > h3.y + eps) || (b.y < l.y - eps)
+			 || (a.z > h3.z + eps) || (b.z < l.z - eps)) continue;
 			const double lo[3] = {a.x, a.y, a.z}, hi[3] = {b.x, b.y, b.z};
 			int ax, i, front = 0, thin = 0;
 			for (ax = 0; ax < 3; ax++) {
@@ -341,7 +371,7 @@ static int shadow_cones(const ocull_t *c, vec3_t x, double eps, cone_t *k)
 					v[i] = v_make(w[0], w[1], w[2]);
 				}
 				n0[ax] = (h > 0.0) ? 1.0 : -1.0;
-				face_cone(v, v_make(n0[0], n0[1], n0[2]), fabs(h), &k[nk++]);
+				nk += face_cone(v, v_make(n0[0], n0[1], n0[2]), fabs(h), y, ny, &k[nk]);
 			}
 			if (!front && !thin) {
 				/* 箱の中なら何も見えない。面に乗っていれば箱へ入る向きだけを隠す */
@@ -366,7 +396,7 @@ static int shadow_cones(const ocull_t *c, vec3_t x, double eps, cone_t *k)
 			v[1] = v_add(v[0], q->eu);
 			v[2] = v_add(v[1], q->ev);
 			v[3] = v_add(v[0], q->ev);
-			face_cone(v, v_scale(q->N, ((d < 0.0) ? -1.0 : 1.0) / q->sn), fabs(d), &k[nk++]);
+			nk += face_cone(v, v_scale(q->N, ((d < 0.0) ? -1.0 : 1.0) / q->sn), fabs(d), y, ny, &k[nk]);
 		}
 	}
 	return nk;
@@ -463,12 +493,12 @@ static double ff_point_visible(const ppfd_t *p, vec3_t x, vec3_t nx, const patch
 	*cut = 0;
 	m = clip_halfspace(q->p, 4, x, nx, y, 12);
 	if (m < 3) return 0.0;
-	nk = shadow_cones(c, x, eps, k);
+	for (i = 0; i < m; i++) y[i] = v_sub(y[i], x);
+	nk = shadow_cones(c, x, y, m, eps, k);
 	if (nk < 0) {
 		*cut = 1;
 		return 0.0;
 	}
-	for (i = 0; i < m; i++) y[i] = v_sub(y[i], x);
 	return visible_part(nx, y, m, k, nk, eps, cut);
 }
 
@@ -544,8 +574,11 @@ double vis_point_patch(const ppfd_t *p, vec3_t x, vec3_t nx, const patch_t *q, c
 	return wv / wt;
 }
 
-/* パッチ i からパッチ j の可視率 (0..1)。組み立ては vis_point_patch と同じ */
-double vis_patch_patch(const ppfd_t *p, const patch_t *qi, const patch_t *qj, const int *n, int *refined)
+/*
+パッチ i からパッチ j の可視率 (0..1)。組み立ては vis_point_patch と同じ。影を切り取って
+求めたとき (*refined = 1)、ffv が NULL でなければ影を除いた形態係数そのものを入れる。
+*/
+static double vis_pair(const ppfd_t *p, const patch_t *qi, const patch_t *qj, const int *n, int *refined, double *ffv)
 {
 	const int nsub = 4;
 	ocull_t c;
@@ -577,6 +610,7 @@ double vis_patch_patch(const ppfd_t *p, const patch_t *qi, const patch_t *qj, co
 		if (!any) return 1.0;
 		if ((fv <= 0.0) || (f <= 0.0)) return 0.0;
 		if (refined != NULL) *refined = 1;
+		if (ffv != NULL) *ffv = fv;
 		return (fv < f) ? (fv / f) : 1.0;
 	}
 
@@ -601,6 +635,11 @@ double vis_patch_patch(const ppfd_t *p, const patch_t *qi, const patch_t *qj, co
 	if (nvis == nfr) return 1.0;
 	if ((nvis > 0) && (refined != NULL)) *refined = 2;
 	return wv / wt;
+}
+
+double vis_patch_patch(const ppfd_t *p, const patch_t *qi, const patch_t *qj, const int *n, int *refined)
+{
+	return vis_pair(p, qi, qj, n, refined, NULL);
 }
 
 /*
@@ -838,7 +877,7 @@ void setup_ff(ppfd_t *p)
 
 		for (j = 0; j < n; j++) {
 			const patch_t *qj = &p->patch[j];
-			double dist, sj, f, vis;
+			double dist, sj, f = 0.0, vis;
 			int    msub, nq, g, refined = 0;
 
 			if (i == j) continue;
@@ -846,7 +885,7 @@ void setup_ff(ppfd_t *p)
 			if (qi->iface == qj->iface) continue;   /* 同一面 : 互いに見えない */
 			if (coplanar(qi, qj)) continue;         /* 同一平面 (遮蔽物と壁の接触等) */
 
-			vis = vis_patch_patch(p, qi, qj, NULL, &refined);
+			vis = vis_pair(p, qi, qj, NULL, &refined, &f);
 			npartial += (refined > 0);
 			nsamp += (refined == 2);
 			if (vis <= 0.0) continue;
@@ -856,12 +895,17 @@ void setup_ff(ppfd_t *p)
 				canopy_plen(p, ns, xa, yb, W, &p->plen[(((size_t)i * n) + j) * PLEN_N]);
 			}
 
+			if (refined == 1) {
+				/* 影を切り取ったときに、影を除いた形態係数も求めてある */
+				p->ff[((size_t)i * n) + j] = f;
+				continue;
+			}
+
 			sj = patch_size(qj);
 			dist = v_norm(v_sub(qj->c, qi->c));
 			/* 近接パッチほど被積分関数が急峻なので分割を増やす */
 			msub = (dist < (0.75 * (si + sj))) ? 4 : ((dist < (2.0 * (si + sj))) ? 2 : 1);
-			/* 部分的に影になる対は、可視率と同じ求積点でそろえる (pair_msub) */
-			if (refined && (msub < 2)) msub = 2;
+			if (refined && (msub < 2)) msub = 2;    /* 光線の標本で影を数えた対 */
 			nq = rect_quad(qi, msub, xs, ws);
 
 			f = 0.0;
