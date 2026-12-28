@@ -329,6 +329,12 @@ static int canopy_cuts(const ppfd_t *p, vec3_t org, vec3_t e, vec3_t o, int nd, 
 			const double u = (z - org.z) / e.z;
 			int on = 0;
 			if (k > n) {
+				/* 面が棚や床に乗っているか、線との間に棚があれば、別の段の格子を変えない */
+				if ((k == n + 1) ? sl->resttop : sl->restbot) on = 1;
+				for (i = 0; i < p->nocc; i++) {
+					const double zf = (k == n + 1) ? sl->ztop : sl->zbot;
+					if ((p->occ[i].z1 >= fmin(z, zf) - tol) && (p->occ[i].z0 <= fmax(z, zf) + tol)) on = 1;
+				}
 				/* 接して重なる群落の中には足さない (割った群落 = 1 枚) */
 				for (i = 0; i < p->nslab; i++) {
 					if ((z >= p->slab[i].zbot - tol) && (z <= p->slab[i].ztop + tol)) on = 1;

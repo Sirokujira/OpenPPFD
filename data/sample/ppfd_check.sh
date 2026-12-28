@@ -1967,7 +1967,8 @@ EOT
 sed 's/^targetsub .*/targetsub = 24/' "$WORK/graze8.ppfd" > "$WORK/graze24.ppfd"
 warned "targetsub: 8 is too coarse, warned" graze8.ppfd 'even with targetsub = 8' 1
 warned "targetsub: 24 is enough, quiet" graze24.ppfd 'warning : target' 0
-# 群落の下の床 : 反射光の明暗だけで 1.7% ずれる (直接光の明暗だけを見ると警告できない)
+# 群落の下の床 : 群落のまわりの格子を細かくしたので既定で足りる (光学厚さ 1 ごとの線では 1% ずれて警告した。
+# 反射光の明暗の警告は下の shade1 が縛る)
 cat > "$WORK/reflect.ppfd" <<EOT
 OpenPPFD 1 0
 wavelength = 540 570 15
@@ -1985,7 +1986,11 @@ led = 0.723 0.42 1.3824 1 g ies bandB.ies dir -1.325 1.233 -0.834
 target = low 0.241 12 12
 end
 EOT
-warned "patchsub: reflected light, warned" reflect.ppfd 'wall patches are coarse' 1
+sed 's/^patchdiv .*/&\npatchsub = 4\ntargetsub = 4/' "$WORK/reflect.ppfd" > "$WORK/reflect4.ppfd"
+run reflect4.ppfd
+qr=$(sumval 5)
+warned "wall patches beside a canopy: quiet" reflect.ppfd 'wall patches are coarse' 0
+chk "wall patches beside a canopy: 6 x 6 is enough" "$(sumval 5)" "$qr" 7e-3
 # 棚板の下の暗い床 ((at) と同じ配置)
 cat > "$WORK/shade2.ppfd" <<EOT
 OpenPPFD 1 0

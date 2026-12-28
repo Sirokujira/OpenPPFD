@@ -20,7 +20,7 @@ V(λ) ではなく McCree 作用曲線、lm ではなく µmol/m²/s。この 2 
 cmake -B build -DCMAKE_BUILD_TYPE=Release
 cmake --build build -j"$(nproc)"
 
-# 検証 : 解析解・SI 定義値との比較 (全 456 判定)
+# 検証 : 解析解・SI 定義値との比較 (全 457 判定)
 sh data/sample/ppfd_check.sh bin/oppfd /tmp/ppfd-check
 ```
 
@@ -474,7 +474,9 @@ sh data/sample/ppfd_check.sh bin/oppfd /tmp/ppfd-check
   `patchsub = 2` でも返る光に -6% 残る)。散乱なしの群落でもそろえる。すぐ外側にも
   パッチの高さの 1/4 の線を足す。光学厚さ 1 ごとでは、白い壁の部屋で群落のすぐ上の下向きの面が
   `targetsub = 4`・`patchsub = 2` でも -8% ずれ、警告も小さすぎた。0.25 だけにすると外側のパッチの
-  明暗で +6% になる (両方で 2% 以内)。パッチが `MAXPATCH` を超えるときだけ粗い分け方に戻す。
+  明暗で +6% になる (両方で 2% 以内)。外側の線は、面が棚や床に
+  乗るときと、線との間に棚があるときは足さない (足すと隣の段の格子が変わり、「棚で仕切った段 = 単独計算」が
+  崩れる)。パッチが `MAXPATCH` を超えるときだけ粗い分け方に戻す。
   本数は `plog` する。
 - **群落の高さにある側壁へ当たる散乱光はカラムの減衰に入れて側壁へ渡す**
   (`canopy_sides` の `gside` / `csfr`、`canopy_column` の `side`、`canopy_side_irr`)。
