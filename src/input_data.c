@@ -556,8 +556,26 @@ static double table_held(const double *x, const double *y, int n, double a, doub
 	return s;
 }
 
+/* 細分した重みを総和 1 にする (負の値は雑音なので 0) */
+static void fine_normalize(const ppfd_t *p, spec_t *s)
+{
+	double sum = 0.0;
+	int    j;
+	for (j = 0; j < p->nlam * NFINE; j++) {
+		if (s->fine[j] < 0.0) s->fine[j] = 0.0;
+		sum += s->fine[j];
+	}
+	if (sum <= 0.0) {
+		free(s->fine);
+		s->fine = NULL;
+		return;
+	}
+	for (j = 0; j < p->nlam * NFINE; j++) s->fine[j] /= sum;
+}
+
 static int build_spectrum(ppfd_t *p, spec_t *s, char **tok, int ntok, int k)
 {
+	const double hf = p->dlam / NFINE;
 	const double glo = p->lam0 - (0.5 * p->dlam);
 	const double ghi = p->lam[p->nlam - 1] + (0.5 * p->dlam);
 	double in;              /* 計算する範囲に入る分 */
@@ -599,6 +617,9 @@ static int build_spectrum(ppfd_t *p, spec_t *s, char **tok, int ntok, int k)
 			s->w[i] = gauss_bin(p, i, c, fw);
 		}
 		spec_normalize(s->w, p->nlam);
+		s->fine = (double *)xmalloc((size_t)p->nlam * NFINE * sizeof(double));
+		for (i = 0; i < p->nlam * NFINE; i++) s->fine[i] = 1.0 - gauss_out(c, fw, glo + (i * hf), glo + ((i + 1) * hf));
+		fine_normalize(p, s);
 		s->fin = spec_fin(gauss_out(c, fw, glo, ghi));
 		in = 1.0 - gauss_out(c, fw, glo, ghi);
 		if (in > EPS) {
@@ -613,12 +634,16 @@ static int build_spectrum(ppfd_t *p, spec_t *s, char **tok, int ntok, int k)
 		int npeak = 0;
 		double wsum = 0.0, wout = 0.0;
 		if (((ntok - k - 1) % 3) != 0) return 1;         /* 3 つ組になっていない */
+		s->fine = (double *)xcalloc((size_t)p->nlam * NFINE, sizeof(double));
 		for (j = k + 1; j + 2 < ntok; j += 3) {
 			const double c = numf(p, tok[j]);
 			const double fw = numf(p, tok[j + 1]);
 			const double a = numf(p, tok[j + 2]);
 			if ((fw <= 0.0) || (a < 0.0)) return 1;           /* 負の放射束は無い */
 			for (i = 0; i < p->nlam; i++) s->w[i] += a * gauss_bin(p, i, c, fw);
+			for (i = 0; i < p->nlam * NFINE; i++) {
+				s->fine[i] += a * fw * (1.0 - gauss_out(c, fw, glo + (i * hf), glo + ((i + 1) * hf)));
+			}
 			/* ピークの放射束は a × fw に比例 (ガウス形の積分) */
 			wsum += a * fw;
 			wout += a * fw * gauss_out(c, fw, glo, ghi);
@@ -628,6 +653,7 @@ static int build_spectrum(ppfd_t *p, spec_t *s, char **tok, int ntok, int k)
 		}
 		if (npeak == 0) return 1;
 		spec_normalize(s->w, p->nlam);
+		fine_normalize(p, s);
 		if (wsum > 0.0) s->fin = spec_fin(wout / wsum);
 		in = wsum - wout;
 		if (in > EPS * wsum) {
@@ -762,6 +788,9 @@ static int build_spectrum(ppfd_t *p, spec_t *s, char **tok, int ntok, int k)
 			input_warn(p, msg);
 		}
 		spec_normalize(s->w, p->nlam);
+		s->fine = (double *)xmalloc((size_t)p->nlam * NFINE * sizeof(double));
+		for (i = 0; i < p->nlam * NFINE; i++) s->fine[i] = table_held(xl, y1, n, glo + (i * hf), glo + ((i + 1) * hf));
+		fine_normalize(p, s);
 		/* 表の範囲のうち計算する波長範囲に入る割合 (表は区分線形、表の外は数えない) */
 		{
 			const double tot = table_integral(xl, y1, n, -1e300, 1e300);

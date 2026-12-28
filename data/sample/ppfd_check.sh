@@ -102,6 +102,29 @@ maxdiff() {
 	' "$WORK/$1" "$WORK/$2"
 }
 
+# warned <説明> <入力> <警告の語> <1 = 出る / 0 = 出ない> : 計算はする
+warned() {
+	(cd "$WORK" && "$OPPFD" -n 1 "$2" > /dev/null 2> ba.err) || true
+	if grep -q "$3" "$WORK/ba.err"; then w=1; else w=0; fi
+	if grep -q "normal end" "$WORK/ppfd.log" && [ "$w" = "$4" ]; then
+		echo "$1 -> OK"
+	else
+		echo "$1 -> NG" >&2
+		status=1
+	fi
+}
+# refused <説明> <メッセージ> <引数...> : 終了コードが 0 でなく、メッセージが出る
+refused() {
+	d=$1; m=$2; shift 2
+	if (cd "$WORK" && "$OPPFD" "$@" > /dev/null 2> bc.err); then r=0; else r=1; fi
+	if [ "$r" = 1 ] && grep -q "$m" "$WORK/bc.err"; then
+		echo "$d -> OK"
+	else
+		echo "$d -> NG" >&2
+		status=1
+	fi
+}
+
 echo "== (a) unit conversion / inverse square law =="
 run unit.ppfd
 chk "PPF (1W @555nm)"      "$(logval 'PPF (400-700nm)')" "$KPH555" 1e-4
@@ -1639,6 +1662,23 @@ else
 fi
 
 echo "== (ap) scattered light lost to the side walls beside the canopy =="
+# 節だけを取り出しても動くように、(al) の入力をここでも書く
+cat > "$WORK/diffus.ppfd" <<'EOT'
+OpenPPFD 1 0
+wavelength = 540 570 15
+chamber = 1.5 1.5 1.2
+patchdiv = 6 6
+spectrum = g mono 555
+material = w gray 0.7
+material = leaf gray 0.1 0.08
+wall = all w
+led = 0.5 0.7 1.1 1 g beam 1
+canopy = 0.6 0.2 3 0.5 leaf
+leafscatter = on
+target = below 0.1 12 12
+target = above 0.8 12 12
+end
+EOT
 # 群落の高さにある側壁へ当たる散乱光。以前は数えず、幅 0.8 m・散乱の強い葉 (遠赤) で群落の下が
 # +36%、中が +18% だった。遠赤だけが多く出るので R:FR もずれる (R:FR は 1 波長ずつの比で見る)
 sed -e 's/^chamber .*/chamber = 0.8 0.8 1.2/' -e 's/^led .*/led = 0.4 0.4 1.1 1 g beam 1/' \
@@ -1910,18 +1950,6 @@ run under2.ppfd
 chk "patchsub: dark floor under a shelf == mc" "$(sumrow low 5)" "$qf" 1.2e-2
 
 echo "== (au) warnings when targetsub / patchsub are still too coarse =="
-# warned <ラベル> <入力> <警告の文字列> <1 = 出る / 0 = 出ない>
-warned() {
-	(cd "$WORK" && "$OPPFD" "$2" > /dev/null 2> warned.err)
-	n=0
-	if grep -q "$3" "$WORK/warned.err"; then n=1; fi
-	if [ "$n" -eq "$4" ]; then
-		echo "$1 -> OK"
-	else
-		echo "$1 -> NG" >&2
-		status=1
-	fi
-}
 # 水平すれすれの配光の縁 : targetsub = 8 でも 3% ずれる
 cat > "$WORK/graze8.ppfd" <<EOT
 OpenPPFD 1 0
@@ -2221,17 +2249,6 @@ reject() {
 		status=1
 	fi
 }
-# warned <label> <file> <語> <1|0> : 計算はして、警告を出す (0 なら出さない) こと
-warned() {
-	(cd "$WORK" && "$OPPFD" -n 1 "$2" > /dev/null 2> ba.err) || true
-	if grep -q "$3" "$WORK/ba.err"; then w=1; else w=0; fi
-	if grep -q "normal end" "$WORK/ppfd.log" && [ "$w" = "$4" ]; then
-		echo "$1 -> OK"
-	else
-		echo "$1 -> NG" >&2
-		status=1
-	fi
-}
 # 黒い箱 : 光子追跡の床 (z = 0) の測定面 = 決定論 (以前は丸めで床に届かず最大 -20%)
 cat > "$WORK/ba0.ppfd" <<EOT
 OpenPPFD 1 0
@@ -2379,17 +2396,6 @@ warned "R:FR on bin centres: silent" ba14_730.ppfd 'R:FR' 0
 warned "R:FR line across a band edge: warned" ba14_733.ppfd 'R:FR' 1
 
 echo "== (bb) panels crossing shelves, lost mirror light, canopy limits =="
-# warned は (ba) と同じ (節だけを取り出しても動くように、ここでも定義する)
-warned() {
-	(cd "$WORK" && "$OPPFD" -n 1 "$2" > /dev/null 2> ba.err) || true
-	if grep -q "$3" "$WORK/ba.err"; then w=1; else w=0; fi
-	if grep -q "normal end" "$WORK/ppfd.log" && [ "$w" = "$4" ]; then
-		echo "$1 -> OK"
-	else
-		echo "$1 -> NG" >&2
-		status=1
-	fi
-}
 # 断面いっぱいの棚板と、それに交わる板 (panel) の仕切り : 光源のある区画だけが明るい。
 # 板の格子を棚板の高さにそろえないと、隣の区画へ 0.34 漏れ、明るい区画が -6%
 cat > "$WORK/bb1.ppfd" <<EOT
@@ -2485,28 +2491,6 @@ warned "vertical plane in the canopy: warned" bb7.ppfd 'tilted plane' 1
 warned "canopy lit unevenly from below: warned" bb8.ppfd 'lit unevenly' 1
 
 echo "== (bc) light cut by specbounce with a canopy, one-sided canopies, names and command line =="
-# 節だけを取り出しても動くように、ここでも定義する
-warned() {
-	(cd "$WORK" && "$OPPFD" -n 1 "$2" > /dev/null 2> ba.err) || true
-	if grep -q "$3" "$WORK/ba.err"; then w=1; else w=0; fi
-	if grep -q "normal end" "$WORK/ppfd.log" && [ "$w" = "$4" ]; then
-		echo "$1 -> OK"
-	else
-		echo "$1 -> NG" >&2
-		status=1
-	fi
-}
-# refused <説明> <メッセージ> <引数...> : 終了コードが 0 でなく、メッセージが出る
-refused() {
-	d=$1; m=$2; shift 2
-	if (cd "$WORK" && "$OPPFD" "$@" > /dev/null 2> bc.err); then r=0; else r=1; fi
-	if [ "$r" = 1 ] && grep -q "$m" "$WORK/bc.err"; then
-		echo "$d -> OK"
-	else
-		echo "$d -> NG" >&2
-		status=1
-	fi
-}
 # 鏡面の側壁 + 葉のほとんど無い群落 : 消えた光 = 群落の無いときの収支のずれ。群落の吸収は 0
 # (引かないと、消えた 1 割以上の光まで群落が吸収したことになる)
 cat > "$WORK/bc1.ppfd" <<EOT
@@ -2570,28 +2554,6 @@ refused "-n without a number" 'number of threads' -n abc bc2s.ppfd
 refused "two input files" 'one input file' bc2s.ppfd bc1.ppfd
 
 echo "== (bd) mirrored type B lamps, tilted bars, separated rooms, warnings that must stay silent =="
-# 節だけを取り出しても動くように、ここでも定義する
-warned() {
-	(cd "$WORK" && "$OPPFD" -n 1 "$2" > /dev/null 2> ba.err) || true
-	if grep -q "$3" "$WORK/ba.err"; then w=1; else w=0; fi
-	if grep -q "normal end" "$WORK/ppfd.log" && [ "$w" = "$4" ]; then
-		echo "$1 -> OK"
-	else
-		echo "$1 -> NG" >&2
-		status=1
-	fi
-}
-# refused <説明> <メッセージ> <引数...> : 終了コードが 0 でなく、メッセージが出る
-refused() {
-	d=$1; m=$2; shift 2
-	if (cd "$WORK" && "$OPPFD" "$@" > /dev/null 2> bc.err); then r=0; else r=1; fi
-	if [ "$r" = 1 ] && grep -q "$m" "$WORK/bc.err"; then
-		echo "$d -> OK"
-	else
-		echo "$d -> NG" >&2
-		status=1
-	fi
-}
 # 光度分布型 B の器具の鏡像 = 鏡映した 2 倍の箱に置いた実物 (rot は符号が逆になる)
 cat > "$WORK/bdband.ies" <<EOT
 IESNA:LM-63-2002
@@ -2776,6 +2738,54 @@ refused "actionspectrum without file" 'actionspectrum = file' bd13.ppfd
 refused "patchdiv = 65536" 'too many patches' bd14.ppfd
 refused "spectrum table in micrometres" 'must be in nm' bd15.ppfd
 warned "Japanese material name of 33 bytes" bd16.ppfd 'unknown material' 0
+
+echo "== (be) narrow peaks at the band edges, advice that the input accepts =="
+# 405 nm の細いピーク : 既定の刻みでは PAR に入る割合を数え違える。警告に書いた正しい割合 = 1 nm 刻みの PPF
+cat > "$WORK/be1.ppfd" <<EOT
+OpenPPFD 1 0
+chamber = 1 1 1
+patchdiv = 4 4
+spectrum = s gauss 405 10
+led = 0.5 0.5 0.9 1 s iso
+target = t 0.1 4 4
+end
+EOT
+sed 's/^patchdiv .*/&\nwavelength = 380 780 1/' "$WORK/be1.ppfd" > "$WORK/be1f.ppfd"
+sed 's/ 405 10/ 450 20/' "$WORK/be1.ppfd" > "$WORK/be1b.ppfd"
+sed 's/ 405 10/ 450 20/; s/ iso/ iso lumens 100/; s/^patchdiv .*/&\nwavelength = 380 780 20/' "$WORK/be1.ppfd" > "$WORK/be1l.ppfd"
+warned "violet peak at the PAR edge: warned" be1.ppfd 'edge of PAR' 1
+v1=$(logval 'PPF (400-700nm)')
+v2=$(sed -n 's/.*edge of PAR.* : \([0-9.]*\) % of its photons.*should be \([0-9.]*\) %.*/\1 \2/p' "$WORK/ppfd.log" | awk '{print $2 / $1}')
+run be1f.ppfd
+chk "share in the warning == PPF ratio" "$v2" "$(logval 'PPF (400-700nm)' | awk -v a="$v1" '{print $1 / a}')" 1e-2
+warned "violet peak on a 1 nm grid: silent" be1f.ppfd 'edge of' 0
+warned "blue peak inside PAR: silent" be1b.ppfd 'edge of' 0
+warned "lumens on a 20 nm grid: warned" be1l.ppfd 'lx / lm' 1
+
+# leafdiv を使えない置き方では montecarlo を勧める
+cat > "$WORK/be2.ppfd" <<EOT
+OpenPPFD 1 0
+wavelength = 550 560 10
+chamber = 1.5 0.8 0.8
+patchdiv = 4 3
+spectrum = g mono 555
+material = w gray 0.6
+material = m gray 0.05 specular 0.8
+material = leaf gray 0.2 0.2
+wall = all w
+led = 0.2 0.4 0.75 5 g beam 1
+canopy = 0.5 0.3 1.5 0.5 leaf
+canopy = 0.3 0.1 1.5 0.5 leaf
+leafscatter = on
+target = low 0.05 4 4
+end
+EOT
+sed '/^canopy = 0.3/d; s/^wall = all w/&\nwall = ceiling m/' "$WORK/be2.ppfd" > "$WORK/be3.ppfd"
+for f in be2 be3; do
+	warned "uneven canopy, no leafdiv possible: $f" $f.ppfd 'lit unevenly.*(use montecarlo)' 1
+	sed 's/^leafscatter .*/&\nleafdiv = 4 4/' "$WORK/$f.ppfd" > "$WORK/${f}d.ppfd"
+	refused "leafdiv is an input error there: $f" 'or leafdiv)' ${f}d.ppfd
+done
 
 echo
 if [ "$status" -ne 0 ]; then

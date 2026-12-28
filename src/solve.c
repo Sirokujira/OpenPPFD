@@ -965,6 +965,28 @@ static void leaf_light(const ppfd_t *p, vec3_t x, int six, int refl, const stran
 	free(e);
 }
 
+/* leafdiv で割れる置き方か (入力段の制限と同じ : 床・天井が鏡面でなく、段の間を棚板が仕切る) */
+static int leafdiv_allowed(const ppfd_t *p)
+{
+	const double eps = 1e-9 * (p->Lx + p->Ly + p->Lz);
+	int j, k, io;
+
+	if ((p->mat[p->wallmat[4]].rhos > 0.0) || (p->mat[p->wallmat[5]].rhos > 0.0)) return 0;
+	for (j = 0; j < p->nslab; j++) {
+		for (k = 0; k < p->nslab; k++) {
+			int shelf = 0;
+			if (p->slab[k].tier != p->slab[j].tier + 1) continue;
+			for (io = 0; io < p->nocc; io++) {
+				const occluder_t *o = &p->occ[io];
+				if ((o->x0 <= eps) && (o->x1 >= p->Lx - eps) && (o->y0 <= eps) && (o->y1 >= p->Ly - eps)
+				 && (o->z0 >= p->slab[k].ztop - eps) && (o->z1 <= p->slab[j].zbot + eps)) shelf = 1;
+			}
+			if (!shelf) return 0;
+		}
+	}
+	return 1;
+}
+
 static void warn_leaf_uniform(ppfd_t *p, const strans_t *str, int nstr, const double *kext)
 {
 	enum {NG = 8};
@@ -975,7 +997,8 @@ static void warn_leaf_uniform(ppfd_t *p, const strans_t *str, int nstr, const do
 	double worst = 1.0, skew = 1.0;
 
 	if (!p->canopy.on || !p->canopy.scatter) return;
-	if (!split) sprintf(adv, "use leafdiv = 4 4 or more");
+	if (!leafdiv_allowed(p)) sprintf(adv, "use montecarlo");
+	else if (!split) sprintf(adv, "use leafdiv = 4 4 or more");
 	else if ((p->canopy.ndivx >= 16) && (p->canopy.ndivy >= 16)) sprintf(adv, "use montecarlo");
 	else {
 		const int nx = (2 * p->canopy.ndivx < 16) ? (2 * p->canopy.ndivx) : 16;
@@ -1124,7 +1147,7 @@ static void warn_leaf_shape(ppfd_t *p)
 		const double gx0 = (c->gn > 1) ? c->gx0 : c->x0, gx1 = (c->gn > 1) ? c->gx1 : c->x1;
 		const double gy0 = (c->gn > 1) ? c->gy0 : c->y0, gy1 = (c->gn > 1) ? c->gy1 : c->y1;
 		const double area = (gx1 - gx0) * (gy1 - gy0);
-		const char  *adv = ((p->canopy.ndivx >= 4) && (p->canopy.ndivy >= 4)) ? "use montecarlo"
+		const char  *adv = (!leafdiv_allowed(p) || ((p->canopy.ndivx >= 4) && (p->canopy.ndivy >= 4))) ? "use montecarlo"
 		                 : "leafdiv = 4 4 reduces it; use montecarlo";
 		double cov[2] = {0.0, 0.0};
 		int    s;

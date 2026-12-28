@@ -20,7 +20,7 @@ V(λ) ではなく McCree 作用曲線、lm ではなく µmol/m²/s。この 2 
 cmake -B build -DCMAKE_BUILD_TYPE=Release
 cmake --build build -j"$(nproc)"
 
-# 検証 : 解析解・SI 定義値との比較 (全 431 判定)
+# 検証 : 解析解・SI 定義値との比較 (全 440 判定)
 sh data/sample/ppfd_check.sh bin/oppfd /tmp/ppfd-check
 ```
 
@@ -126,6 +126,12 @@ sh data/sample/ppfd_check.sh bin/oppfd /tmp/ppfd-check
   (`lamp_reaches`)。明暗の見積もりは、近くに明るいパッチがあれば 16×16 点で見直す
   (`uneven_estimate`)。`leafdiv` で割った群落は割る前の群落でまとめ (`gn` / `gx0`..)、すでに
   使っている設定を勧めない。判定 (bd) が縛る。
+- **帯域の端のビンも確かめる** (`warn_band_edges`)。ビンの中は一様とみなすので、帯域の端を通る細い
+  ピークは内と外の分け方がずれる (405 nm・10 nm 幅の PPF が 5 nm 刻みで -3%)。ビンを `NFINE` 等分した
+  重み (`spec_t.fine`) で数えた割合と比べ、光量子の 1% を超えて違えば警告する。混ざった後の光では
+  分けられないので、値は直せない。lx / lm も同じ重みで確かめる。判定 (be)。
+- **警告が勧める設定は、その入力で使えるものにする**。`leafdiv` は床・天井の鏡面や棚板の無い段とは
+  併用できないので、`leafdiv_allowed` で見て `montecarlo` を勧める (入力段の制限を変えたら両方直す)。
 - 新機能には data/sample/ の**解析解付き**検証ケースを追加し、
   `ppfd_check.sh` に判定を足す (CI 3 OS で自動実行される)。解析解が
   取れない機能は、既存の厳密な性質 (エネルギー収支・単調性・対称性) で

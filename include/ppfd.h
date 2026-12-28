@@ -44,6 +44,7 @@ h, c, N_A はいずれも SI 定義値なので、この係数は厳密量。
 #define PHOTON_K(lam) ((lam) * 1e-3 / (H_PLANCK * C0 * N_AVOG))
 
 #define NAMELEN 128
+#define NFINE 20                    /* spec_t.fine : 1 ビンの細分の数 */
 #define DIR_VERT (1.0 - 1e-9)       /* |dir.z| がこれ以上なら真上・真下とみなす */
 /*
 1 行の長さの上限。BUFSIZ は使わない : glibc 8192、macOS 1024、MSVC 512 と
@@ -74,6 +75,8 @@ typedef struct {
 	int     i0, i1;                 /* w != 0 のビン範囲 (両端含む)。内側ループの短縮用 */
 	double  fin;                    /* 放射束のうち計算する波長範囲に入る割合 (外れが 1e-4 未満なら 1) */
 	double  mono;                   /* 単色光の波長 [nm] (単色光でなければ 0) */
+	double *fine;                   /* [nlam * NFINE] ビンを NFINE 等分した重み (総和 1)。帯域の端で分けた割合の
+	                                   確かめに使う。単色光では NULL */
 	double  bred, bfr;              /* 655-665 / 725-735 nm の割合 (ビンに分ける前の値。範囲内の放射束に対する比) */
 } spec_t;
 
@@ -442,6 +445,7 @@ void    spectrum_builtin(ppfd_t *);
 double  interp_table(const double *, const double *, int, double);
 void    spec_normalize(double *, int);
 double  band_weight(const ppfd_t *, int, double, double);
+double  vlambda_at(double);
 double  calc_ppfd(const ppfd_t *, const double *);
 double  calc_ypfd(const ppfd_t *, const double *);
 double  calc_epar(const ppfd_t *, const double *);

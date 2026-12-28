@@ -65,6 +65,69 @@ R:FR は 10 nm 幅の帯域の比なので、細い線・帯域の途中で終�
 大きくずれる (既定の 5 nm 刻みで 660 + 733 nm の線が +43%)。光源の合計について、ビンに
 分ける前のスペクトルの割合 (bred / bfr) とビンから数えた割合を比べ、5% を超えたら知らせる。
 */
+/* スペクトルの光量子のうち [a, b] に入る割合 : ビンで数えた値と、細分した重みでの値 */
+static void band_share(const ppfd_t *p, const spec_t *s, double a, double b, double *bin, double *fine)
+{
+	const double hf = p->dlam / NFINE, lo = p->lam[0] - (0.5 * p->dlam);
+	double tb = 0.0, tf = 0.0;
+	int    i;
+
+	*bin = *fine = 0.0;
+	for (i = 0; i < p->nlam; i++) {
+		tb += s->w[i] * p->lam[i];
+		*bin += s->w[i] * p->lam[i] * band_weight(p, i, a, b);
+	}
+	for (i = 0; i < p->nlam * NFINE; i++) {
+		const double l0 = lo + (i * hf), l1 = l0 + hf;
+		const double w = (fmin(l1, b) - fmax(l0, a)) / hf;
+		tf += s->fine[i] * 0.5 * (l0 + l1);
+		if (w > 0.0) *fine += s->fine[i] * 0.5 * (l0 + l1) * ((w < 1.0) ? w : 1.0);
+	}
+	if (tb > 0.0) *bin /= tb;
+	if (tf > 0.0) *fine /= tf;
+}
+
+/*
+ビンの中は一様とみなすので、帯域の端のビンを細いピークが通ると、内側と外側の
+分け方がずれる (405 nm・半値全幅 10 nm の PPF が 5 nm 刻みで -3%、10 nm 刻みで -15%)。
+光源の光量子の 1% を超えて数え違えるなら知らせる。
+*/
+static void warn_band_edges(ppfd_t *p)
+{
+	const double hf = p->dlam / NFINE, lo = p->lam[0] - (0.5 * p->dlam);
+	int is, ib, i, ie;
+
+	for (is = 0; is < p->nspec; is++) {
+		const spec_t *s = &p->spec[is];
+		double vb = 0.0, vf = 0.0;
+		int    used = 0, told = 0;
+		for (ie = 0; ie < p->nemit; ie++) {
+			if ((p->emit[ie].ispec == is) && (p->emit[ie].flux > 0.0)) used = 1;
+		}
+		if (!used || (s->fine == NULL)) continue;
+		for (ib = -1; ib < p->nband; ib++) {
+			const char *name = (ib < 0) ? "PAR (400-700 nm)" : p->band[ib].name;
+			double b, f;
+			band_share(p, s, (ib < 0) ? 400.0 : p->band[ib].lam1, (ib < 0) ? 700.0 : p->band[ib].lam2, &b, &f);
+			if (fabs(b - f) <= 0.01) continue;
+			plog(p, "  * warning : spectrum \"%s\" has a narrow peak at the edge of %s : %.1f %% of its photons are counted "
+				"there (should be %.1f %%); use a finer wavelength step\n", s->name, name, 100.0 * b, 100.0 * f);
+			if (told++ > 0) continue;               /* 隣り合う帯域は同じ端で一緒にずれる */
+			fprintf(stderr, "*** warning : spectrum \"%s\" is not resolved at the edge of %s (counts %.1f %% instead of "
+				"%.1f %% of its photons; use a finer wavelength step)\n", s->name, name, 100.0 * b, 100.0 * f);
+		}
+		/* lx / lm : V(λ) はビンの中心の値 */
+		for (i = 0; i < p->nlam; i++) vb += s->w[i] * p->vlambda[i];
+		for (i = 0; i < p->nlam * NFINE; i++) vf += s->fine[i] * vlambda_at(lo + ((i + 0.5) * hf));
+		if ((vf > 0.01) && (fabs((vb / vf) - 1.0) > 0.01)) {
+			plog(p, "  * warning : lx / lm of spectrum \"%s\" are %+.1f %% off on this wavelength grid (also lamps given by "
+				"lumens); use a finer step\n", s->name, 100.0 * ((vb / vf) - 1.0));
+			fprintf(stderr, "*** warning : lx / lm of spectrum \"%s\" are about %.1f %% off (also lamps given by lumens; "
+				"use a finer wavelength step)\n", s->name, 100.0 * fabs((vb / vf) - 1.0));
+		}
+	}
+}
+
 static void warn_rfr(ppfd_t *p)
 {
 	double tr = 0.0, tf = 0.0, br = 0.0, bf = 0.0, er = 0.0, ef = 0.0, sum = 0.0, e;
@@ -268,6 +331,7 @@ void output_log(ppfd_t *p)
 			}
 		}
 		warn_rfr(p);
+		warn_band_edges(p);
 		if (p->dlam > 10.0 + 1e-9) {
 			plog(p, "  * warning : the wavelength step %g nm is coarser than the 10 nm R:FR bands "
 				"(655-665 / 725-735 nm); R:FR is not resolved\n", p->dlam);
