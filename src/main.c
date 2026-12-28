@@ -41,7 +41,7 @@ int main(int argc, char **argv)
 		else if (!strcmp(argv[i], "--selftest")) {
 			/* 幾何にも入力にも依存しない代数的性質の検査 (3 OS の CI で回す) */
 			{
-				const int bad = occ_selftest() + canopy_selftest();
+				const int bad = occ_selftest() + vis_selftest() + canopy_selftest();
 				return bad ? 1 : 0;
 			}
 		}

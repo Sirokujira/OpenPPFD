@@ -23,13 +23,14 @@ formfactor.c
 遮蔽物 (occluder キー) が無ければキャビティは凸なので遮蔽判定は要らず、
 F_ij は上の求積の精度で厳密になる。遮蔽物があるときは可視率
 
-    V_ij = (両パッチ上の標本点対のうち遮られない割合)
+    V_ij = (影を除いた形態係数) / (影を無視した形態係数)
 
 を掛ける。両パッチの外接箱がどの遮蔽物とも重ならなければ厳密に 1、
-重なれば 4×4 × 4×4 = 256 本の線分で数える (下の vis_patch_patch)。
+重なれば受光側の求積点ごとに、相手の多角形から影を切り取った残りの
+形態係数を閉形式で求める (下の「影の切り取り」)。
 棚板がキャビティを仕切るような配置ではすべての対が 0 か 1 になり、遮蔽が
 あっても F は厳密なままになる。0 と 1 の間になった対の数はログに出す
-(標本化に頼った = 厳密でない箇所がどれだけあったか)。
+(受光側の求積点が影の境界をまたぐ = 求積の誤差が残る箇所がどれだけあったか)。
 
 ■ 群落
 群落があるときは対ごとの経路長の分布を 2 点 Gauss 則に縮めて持つ
@@ -79,15 +80,14 @@ static int clip_halfspace(const vec3_t *in, int nin, vec3_t p, vec3_t n, vec3_t 
 	return nout;
 }
 
-double ff_point_poly(vec3_t p, vec3_t n, const vec3_t *poly, int nv)
+/*
+受光点を原点とした多角形 r (法線 n の表側へクリップ済み) の形態係数 (輪郭の閉形式)。
+*/
+static double ff_poly_rel(vec3_t n, const vec3_t *r, int m)
 {
-	vec3_t buf[12];
-	int    m, i;
+	int    i;
 	double sum = 0.0;
 	double dmax = 0.0, rmax = 0.0;
-
-	m = clip_halfspace(poly, nv, p, n, buf, 12);
-	if (m < 3) return 0.0;
 
 	/*
 	クリップ後の多角形が受光点の接平面上に退化していないか。
@@ -99,17 +99,16 @@ double ff_point_poly(vec3_t p, vec3_t n, const vec3_t *poly, int nv)
 	程度の形態係数が生えて、仕切ったはずの部屋に光が漏れた)。
 	*/
 	for (i = 0; i < m; i++) {
-		const vec3_t r = v_sub(buf[i], p);
-		const double d = v_dot(n, r);
-		const double a = v_norm(r);
+		const double d = v_dot(n, r[i]);
+		const double a = v_norm(r[i]);
 		if (d > dmax) dmax = d;
 		if (a > rmax) rmax = a;
 	}
 	if (dmax <= (1e-12 * rmax)) return 0.0;
 
 	for (i = 0; i < m; i++) {
-		const vec3_t r0 = v_sub(buf[i], p);
-		const vec3_t r1 = v_sub(buf[(i + 1) % m], p);
+		const vec3_t r0 = r[i];
+		const vec3_t r1 = r[(i + 1) % m];
 		const vec3_t cr = v_cross(r0, r1);
 		const double lc = v_norm(cr);
 		double a0, a1, ct;
@@ -126,6 +125,17 @@ double ff_point_poly(vec3_t p, vec3_t n, const vec3_t *poly, int nv)
 
 	sum = fabs(sum) / (2.0 * PI);
 	return (sum > 0.0) ? sum : 0.0;
+}
+
+double ff_point_poly(vec3_t p, vec3_t n, const vec3_t *poly, int nv)
+{
+	vec3_t buf[12];
+	int    m, i;
+
+	m = clip_halfspace(poly, nv, p, n, buf, 12);
+	if (m < 3) return 0.0;
+	for (i = 0; i < m; i++) buf[i] = v_sub(buf[i], p);
+	return ff_poly_rel(n, buf, m);
 }
 
 /*
@@ -186,6 +196,15 @@ double ff_patch_poly(const patch_t *q, const vec3_t *poly, int nv, int msub,
 static double patch_size(const patch_t *q)
 {
 	return v_norm(v_sub(q->p[2], q->p[0]));
+}
+
+/* 受光側の求積の分割 : 近接パッチほど被積分関数が急峻なので増やす。影がかかる対 (shadow) は 2 以上 */
+static int pair_msub(const patch_t *qi, const patch_t *qj, int shadow)
+{
+	const double si = patch_size(qi), sj = patch_size(qj);
+	const double dist = v_norm(v_sub(v_scale(v_add(qj->p[0], qj->p[2]), 0.5), qi->c));
+	const int    m = (dist < (0.75 * (si + sj))) ? 4 : ((dist < (2.0 * (si + sj))) ? 2 : 1);
+	return (shadow && (m < 2)) ? 2 : m;
 }
 
 /*
@@ -255,12 +274,216 @@ static void bbox_add(vec3_t *lo, vec3_t *hi, vec3_t a)
 }
 
 /*
+■ 影の切り取り (厳密な可視部分の形態係数)
+
+受光点 x から見て凸な面 (板、箱の表側の面) が隠すのは、x を頂点として面の辺を通る
+錐のうち、面より向こうの部分。相手の多角形をこの錐の平面で順に切り、錐の外に残った
+部分だけを次の遮蔽物へ渡す。最後まで残った部分の形態係数 (閉形式) の和が、影を除いた
+形態係数になる。受光点ごとに見える範囲がちょうど半球を分け合うので、行和は求積の
+精度で 1 になる (光線の標本では、細いすき間があると行和が 3%、収支が 1% ずれた)。
+
+VIS_EPS (チャンバの寸法比) より薄い切れ端は残さない : 棚板が断面いっぱいに仕切る配置で
+丸めの切れ端が光を漏らさないように、明示的に落とす。
+*/
+#define VIS_EPS 1e-9
+#define MAXPOLY 40
+typedef struct {
+	int    n;                           /* 平面の数。0 番は面の平面、残りは錐の側面 */
+	vec3_t N[5];                        /* 影の側を向く単位法線 */
+	double D[5];                        /* 影 : N·(y - x) > D */
+} cone_t;
+
+/* 受光点を原点とした凸な面 v[4] の影の錐。N0 は面から向こうを向く単位法線、d は面までの距離 */
+static void face_cone(const vec3_t *v, vec3_t N0, double d, cone_t *k)
+{
+	const vec3_t g = v_add(v_add(v[0], v[1]), v_add(v[2], v[3]));
+	int i;
+
+	k->n = 1;
+	k->N[0] = N0;
+	k->D[0] = d;
+	for (i = 0; i < 4; i++) {
+		vec3_t c = v_cross(v[i], v[(i + 1) % 4]);
+		const double l = v_norm(c);
+		if (l <= 0.0) continue;
+		c = v_scale(c, ((v_dot(c, g) < 0.0) ? -1.0 : 1.0) / l);
+		k->N[k->n] = c;
+		k->D[k->n++] = 0.0;
+	}
+}
+
+/* 候補 c が点 x から作る影の錐 (箱は表側の面ごとに最大 3 個)。戻り値 = 数、-1 = x は箱の中 */
+static int shadow_cones(const ocull_t *c, vec3_t x, double eps, cone_t *k)
+{
+	int ic, nk = 0;
+
+	for (ic = 0; ic < c->nc; ic++) {
+		const ocand_t *q = &c->c[ic];
+		vec3_t v[4];
+		if (q->box) {
+			const vec3_t a = v_sub(q->org, x), b = v_sub(q->eu, x);
+			const double lo[3] = {a.x, a.y, a.z}, hi[3] = {b.x, b.y, b.z};
+			int ax, i, front = 0, thin = 0;
+			for (ax = 0; ax < 3; ax++) {
+				const int a1 = (ax + 1) % 3, a2 = (ax + 2) % 3;
+				const double h = (lo[ax] > eps) ? lo[ax] : ((hi[ax] < -eps) ? hi[ax] : 0.0);
+				double n0[3] = {0.0, 0.0, 0.0};
+				if ((hi[ax] - lo[ax]) <= eps) thin = 1;
+				if (h == 0.0) continue;
+				front = 1;
+				/* 厚さ 0 の箱の側面は面積が無い */
+				if (((hi[a1] - lo[a1]) <= eps) || ((hi[a2] - lo[a2]) <= eps)) continue;
+				for (i = 0; i < 4; i++) {
+					double w[3];
+					w[ax] = h;
+					w[a1] = ((i == 1) || (i == 2)) ? hi[a1] : lo[a1];
+					w[a2] = (i >= 2) ? hi[a2] : lo[a2];
+					v[i] = v_make(w[0], w[1], w[2]);
+				}
+				n0[ax] = (h > 0.0) ? 1.0 : -1.0;
+				face_cone(v, v_make(n0[0], n0[1], n0[2]), fabs(h), &k[nk++]);
+			}
+			if (!front && !thin) {
+				/* 箱の中なら何も見えない。面に乗っていれば箱へ入る向きだけを隠す */
+				cone_t *kk = &k[nk];
+				kk->n = 0;
+				for (ax = 0; ax < 3; ax++) {
+					double n0[3] = {0.0, 0.0, 0.0};
+					if (lo[ax] >= -eps) n0[ax] = 1.0;
+					else if (hi[ax] <= eps) n0[ax] = -1.0;
+					else continue;
+					kk->N[kk->n] = v_make(n0[0], n0[1], n0[2]);
+					kk->D[kk->n++] = 0.0;
+				}
+				if (kk->n == 0) return -1;
+				nk++;
+			}
+		}
+		else {
+			const double d = (q->sn > 0.0) ? (v_dot(v_sub(q->org, x), q->N) / q->sn) : 0.0;
+			if (fabs(d) <= eps) continue;           /* 板の平面に乗った点からは線にしか見えない */
+			v[0] = v_sub(q->org, x);
+			v[1] = v_add(v[0], q->eu);
+			v[2] = v_add(v[1], q->ev);
+			v[3] = v_add(v[0], q->ev);
+			face_cone(v, v_scale(q->N, ((d < 0.0) ? -1.0 : 1.0) / q->sn), fabs(d), &k[nk++]);
+		}
+	}
+	return nk;
+}
+
+/* 多角形 y (受光点が原点) を平面 N·y = D で切り、sgn > 0 なら影の側、< 0 なら反対側を残す */
+static int cut_poly(const vec3_t *y, int ny, vec3_t N, double D, double sgn, vec3_t *out)
+{
+	int    i, m = 0;
+	vec3_t a = y[ny - 1];
+	double da = v_dot(N, a) - D;
+
+	for (i = 0; i < ny; i++) {
+		const vec3_t b = y[i];
+		const double db = v_dot(N, b) - D;
+		if (((da > 0.0) && (db < 0.0)) || ((da < 0.0) && (db > 0.0))) {
+			out[m++] = v_add(a, v_scale(v_sub(b, a), da / (da - db)));
+		}
+		if ((sgn * db) >= 0.0) out[m++] = b;
+		a = b;
+		da = db;
+	}
+	return m;
+}
+
+/* 多角形 y (受光点が原点、受光面の表側) のうち、錐 k[nk] のどれにも隠れない部分の形態係数 */
+static double visible_part(vec3_t n, const vec3_t *y, int ny, const cone_t *k, int nk, double eps, int *cut)
+{
+	double f = 0.0;
+
+	if (ny < 3) return 0.0;
+	if (ny > MAXPOLY - 8) {
+		/* 頂点が増えすぎたら 2 つに分ける (凸なので対角線で切れる) */
+		vec3_t a[MAXPOLY];
+		const int h = ny / 2;
+		int i;
+		for (i = 0; i <= h; i++) a[i] = y[i];
+		f = visible_part(n, a, h + 1, k, nk, eps, cut);
+		for (i = h; i < ny; i++) a[i - h] = y[i];
+		a[ny - h] = y[0];
+		return f + visible_part(n, a, (ny - h) + 1, k, nk, eps, cut);
+	}
+	for (; nk > 0; k++, nk--) {
+		vec3_t cur[MAXPOLY], out[MAXPOLY];
+		int    m = ny, ip, i, hit = 1;
+
+		for (ip = 0; (ip < k->n) && hit; ip++) {
+			double dmax = -1e300;
+			for (i = 0; i < ny; i++) {
+				const double d = v_dot(k->N[ip], y[i]) - k->D[ip];
+				if (d > dmax) dmax = d;
+			}
+			if (dmax <= eps) hit = 0;               /* 丸ごと錐の外 */
+		}
+		if (!hit) continue;
+
+		for (i = 0; i < ny; i++) cur[i] = y[i];
+		for (ip = 0; ip < k->n; ip++) {
+			double dmin = 1e300, dmax = -1e300;
+			for (i = 0; i < m; i++) {
+				const double d = v_dot(k->N[ip], cur[i]) - k->D[ip];
+				if (d < dmin) dmin = d;
+				if (d > dmax) dmax = d;
+			}
+			if (dmax <= eps) {
+				/* 残りも錐の外だった */
+				return f + visible_part(n, cur, m, k + 1, nk - 1, eps, cut);
+			}
+			if (dmin < -eps) {
+				const int mo = cut_poly(cur, m, k->N[ip], k->D[ip], -1.0, out);
+				f += visible_part(n, out, mo, k + 1, nk - 1, eps, cut);
+				m = cut_poly(cur, m, k->N[ip], k->D[ip], 1.0, out);
+				for (i = 0; i < m; i++) cur[i] = out[i];
+			}
+			if (m < 3) return f;
+		}
+		*cut = 1;
+		return f;                                       /* cur は影の中 */
+	}
+	return ff_poly_rel(n, y, ny);
+}
+
+/*
+点 x (法線 nx) からパッチ q への形態係数のうち、候補 c に隠れない部分。影がかからなければ
+*cut は 0 のままで、値は ff_point_poly と同じ演算 (ビット一致)。
+*/
+static double ff_point_visible(const ppfd_t *p, vec3_t x, vec3_t nx, const patch_t *q, const ocull_t *c, int *cut)
+{
+	const double eps = VIS_EPS * (p->Lx + p->Ly + p->Lz);
+	cone_t k[3 * MAXOCAND];
+	vec3_t y[12];
+	int    nk, m, i;
+
+	*cut = 0;
+	m = clip_halfspace(q->p, 4, x, nx, y, 12);
+	if (m < 3) return 0.0;
+	nk = shadow_cones(c, x, eps, k);
+	if (nk < 0) {
+		*cut = 1;
+		return 0.0;
+	}
+	for (i = 0; i < m; i++) y[i] = v_sub(y[i], x);
+	return visible_part(nx, y, m, k, nk, eps, cut);
+}
+
+/*
 可視率の推定 (vis_point_patch / vis_patch_patch) の組み立て :
 
   1. 両端 (点とパッチ、またはパッチとパッチ) の外接箱がどの遮蔽物とも
      重ならなければ、どの光線も当たりえないので厳密に 1。
-  2. 重なれば、常に細かい標本 (点 -> パッチは 4 x 4 = 16 本、
-     パッチ -> パッチは 4 x 4 x 4 x 4 = 256 本) で数える。
+  2. 重なれば、影を切り取った形態係数と切り取る前の比 (ff_point_visible)。
+     パッチどうしは受光側の求積点 (影がかかる対は 6 x 6 以上) の平均。
+  3. 当たりうる遮蔽物が MAXOCAND 個を超えるときだけ、光線の標本 (点 -> パッチは
+     4 x 4 = 16 本、パッチ -> パッチは 4 x 4 x 4 x 4 = 256 本) で数える
+     (*refined = 2。setup_ff が数をログに出す)。
+
+以下は 3 の標本についての経緯。
 
 以前は 2 x 2 の粗い標本が全一致ならそこで打ち切っていた。それだと影の
 境界が粗い標本のすき間を通ると見落とし、1 本でも判定が割れた瞬間に細かい
@@ -277,7 +500,7 @@ static void bbox_add(vec3_t *lo, vec3_t *hi, vec3_t a)
 パッチで同じ部分を 2 回引き、行和が最大 4% 足りなかった (床に置いた箱で収支
 -0.6%)。表側の標本が全部通れば厳密に 1。
 
-*refined は可視率が 0 と 1 の間 (部分的な影) になった対で 1 にする (診断)。
+*refined は可視率が 0 と 1 の間 (部分的な影) になった対で 1 (標本で数えたら 2) にする (診断)。
 n は q が鏡像パッチのときの展開指数 (実在のパッチなら NULL)。
 */
 double vis_point_patch(const ppfd_t *p, vec3_t x, vec3_t nx, const patch_t *q, const int *n, int *refined)
@@ -293,6 +516,15 @@ double vis_point_patch(const ppfd_t *p, vec3_t x, vec3_t nx, const patch_t *q, c
 	for (v = 0; v < 4; v++) e[v] = q->p[v];
 	nc = occ_cull(p, e, 5, n, &c);
 	if (nc == 0) return 1.0;
+	if (nc > 0) {
+		int cut = 0;
+		const double fv = ff_point_visible(p, x, nx, q, &c, &cut);
+		const double f = cut ? ff_point_poly(x, nx, q->p, 4) : 0.0;
+		if (!cut) return 1.0;
+		if ((fv <= 0.0) || (f <= 0.0)) return 0.0;
+		if (refined != NULL) *refined = 1;
+		return (fv < f) ? (fv / f) : 1.0;
+	}
 
 	for (jv = 0; jv < nsub; jv++) {
 		for (ju = 0; ju < nsub; ju++) {
@@ -308,7 +540,7 @@ double vis_point_patch(const ppfd_t *p, vec3_t x, vec3_t nx, const patch_t *q, c
 		}
 	}
 	if (nvis == nfr) return 1.0;
-	if ((nvis > 0) && (refined != NULL)) *refined = 1;
+	if ((nvis > 0) && (refined != NULL)) *refined = 2;
 	return wv / wt;
 }
 
@@ -328,6 +560,25 @@ double vis_patch_patch(const ppfd_t *p, const patch_t *qi, const patch_t *qj, co
 	}
 	nc = occ_cull(p, e, 8, n, &c);
 	if (nc == 0) return 1.0;
+	if (nc > 0) {
+		vec3_t xs[144];
+		double ws[144], fv = 0.0, f = 0.0;
+		const int nq = rect_quad(qi, pair_msub(qi, qj, 1), xs, ws);
+		int g, any = 0;
+		for (g = 0; g < nq; g++) {
+			int cut = 0;
+			double a;
+			if ((v_dot(qj->n, qj->n) > 0.0) && (v_dot(qj->n, v_sub(xs[g], qj->p[0])) <= 0.0)) continue;
+			a = ff_point_visible(p, xs[g], qi->n, qj, &c, &cut);
+			fv += ws[g] * a;
+			f += ws[g] * (cut ? ff_point_poly(xs[g], qi->n, qj->p, 4) : a);
+			any |= cut;
+		}
+		if (!any) return 1.0;
+		if ((fv <= 0.0) || (f <= 0.0)) return 0.0;
+		if (refined != NULL) *refined = 1;
+		return (fv < f) ? (fv / f) : 1.0;
+	}
 
 	for (iv = 0; iv < nsub; iv++) {
 		for (iu = 0; iu < nsub; iu++) {
@@ -348,7 +599,7 @@ double vis_patch_patch(const ppfd_t *p, const patch_t *qi, const patch_t *qj, co
 		}
 	}
 	if (nvis == nfr) return 1.0;
-	if ((nvis > 0) && (refined != NULL)) *refined = 1;
+	if ((nvis > 0) && (refined != NULL)) *refined = 2;
 	return wv / wt;
 }
 
@@ -566,7 +817,7 @@ void setup_ff(ppfd_t *p)
 {
 	const int n = p->npatch;
 	int    i;
-	int    npartial = 0;
+	int    npartial = 0, nsamp = 0;
 
 	p->ff = (double *)xcalloc((size_t)n * n, sizeof(double));
 	if (p->canopy.on) {
@@ -574,7 +825,7 @@ void setup_ff(ppfd_t *p)
 	}
 
 #ifdef _OPENMP
-#pragma omp parallel for schedule(dynamic) reduction(+:npartial)
+#pragma omp parallel for schedule(dynamic) reduction(+:npartial, nsamp)
 #endif
 	for (i = 0; i < n; i++) {
 		int    j;
@@ -596,7 +847,8 @@ void setup_ff(ppfd_t *p)
 			if (coplanar(qi, qj)) continue;         /* 同一平面 (遮蔽物と壁の接触等) */
 
 			vis = vis_patch_patch(p, qi, qj, NULL, &refined);
-			npartial += refined;
+			npartial += (refined > 0);
+			nsamp += (refined == 2);
 			if (vis <= 0.0) continue;
 
 			if (p->plen != NULL) {
@@ -608,6 +860,8 @@ void setup_ff(ppfd_t *p)
 			dist = v_norm(v_sub(qj->c, qi->c));
 			/* 近接パッチほど被積分関数が急峻なので分割を増やす */
 			msub = (dist < (0.75 * (si + sj))) ? 4 : ((dist < (2.0 * (si + sj))) ? 2 : 1);
+			/* 部分的に影になる対は、可視率と同じ求積点でそろえる (pair_msub) */
+			if (refined && (msub < 2)) msub = 2;
 			nq = rect_quad(qi, msub, xs, ws);
 
 			f = 0.0;
@@ -625,6 +879,10 @@ void setup_ff(ppfd_t *p)
 		}
 	}
 	p->ff_npartial = npartial;
+	if (nsamp > 0) {
+		plog(p, "form factor : %d patch pairs have more than %d occluders in between; their shadows are sampled with rays\n",
+			nsamp, MAXOCAND);
+	}
 
 	/*
 	診断 : 閉じた面の集合なら行和 = 1、相反則 A_i F_ij = A_j F_ji。
@@ -749,7 +1007,7 @@ void setup_ff(ppfd_t *p)
 							qm.n = nj;
 							qm.c = cj;
 							f *= vis_patch_patch(p, qi, &qm, tr[it].n, &refined);
-							npart_s += refined;
+							npart_s += (refined > 0);
 						}
 						if (p->nst > 0) {
 							const size_t k = ((size_t)it * n * n) + ((size_t)is * n) + j;
@@ -775,4 +1033,108 @@ void setup_ff(ppfd_t *p)
 		}
 		free(tr);
 	}
+}
+
+/*
+影の切り取りの自己検査 (oppfd --selftest) : 閉じた直方体の中のどの点から見ても、
+見える面 (壁 6 枚、箱の面、板の表裏) の形態係数の和は厳密に 1。遮蔽物を無作為に
+置き (重なってもよい)、切り取りすぎも切り残しもないことを確かめる。
+*/
+static double st_u(unsigned long long *s)
+{
+	*s = (*s * 6364136223846793005ULL) + 1442695040888963407ULL;
+	return (double)(*s >> 11) / 9007199254740992.0;
+}
+
+/* 1 枚の面 (法線 n の側から見える) の、点 x から見える分。遮蔽物の候補も作る */
+static double st_face(const ppfd_t *p, vec3_t x, vec3_t nx, vec3_t o, vec3_t eu, vec3_t ev, vec3_t n)
+{
+	patch_t q;
+	double  f;
+	memset(&q, 0, sizeof(q));
+	q.p[0] = o;
+	q.p[1] = v_add(o, eu);
+	q.p[2] = v_add(q.p[1], ev);
+	q.p[3] = v_add(o, ev);
+	q.n = n;
+	if (v_dot(n, v_sub(x, o)) <= 0.0) return 0.0;
+	f = ff_point_poly(x, nx, q.p, 4);
+	return (f > 0.0) ? (f * vis_point_patch(p, x, nx, &q, NULL, NULL)) : 0.0;
+}
+
+int vis_selftest(void)
+{
+	unsigned long long s = 20261228ULL;
+	ppfd_t *p = (ppfd_t *)xcalloc(1, sizeof(ppfd_t));
+	double  emax = 0.0;
+	int     cfg, t, i, f, npt = 0, bad;
+
+	p->Lx = 1.2;
+	p->Ly = 0.8;
+	p->Lz = 1.0;
+	p->occ = (occluder_t *)xcalloc(3, sizeof(occluder_t));
+	p->panel = (panel_t *)xcalloc(3, sizeof(panel_t));
+	for (cfg = 0; cfg < 60; cfg++) {
+		p->nocc = cfg % 4;
+		p->npanel = (cfg / 4) % 4;
+		for (i = 0; i < p->nocc; i++) {
+			occluder_t *o = &p->occ[i];
+			/* 重ならないように x 方向に並べる (2 個目は厚さ 0 の棚板) */
+			o->x0 = (0.4 * i) + (0.1 * st_u(&s));
+			o->x1 = o->x0 + 0.05 + (0.24 * st_u(&s));
+			o->y0 = 0.3 * st_u(&s);
+			o->y1 = o->y0 + 0.1 + (0.4 * st_u(&s));
+			o->z0 = 0.05 + (0.15 * st_u(&s));
+			o->z1 = o->z0 + ((i == 1) ? 0.0 : (0.05 + (0.2 * st_u(&s))));
+		}
+		for (i = 0; i < p->npanel; i++) {
+			/* 斜めの板は箱より上に、高さを分けて置く */
+			panel_t *q = &p->panel[i];
+			q->org = v_make(0.5 * st_u(&s), 0.3 * st_u(&s), 0.52 + (0.16 * i));
+			q->eu = v_make(0.1 + (0.5 * st_u(&s)), 0.0, 0.06 * (st_u(&s) - 0.5));
+			q->ev = v_make(0.0, 0.1 + (0.3 * st_u(&s)), 0.06 * (st_u(&s) - 0.5));
+		}
+		occ_bounds(p);
+		for (t = 0; t < 40; t++) {
+			const vec3_t x = v_make(p->Lx * st_u(&s), p->Ly * st_u(&s), p->Lz * st_u(&s));
+			const double ct = (2.0 * st_u(&s)) - 1.0, ph = 2.0 * PI * st_u(&s), st = sqrt(1.0 - (ct * ct));
+			const vec3_t nx = (t % 2) ? v_make(st * cos(ph), st * sin(ph), ct) : v_make(0.0, 0.0, (t % 4) ? 1.0 : -1.0);
+			double sum = 0.0;
+			int    inside = 0;
+			for (i = 0; i < p->nocc; i++) {
+				const occluder_t *o = &p->occ[i];
+				if ((x.x > o->x0) && (x.x < o->x1) && (x.y > o->y0) && (x.y < o->y1) && (x.z > o->z0) && (x.z < o->z1)) inside = 1;
+			}
+			if (inside) continue;
+			for (i = -1; i < p->nocc; i++) {
+				const vec3_t a = (i < 0) ? v_make(0.0, 0.0, 0.0) : v_make(p->occ[i].x0, p->occ[i].y0, p->occ[i].z0);
+				const vec3_t b = (i < 0) ? v_make(p->Lx, p->Ly, p->Lz) : v_make(p->occ[i].x1, p->occ[i].y1, p->occ[i].z1);
+				const double sg = (i < 0) ? -1.0 : 1.0;      /* 壁は内向き、箱は外向き */
+				const vec3_t d = v_sub(b, a);
+				for (f = 0; f < 6; f++) {
+					const int ax = f / 2;
+					const vec3_t eu = (ax == 0) ? v_make(0.0, d.y, 0.0) : v_make(d.x, 0.0, 0.0);
+					const vec3_t ev = (ax == 2) ? v_make(0.0, d.y, 0.0) : v_make(0.0, 0.0, d.z);
+					const vec3_t e = v_make((ax == 0) ? 1.0 : 0.0, (ax == 1) ? 1.0 : 0.0, (ax == 2) ? 1.0 : 0.0);
+					const vec3_t o = (f % 2) ? v_add(a, v_make(d.x * e.x, d.y * e.y, d.z * e.z)) : a;
+					if ((v_norm(eu) <= 0.0) || (v_norm(ev) <= 0.0)) continue;
+					sum += st_face(p, x, nx, o, eu, ev, v_scale(e, (f % 2) ? sg : -sg));
+				}
+			}
+			for (i = 0; i < p->npanel; i++) {
+				const panel_t *q = &p->panel[i];
+				const vec3_t N = v_cross(q->eu, q->ev);
+				sum += st_face(p, x, nx, q->org, q->eu, q->ev, N);
+				sum += st_face(p, x, nx, q->org, q->eu, q->ev, v_scale(N, -1.0));
+			}
+			npt++;
+			if (fabs(sum - 1.0) > emax) emax = fabs(sum - 1.0);
+		}
+	}
+	bad = (emax > 1e-6);
+	printf("shadow : visible faces sum to 1           %d points, max error %.2e -> %s\n", npt, emax, bad ? "NG" : "OK");
+	free(p->occ);
+	free(p->panel);
+	free(p);
+	return bad;
 }

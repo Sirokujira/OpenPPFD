@@ -306,6 +306,7 @@ typedef struct {
 	int       ninwarn;              /* 警告の数 (16 を超えた分は数だけ数える) */
 	int       nonconv;              /* 反復の上限で止まった (収束しなかった) 波長ビンの数 */
 	int       nsnap_moved, nsnap_ins; /* 接触線にそろえた格子線 (動かした / 挿入した本数) */
+	int       nsnap_skip;           /* 1 : 狭いすき間の線をそろえるとパッチが多すぎるので接触線だけにした */
 	int       nsnap_diag;           /* 格子の軸に平行でない接触線の数 (そろえられない) */
 	unsigned char *pcov;            /* [npatch] 1 : 向かい合う面と接して覆われたパッチ (光が届かない) */
 	int       npcov;
@@ -482,6 +483,7 @@ int     canopy_box_intervals(const ppfd_t *, double, double, double, double, dou
 void    canopy_trans(const ppfd_t *, double, double *);
 int     occ_blocked(const ppfd_t *, vec3_t, vec3_t);
 int     occ_any(const ppfd_t *);
+void    occ_bounds(ppfd_t *);
 int     occ_blocked_img(const ppfd_t *, vec3_t, vec3_t, const int *);
 /*
 光線の束に当たりうる遮蔽物の候補 (鏡像の座標は写し終えたもの)。
@@ -506,6 +508,7 @@ int     occ_hit(const ppfd_t *, const ocull_t *, vec3_t, vec3_t, const int *);
 /* formfactor.c */
 double  ff_point_poly(vec3_t, vec3_t, const vec3_t *, int);
 double  ff_patch_poly(const patch_t *, const vec3_t *, int, int, vec3_t, vec3_t);
+int     vis_selftest(void);
 double  vis_point_patch(const ppfd_t *, vec3_t, vec3_t, const patch_t *, const int *, int *);
 double  vis_patch_patch(const ppfd_t *, const patch_t *, const patch_t *, const int *, int *);
 int     canopy_pair_samples(const ppfd_t *, const patch_t *, const vec3_t *, vec3_t,
