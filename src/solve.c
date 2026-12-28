@@ -412,11 +412,37 @@ static double slab_face_ff(const ppfd_t *p, vec3_t x, vec3_t nz, int js, const s
 }
 
 /* 点 x の間接光 (群落の散乱光・壁と遮蔽物の反射光・その鏡像) を E へ足す */
+/*
+群落 (ベッド) の面にちょうど乗った点は、法線の向く側へわずかにずらして内外を決める。
+ずらさないと、床に置いた測定面や棚の裏の面から、すぐ前にある群落の散乱光が見えない。
+面に乗っていない点は動かさない (値はビット一致)。
+*/
+static vec3_t canopy_side_of(const ppfd_t *p, vec3_t x, vec3_t n)
+{
+	const double eps = 1e-9 * (p->Lx + p->Ly + p->Lz);
+	int j;
+
+	for (j = 0; j < p->nslab; j++) {
+		const cslab_t *c = &p->slab[j];
+		const int ix = (x.x >= c->x0 - eps) && (x.x <= c->x1 + eps);
+		const int iy = (x.y >= c->y0 - eps) && (x.y <= c->y1 + eps);
+		const int iz = (x.z >= c->zbot - eps) && (x.z <= c->ztop + eps);
+		if (!ix || !iy || !iz) continue;
+		if ((fabs(x.z - c->zbot) <= eps) || (fabs(x.z - c->ztop) <= eps)
+		 || (fabs(x.x - c->x0) <= eps) || (fabs(x.x - c->x1) <= eps)
+		 || (fabs(x.y - c->y0) <= eps) || (fabs(x.y - c->y1) <= eps)) {
+			return v_add(x, v_scale(n, 2.0 * eps));
+		}
+	}
+	return x;
+}
+
 static void gather_indirect(const ppfd_t *p, vec3_t x, vec3_t nz, const strans_t *str, int nstr,
                             const double *kext, double *E)
 {
 	const int n = p->npatch;
 	const int nl = p->nlam;
+	const vec3_t xc = (p->canopy.on && p->canopy.scatter) ? canopy_side_of(p, x, nz) : x;
 	int ip, il, i2;
 
 	if (p->canopy.on && p->canopy.scatter) {
@@ -429,24 +455,24 @@ static void gather_indirect(const ppfd_t *p, vec3_t x, vec3_t nz, const strans_t
 		for (js = 0; js < p->nslab; js++) {
 			const cslab_t *sl = &p->slab[js];
 			int istop = 0;
-			const double f = slab_face_ff(p, x, nz, js, str, nstr, &istop);
+			const double f = slab_face_ff(p, xc, nz, js, str, nstr, &istop);
 			if (f > 0.0) {
 				const double *bf = istop ? &p->cbtop[(size_t)js * nl] : &p->cbbot[(size_t)js * nl];
 				for (il = 0; il < nl; il++) E[il] += f * bf[il];
 			}
-			else if ((x.z < sl->ztop) && (x.z > sl->zbot)
-			      && (x.x >= sl->x0) && (x.x <= sl->x1) && (x.y >= sl->y0) && (x.y <= sl->y1)) {
+			else if ((xc.z < sl->ztop) && (xc.z > sl->zbot)
+			      && (xc.x >= sl->x0) && (xc.x <= sl->x1) && (xc.y >= sl->y0) && (xc.y <= sl->y1)) {
 				/* ベッドの内部 (通路にいる測定面は下の canopy_face_point で側面の光を受ける) */
 				if (inbed) continue;    /* 接するベッドの共有面に乗った点は 1 回だけ */
 				inbed = 1;
-				for (il = 0; il < nl; il++) E[il] += canopy_interior(p, js, il, x.z, nz.z);
+				for (il = 0; il < nl; il++) E[il] += canopy_interior(p, js, il, xc.z, nz.z);
 			}
 		}
 	}
 
 	/* 通路に面したベッドの側面から出る散乱光 */
 	for (i2 = 0; i2 < p->nsf; i2++) {
-		const double f = canopy_face_point(p, i2, x, nz, str, nstr);
+		const double f = canopy_face_point(p, i2, xc, nz, str, nstr);
 		if (f <= 0.0) continue;
 		for (il = 0; il < nl; il++) E[il] += f * p->csfm[((size_t)i2 * nl) + il];
 	}
@@ -991,10 +1017,10 @@ static void warn_leaf_uniform(ppfd_t *p, const strans_t *str, int nstr, const do
 {
 	enum {NG = 8};
 	const int split = (p->canopy.ndivx * p->canopy.ndivy) > 1;
-	double *E, *res;                        /* res[5 * j] : 平均、4 つの端の明るさ */
+	double *E, *res;                        /* res[6 * j] : 平均、4 つの端の明るさ、下・横からの直接光か */
 	char   adv[64];
-	int j, it, sees = 0;
-	double worst = 1.0, skew = 1.0;
+	int j, it, sees = 0, side = 0;
+	double worst = 1.0, skew = 1.0, chg = 0.0;
 
 	if (!p->canopy.on || !p->canopy.scatter) return;
 	if (!leafdiv_allowed(p)) sprintf(adv, "use montecarlo");
@@ -1006,7 +1032,7 @@ static void warn_leaf_uniform(ppfd_t *p, const strans_t *str, int nstr, const do
 		sprintf(adv, "use leafdiv = %d %d, or montecarlo", nx, ny);
 	}
 	E = (double *)xmalloc((size_t)p->nlam * sizeof(double));
-	res = (double *)xcalloc((size_t)p->nslab * 5, sizeof(double));
+	res = (double *)xcalloc((size_t)p->nslab * 6, sizeof(double));
 	for (j = 0; j < p->nslab; j++) {
 		const cslab_t *c = &p->slab[j];
 		double v[NG * NG], edge[4] = {0.0, 0.0, 0.0, 0.0}, sum = 0.0;
@@ -1048,19 +1074,16 @@ static void warn_leaf_uniform(ppfd_t *p, const strans_t *str, int nstr, const do
 			edge[2] += v[k] / NG;
 			edge[3] += v[((NG - 1) * NG) + k] / NG;
 		}
-		res[5 * j] = sum;
-		for (k = 0; k < 4; k++) res[(5 * j) + 1 + k] = edge[k];
+		res[6 * j] = sum;
+		for (k = 0; k < 4; k++) res[(6 * j) + 1 + k] = edge[k];
+		res[(6 * j) + 5] = (six && !refl) ? 1.0 : 0.0;
 		for (k = 0; (k < 4) && !split; k++) {
 			const double r = edge[k] / sum;
 			if (fabs(r - 1.0) > fabs(worst - 1.0)) worst = r;
 		}
-		for (k = 0; k < 4; k += 2) {
-			/*
-			片寄り : 平均との比が小さくても、暗い側の端からは平均の明るさで出る。
-			その向きに分けてあれば、区画の間のやりとりが片寄りを運ぶので見ない。
-			*/
+		for (k = 0; (k < 4) && !split; k += 2) {
+			/* 片寄り : 平均との比が小さくても、暗い側の端からは平均の明るさで出る */
 			const double hi = fmax(edge[k], edge[k + 1]), lo = fmin(edge[k], edge[k + 1]);
-			if (((k == 0) ? p->canopy.ndivx : p->canopy.ndivy) > 1) continue;
 			if (hi > skew * lo) skew = (lo > 0.0) ? (hi / lo) : 1e9;
 		}
 		for (it = 0; it < p->ntarget; it++) {
@@ -1080,17 +1103,45 @@ static void warn_leaf_uniform(ppfd_t *p, const strans_t *str, int nstr, const do
 	*/
 	for (j = 0; split && (j < p->nslab); j++) {
 		const cslab_t *c = &p->slab[j];
-		double avg = 0.0;
-		int i, k;
-		for (i = 0; i < c->gn; i++) avg += res[5 * (j + i)] / c->gn;
+		double avg = 0.0, ge[4] = {0.0, 0.0, 0.0, 0.0};      /* 割る前の群落の平均と、4 つの端 */
+		int i, k, ng[4] = {0, 0, 0, 0}, six = 0;
+		for (i = 0; i < c->gn; i++) avg += res[6 * (j + i)] / c->gn;
 		if (avg <= 0.0) continue;
 		for (i = 0; i < c->gn; i++) {
+			const cslab_t *b = &p->slab[j + i];
+			const double  *q = &res[6 * (j + i)];
+			const int on[4] = {b->x0 <= c->gx0, b->x1 >= c->gx1, b->y0 <= c->gy0, b->y1 >= c->gy1};
+			if (q[5] > 0.0) six = 1;
 			for (k = 0; k < 4; k++) {
-				const double r = 1.0 + ((res[(5 * (j + i)) + 1 + k] - res[5 * (j + i)]) / avg
-				                 / ((k < 2) ? p->canopy.ndivx : p->canopy.ndivy));
-				if (fabs(r - 1.0) > fabs(worst - 1.0)) worst = r;
+				const double r = 1.0 + ((q[1 + k] - q[0]) / avg / ((k < 2) ? p->canopy.ndivx : p->canopy.ndivy));
+				if (fabs(r - 1.0) > fabs(worst - 1.0)) {
+					worst = r;
+					chg = 100.0 * fabs(q[1 + k] - q[0]) / avg;
+				}
+				if (on[k]) { ge[k] += q[1 + k]; ng[k]++; }
 			}
 		}
+		for (k = 0; k < 4; k++) {
+			if (ng[k] > 0) ge[k] /= ng[k];
+			/* 下・横からの光は近くの葉で急に減る。細かく割っても 10% 残る */
+			if (six && ((ge[k] < 0.7 * avg) || (ge[k] > 1.4 * avg))) side = 1;
+		}
+		for (k = 0; k < 4; k += 2) {
+			/* 4 つ以上に分けてあれば、区画の間のやりとりが片寄りを運ぶ。2 つや 3 つでは足りない */
+			const double hi = fmax(ge[k], ge[k + 1]), lo = fmin(ge[k], ge[k + 1]);
+			if (((k == 0) ? p->canopy.ndivx : p->canopy.ndivy) >= 4) continue;
+			if (hi > skew * lo) skew = (lo > 0.0) ? (hi / lo) : 1e9;
+		}
+	}
+	if (side) {
+		free(res);
+		plog(p, "* WARNING : leafscatter : the canopy is lit unevenly from below or from the side; leafdiv is not "
+			"enough for that (use montecarlo)\n");
+		if (sees) {
+			fprintf(stderr, "*** warning : leafscatter : the canopy is lit unevenly from below or from the side; PPFD and R:FR "
+				"in and around it may be off by 10 %% or more (use montecarlo)\n");
+		}
+		return;
 	}
 	free(res);
 	if ((worst >= 0.7) && (worst <= 1.4)) {
@@ -1103,13 +1154,46 @@ static void warn_leaf_uniform(ppfd_t *p, const strans_t *str, int nstr, const do
 		}
 		return;
 	}
+	if (split) {
+		plog(p, "* WARNING : leafscatter : the direct light at the edge of a division differs from its mean by %.0f %% of the canopy "
+			"average, but the scattered light is treated as uniform there (%s)\n", chg, adv);
+		if (sees) {
+			fprintf(stderr, "*** warning : leafscatter : the canopy is lit unevenly (the edge of one division differs from its mean by "
+				"%.0f %% of the canopy average); R:FR inside and below it and the light it returns may be off by 10 %% or more (%s)\n",
+				chg, adv);
+		}
+		return;
+	}
 	plog(p, "* WARNING : leafscatter : the direct light at a canopy edge is %.2f x the canopy average, but the "
-		"scattered light is treated as uniform across %s (%s)\n",
-		worst, split ? "each division" : "the canopy", adv);
+		"scattered light is treated as uniform across the canopy (%s)\n", worst, adv);
 	if (sees) {
 		fprintf(stderr, "*** warning : leafscatter : the canopy is lit unevenly (edge / average = %.2f); "
 			"R:FR inside and below it and the light it returns may be off by 10 %% or more (%s)\n", worst, adv);
 	}
+}
+
+/*
+棚・トレイの陰 (side = -1 なら下、+1 なら上) に、点の半分以上が入る測定面があるか。
+面から離れると横から光が回るので、棚の短い辺の半分より近いものだけを見る。
+群落を覆う割合が小さくても、陰の中では葉の光のずれがそのまま出る。
+*/
+static int tray_shades(const ppfd_t *p, double x0, double x1, double y0, double y1, double z, int side)
+{
+	const double gap = 0.5 * fmin(x1 - x0, y1 - y0);
+	int it, k;
+
+	for (it = 0; it < p->ntarget; it++) {
+		const target_t *t = &p->target[it];
+		int in = 0;
+		for (k = 0; k < 25; k++) {
+			const double a = ((k % 5) + 0.5) / 5, b = ((k / 5) + 0.5) / 5;
+			const vec3_t x = v_add(t->org, v_add(v_scale(t->eu, a), v_scale(t->ev, b)));
+			const double d = side * (x.z - z);
+			if ((x.x > x0) && (x.x < x1) && (x.y > y0) && (x.y < y1) && (d >= 0.0) && (d < gap)) in++;
+		}
+		if (in >= 13) return 1;
+	}
+	return 0;
 }
 
 /*
@@ -1131,7 +1215,8 @@ static void warn_leaf_shape(ppfd_t *p)
 			const cslab_t *c = &p->slab[j];
 			if ((c->lai <= 0.0) || (c->k0 <= 0.0)) continue;
 			for (k = 0; k < 25; k++) {
-				const vec3_t x = v_add(t->org, v_add(v_scale(t->eu, ((k % 5) + 0.5) / 5), v_scale(t->ev, ((k / 5) + 0.5) / 5)));
+				const vec3_t x = canopy_side_of(p, v_add(t->org, v_add(v_scale(t->eu, ((k % 5) + 0.5) / 5),
+				                                                       v_scale(t->ev, ((k / 5) + 0.5) / 5))), t->n);
 				if ((x.x > c->x0) && (x.x < c->x1) && (x.y > c->y0) && (x.y < c->y1) && (x.z > c->zbot) && (x.z < c->ztop)) in = 1;
 			}
 		}
@@ -1150,7 +1235,7 @@ static void warn_leaf_shape(ppfd_t *p)
 		const char  *adv = (!leafdiv_allowed(p) || ((p->canopy.ndivx >= 4) && (p->canopy.ndivy >= 4))) ? "use montecarlo"
 		                 : "leafdiv = 4 4 reduces it; use montecarlo";
 		double cov[2] = {0.0, 0.0};
-		int    s;
+		int    s, shade[2] = {0, 0};
 		if ((c->lai <= 0.0) || (c->k0 <= 0.0) || (c->gn < 1)) continue;
 		for (io = 0; io < p->nocc + p->npanel; io++) {
 			double x0, x1, y0, y1, z0, z1, a;
@@ -1170,11 +1255,17 @@ static void warn_leaf_shape(ppfd_t *p)
 			}
 			a = fmax(0.0, fmin(x1, gx1) - fmax(x0, gx0)) * fmax(0.0, fmin(y1, gy1) - fmax(y0, gy0));
 			/* 群落の厚さより狭いすき間 */
-			if ((z1 <= c->zbot) && (c->zbot - z1 < c->ztop - c->zbot)) cov[0] += a;
-			if ((z0 >= c->ztop) && (z0 - c->ztop < c->ztop - c->zbot)) cov[1] += a;
+			if ((z1 <= c->zbot) && (c->zbot - z1 < c->ztop - c->zbot)) {
+				cov[0] += a;
+				if ((a > 0.0) && tray_shades(p, x0, x1, y0, y1, z0, -1)) shade[0] = 1;
+			}
+			if ((z0 >= c->ztop) && (z0 - c->ztop < c->ztop - c->zbot)) {
+				cov[1] += a;
+				if ((a > 0.0) && tray_shades(p, x0, x1, y0, y1, z1, 1)) shade[1] = 1;
+			}
 		}
 		for (s = 0; s < 2; s++) {
-			if ((cov[s] < 0.2 * area) || (cov[s] > 0.98 * area)) continue;
+			if (((cov[s] < 0.2 * area) && !shade[s]) || (cov[s] > 0.98 * area)) continue;
 			plog(p, "* WARNING : leafscatter : a shelf or tray close %s the canopy covers %.0f %% of it; light %s it may be "
 				"too high by 10 %% or more (%s)\n",
 				(s == 0) ? "below" : "above", 100.0 * cov[s] / area, (s == 0) ? "under" : "over", adv);
@@ -1291,8 +1382,6 @@ Ecut [nlam] に波長ごとの放射束 [W] を返す。
 */
 static void spec_cut_flux(const ppfd_t *p, double *Ecut)
 {
-	static const double gx[3] = {0.5 * (1.0 - 0.7745966692414834), 0.5, 0.5 * (1.0 + 0.7745966692414834)};
-	static const double gw[3] = {0.5 * 0.5555555555555556, 0.5 * 0.8888888888888888, 0.5 * 0.5555555555555556};
 	const int nl = p->nlam, n = p->npatch;
 	strans_t *tr;
 	ppfd_t   *q;                    /* 最後の段の鏡像だけを光源に持つ写し */
@@ -1319,19 +1408,12 @@ static void spec_cut_flux(const ppfd_t *p, double *Ecut)
 	for (i = 0; i < n; i++) {
 		const patch_t *pi = &p->patch[i];
 		const double w = pi->area * p->mat[pi->imat].rhos;
-		const vec3_t eu = v_sub(pi->p[1], pi->p[0]), ev = v_sub(pi->p[3], pi->p[0]);
 		double *a = &part[(size_t)i * nl], *E;
-		int k, m, t, j;
+		int m, t, j;
 		if ((w <= 0.0) || p->pcov[i]) continue;
-		E = (double *)xmalloc((size_t)nl * sizeof(double));
-		for (k = 0; k < 36; k++) {
-			/* 2 x 2 の小矩形それぞれに 3 x 3 点の Gauss 求積 */
-			const int gu = k % 3, gv = (k / 3) % 3, su = (k / 9) % 2, sv = k / 18;
-			const vec3_t x = v_add(pi->p[0], v_add(v_scale(eu, 0.5 * (su + gx[gu])), v_scale(ev, 0.5 * (sv + gx[gv]))));
-			memset(E, 0, (size_t)nl * sizeof(double));
-			direct_point(q, x, pi->n, E);
-			for (m = 0; m < nl; m++) a[m] += w * 0.25 * gw[gu] * gw[gv] * E[m];
-		}
+		E = (double *)xcalloc((size_t)nl, sizeof(double));
+		direct_average(q, pi, E);
+		for (m = 0; m < nl; m++) a[m] += w * E[m];
 		free(E);
 		/* t = -1 は折り返さない経路 (specbounce = 0 のときの最後の段) */
 		for (t = -1; t < p->nst; t++) {
@@ -1463,10 +1545,21 @@ static int lamp_reaches(const ppfd_t *p, const emitter_t *e, vec3_t sp, vec3_t o
 	const double lu = d / v_norm(eu), lv = d / v_norm(ev);
 	int k;
 
-	for (k = 0; k < 9; k++) {
-		const double a = fmin(fmax(u + (((k % 3) - 1.013) * lu), 0.0013), 0.9987);
-		const double b = fmin(fmax(v + (((k / 3) - 0.987) * lv), 0.0013), 0.9987);
-		const vec3_t x = v_add(org, v_add(v_scale(eu, a), v_scale(ev, b)));
+	for (k = 0; k < 10; k++) {
+		double a = fmin(fmax(u + (((k % 3) - 1.013) * lu), 0.0013), 0.9987);
+		double b = fmin(fmax(v + (((k / 3) - 0.987) * lv), 0.0013), 0.9987);
+		vec3_t x;
+		if (k == 9) {
+			/* 配光の軸が面に当たる点 (傾けた細い配光は 9 点の間を抜ける) */
+			const vec3_t n = v_cross(eu, ev);
+			const double q = v_dot(n, e->dir), s = (q != 0.0) ? (v_dot(n, v_sub(org, sp)) / q) : -1.0;
+			vec3_t h;
+			if (s <= 0.0) continue;
+			h = v_sub(v_add(sp, v_scale(e->dir, s)), org);
+			a = fmin(fmax(v_dot(h, eu) / v_dot(eu, eu), 0.0013), 0.9987);
+			b = fmin(fmax(v_dot(h, ev) / v_dot(ev, ev), 0.0013), 0.9987);
+		}
+		x = v_add(org, v_add(v_scale(eu, a), v_scale(ev, b)));
 		if (emit_intensity(p, e, v_unit(v_sub(x, sp))) < 1e-3) continue;   /* 等方の 1% 未満 */
 		if (!occ_blocked_img(p, x, sp, e->img)) return 1;
 	}
@@ -1617,8 +1710,8 @@ void solve(ppfd_t *p)
 				p->canopy.on ? " / canopy heights" : "", p->nsnap_moved, p->nsnap_ins);
 		}
 		if (p->nsnap_skip) {
-			plog(p, "  warning : the patch grid is not aligned to objects next to narrow gaps (more than %d patches); "
-				"light under them may be too high (reduce patchdiv, or use montecarlo)\n", MAXPATCH);
+			plog(p, "  warning : the patch grid is not refined next to narrow gaps and canopies (more than %d patches); "
+				"light near them may be off (reduce patchdiv, or use montecarlo)\n", MAXPATCH);
 		}
 		if (p->nsnap_diag > 0) {
 			/* 斜めの接触線はそろえられない : パッチがまたぐので、そこを通して光が漏れうる */

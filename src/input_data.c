@@ -1054,6 +1054,7 @@ static double emit_frac_back(const ppfd_t *p, const emitter_t *e, vec3_t ns)
 static int check_emitter_surfaces(const ppfd_t *p)
 {
 	const double tol = 1e-9 * (p->Lx + p->Ly + p->Lz);
+	const double ctol = 1e-5 * (p->Lx + p->Ly + p->Lz);   /* 角の座標は計算に使わない。6 桁で書いた位置を許す */
 	const double L[3] = {p->Lx, p->Ly, p->Lz};
 	static const char *wname[6] = {"xmin", "xmax", "ymin", "ymax", "floor", "ceiling"};
 	int ie, iu, iv, a, io;
@@ -1064,8 +1065,8 @@ static int check_emitter_surfaces(const ppfd_t *p)
 		for (iu = 0; (iu < 4) && (e->nu * e->nv > 1); iu++) {
 			const vec3_t q = v_add(e->pos, v_add(v_scale(e->ax, ((iu % 2) ? 0.5 : -0.5) * e->wsize),
 			                                     v_scale(e->ay, ((iu / 2) ? 0.5 : -0.5) * e->hsize)));
-			if ((q.x < -tol) || (q.y < -tol) || (q.z < -tol)
-			 || (q.x > p->Lx + tol) || (q.y > p->Ly + tol) || (q.z > p->Lz + tol)) {
+			if ((q.x < -ctol) || (q.y < -ctol) || (q.z < -ctol)
+			 || (q.x > p->Lx + ctol) || (q.y > p->Ly + ctol) || (q.z > p->Lz + ctol)) {
 				fprintf(stderr, "*** light source %d : its corner (%g, %g, %g) is outside the chamber "
 					"(size <w> <h> : w runs along (%.3g, %.3g, %.3g))\n", ie + 1, q.x, q.y, q.z, e->ax.x + 0.0, e->ax.y + 0.0, e->ax.z + 0.0);
 				return 1;
@@ -2023,9 +2024,9 @@ int input_data(FILE *fp, ppfd_t *p)
 			/* 上限は変換の数で決める (spec_fit_order が下げたらログに出す) */
 			p->specbounce = numi(p, token[2]);
 			if (p->specbounce < 0) input_bad(p, "negative specbounce", token[2]);
-			if (p->specbounce > 64) {
-				fprintf(stderr, "*** warning : specbounce %d -> 64\n", p->specbounce);
-				p->specbounce = 64;
+			if (p->specbounce > MAXBOUNCE) {
+				fprintf(stderr, "*** warning : specbounce %d -> %d\n", p->specbounce, MAXBOUNCE);
+				p->specbounce = MAXBOUNCE;
 			}
 		}
 		else if (!strcmp(token[0], "targetsub")) {

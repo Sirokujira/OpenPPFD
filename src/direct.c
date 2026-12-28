@@ -136,6 +136,12 @@ void spec_fit_order(ppfd_t *p)
 }
 
 /* 鏡面の壁があるか (specbounce = 0 でも、鏡面に届いた光は壁に吸収されずに消える) */
+/* これ以上 specbounce を増やせない (変換の数か入力の上限に届いている) か */
+int spec_at_cap(const ppfd_t *p)
+{
+	return (p->specbounce >= MAXBOUNCE) || (enum_transforms(p, NULL, 0, p->specbounce + 2) > MAXSPECT);
+}
+
 int has_mirror(const ppfd_t *p)
 {
 	int f;
@@ -542,6 +548,34 @@ static void patch_quadrature(const ppfd_t *p, const patch_t *q, int msub, double
 			}
 		}
 	}
+}
+
+/*
+p->emit の光源からパッチ q へ届く直接光のパッチ平均 (E へ足す)。direct_patch と同じく、
+近い光源のまわりは再帰的に割り、影や配光の縁がまたげば細かく求積し直す。
+散乱なしの群落だけ (層への預け入れはしない)。
+*/
+void direct_average(const ppfd_t *p, const patch_t *q, double *E)
+{
+	const double l1 = v_norm(v_sub(q->p[1], q->p[0])), l2 = v_norm(v_sub(q->p[3], q->p[0]));
+	const int msub = 2, near = (cell_dist(p, q, 0.0, 0.0, 1.0) < 2.0 * fmax(l1, l2) / msub);
+	double *tmp = (double *)xcalloc((size_t)p->nlam, sizeof(double));
+	double *sum = (double *)xcalloc((size_t)p->nlam, sizeof(double));
+	unsigned char *vflag = (unsigned char *)xcalloc((size_t)p->nemit + 1, 1);
+	int ie, i, mdep = 0, edge = 0;
+
+	patch_quadrature(p, q, msub, sum, NULL, tmp, NULL, NULL, vflag, near, &mdep, NULL, 1);
+	for (ie = 0; ie < p->nemit; ie++) {
+		if (vflag[ie] == 3) edge = 1;
+	}
+	if (edge) {
+		for (i = 0; i < p->nlam; i++) sum[i] = 0.0;
+		patch_quadrature(p, q, 8 * msub, sum, NULL, tmp, NULL, NULL, NULL, near, &mdep, NULL, 1);
+	}
+	for (i = 0; i < p->nlam; i++) E[i] += sum[i];
+	free(vflag);
+	free(sum);
+	free(tmp);
 }
 
 void direct_patch(ppfd_t *p)

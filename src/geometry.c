@@ -296,12 +296,16 @@ static void face_contacts(const ppfd_t *p, int owner, vec3_t org, vec3_t ue, vec
 候補に、群落の上面・下面と、その間を光学厚さ CANOPY_CUTTAU 以下に割る線を足す。
 群落の中では光が深さとともに指数的に減るので、上面をまたぐパッチは上の明るい
 部分の光を群落の中まで配ってしまう (白い壁・LAI 4.7 の既定の 6 x 6 分割で、
-群落の下が +10%、群落の上へ返る光が -14%)。c は [0, 1] の候補、戻り値は個数。
+群落の下が +10%、群落の上へ返る光が -14%)。すぐ外側も、暗い群落のとなりで明るさが
+急に変わるので、面からパッチ (分割数 nd) の高さの 1/4 の所に 1 本足す。fine = 0 は、
+パッチの数が上限を超えるときの粗い分け方 (光学厚さ 1 ごと、外側の線なし)。
+c は [0, 1] の候補、戻り値は個数。
 */
-static int canopy_cuts(const ppfd_t *p, vec3_t org, vec3_t e, vec3_t o, double *c, int nc)
+static int canopy_cuts(const ppfd_t *p, vec3_t org, vec3_t e, vec3_t o, int nd, int fine, double *c, int nc)
 {
 	const double tol = 1e-9 * (p->Lx + p->Ly + p->Lz);
 	const int ax = (fabs(o.x) > fabs(o.y)) ? 0 : 1;       /* 面内の水平な軸 */
+	const double dtau = fine ? CANOPY_CUTTAU : 1.0;
 	int js, i, k;
 
 	if (!p->canopy.on || (fabs(e.z) <= tol) || (fabs(e.x) + fabs(e.y) > tol) || (fabs(o.z) > tol)) return nc;
@@ -315,12 +319,21 @@ static int canopy_cuts(const ppfd_t *p, vec3_t org, vec3_t e, vec3_t o, double *
 		int n;
 		if ((fabs(w - s0) > tol) && (fabs(w - s1) > tol)) continue;
 		if ((((b0 > b1) ? b0 : b1) <= t0 + tol) || (((b0 < b1) ? b0 : b1) >= t1 - tol)) continue;
-		n = (tau >= CANOPY_CUTTAU * CANOPY_CUTMAX) ? CANOPY_CUTMAX : (int)ceil((tau / CANOPY_CUTTAU) - 1e-9);
+		n = (tau >= dtau * CANOPY_CUTMAX) ? CANOPY_CUTMAX : (int)ceil((tau / dtau) - 1e-9);
 		if (n < 1) n = 1;
-		for (k = 0; k <= n; k++) {
-			const double z = (k == n) ? sl->ztop : (sl->zbot + (((sl->ztop - sl->zbot) * k) / n));
+		for (k = 0; k <= n + (fine ? 2 : 0); k++) {
+			/* k = n + 1, n + 2 は上面のすぐ上と下面のすぐ下 */
+			const double z = (k == n) ? sl->ztop : ((k == n + 1) ? (sl->ztop + (0.25 * fabs(e.z) / nd))
+			               : ((k == n + 2) ? (sl->zbot - (0.25 * fabs(e.z) / nd))
+			               : (sl->zbot + (((sl->ztop - sl->zbot) * k) / n))));
 			const double u = (z - org.z) / e.z;
 			int on = 0;
+			if (k > n) {
+				/* 接して重なる群落の中には足さない (割った群落 = 1 枚) */
+				for (i = 0; i < p->nslab; i++) {
+					if ((z >= p->slab[i].zbot - tol) && (z <= p->slab[i].ztop + tol)) on = 1;
+				}
+			}
 			if ((u <= 1e-9) || (u >= 1.0 - 1e-9)) continue;
 			for (i = 0; i < nc; i++) {
 				if (fabs(c[i] - u) <= 1e-9) on = 1;
@@ -499,7 +512,7 @@ void setup_patch(ppfd_t *p)
 	vec3_t org[6], ue[6], ve[6], nrm[6];
 	int    f, k, io, g, nface, cap, near;
 	double n;                               /* パッチの数 (int で掛けると桁あふれする) */
-	const int ncl = (4 * (p->nocc + p->npanel)) + 1 + (p->canopy.on ? (p->nslab * (CANOPY_CUTMAX + 1)) : 0);
+	const int ncl = (4 * (p->nocc + p->npanel)) + 1 + (p->canopy.on ? (p->nslab * (CANOPY_CUTMAX + 3)) : 0);
 	double *cuts, *cl;
 	int    *nfu, *nfv;
 	double *pcut, *pcl;         /* 斜めの板の分割点 */
@@ -577,7 +590,7 @@ void setup_patch(ppfd_t *p)
 	pcl = (double *)xmalloc((size_t)(2 * npcl) * sizeof(double));
 	npu = (int *)xcalloc((size_t)p->npanel + 1, sizeof(int));
 	npv = (int *)xcalloc((size_t)p->npanel + 1, sizeof(int));
-	/* 狭いすき間の線は、足してパッチの数が上限を超えるなら使わない (接触線だけにする) */
+	/* 狭いすき間の線と群落のまわりの細かい線は、足してパッチの数が上限を超えるなら使わない */
 	p->nsnap_skip = 0;
 	for (near = 1; near >= 0; near--) {
 		n = 0;
@@ -606,8 +619,8 @@ void setup_patch(ppfd_t *p)
 			}
 			face_contacts(p, owner, fo, fu, fv, clu, &ncu, clv, &ncv, &p->nsnap_diag);
 			if (near) face_near(p, owner, fo, fu, fv, clu, &ncu, clv, &ncv, du, dv);
-			ncu = canopy_cuts(p, fo, fu, fv, clu, ncu);
-			ncv = canopy_cuts(p, fo, fv, fu, clv, ncv);
+			ncu = canopy_cuts(p, fo, fu, fv, du, near, clu, ncu);
+			ncv = canopy_cuts(p, fo, fv, fu, dv, near, clv, ncv);
 			nfu[g] = snap_cuts(cu, du, clu, ncu, tol, &p->nsnap_moved, &p->nsnap_ins);
 			nfv[g] = snap_cuts(cv, dv, clv, ncv, tol, &p->nsnap_moved, &p->nsnap_ins);
 			n += (double)nfu[g] * nfv[g];

@@ -2787,6 +2787,156 @@ for f in be2 be3; do
 	refused "leafdiv is an input error there: $f" 'or leafdiv)' ${f}d.ppfd
 done
 
+echo "== (bf) planes on a canopy face, light above a canopy, warnings that were lost =="
+# 群落の面にちょうど乗った測定面 = 1 mm 離した測定面 (以前は散乱光が見えず R:FR が 2 倍)
+cat > "$WORK/bf.inc" <<EOT
+OpenPPFD 1 0
+wavelength = 650 740 10
+patchdiv = 4 4
+material = w gray 0.8
+material = k gray 0
+material = d gray 0.1
+material = leaf table 650:0.05:0.03 680:0.05:0.03 700:0.2:0.18 730:0.45:0.40 780:0.48:0.45
+spectrum = q sum 660 20 1 730 20 1
+EOT
+{ cat "$WORK/bf.inc"; cat <<EOT
+chamber = 1 0.8 0.6
+wall = all w
+led = 0.5 0.4 0.5 5 q
+canopy = 0.3 0 2 0.5 leaf
+leafscatter = on
+target = z0 0 6 5
+target = z1 0.001 6 5
+sensor = t0 0 0 0.3 0 0.8 0.3 1 0 0.3 6 5
+sensor = t1 0 0 0.299 0 0.8 0.299 1 0 0.299 6 5
+end
+EOT
+} > "$WORK/bf1.ppfd"
+run bf1.ppfd
+chk "floor under a canopy: PPFD"     "$(sumrow z0 5)"  "$(sumrow z1 5)"  1e-2
+chk "floor under a canopy: R:FR"     "$(sumrow z0 15)" "$(sumrow z1 15)" 1e-2
+chk "downward plane on the top: PPFD" "$(sumrow t0 5)"  "$(sumrow t1 5)"  1e-2
+{ cat "$WORK/bf.inc"; cat <<EOT
+chamber = 1.2 0.8 0.8
+wall = all w
+led = 0.6 0.4 0.7 5 q
+canopy = 0.4 0.15 4 0.5 leaf 0.2 0.6 0.1 0.7
+leafscatter = on
+sensor = o0 0.6 0.1 0.15  0.6 0.7 0.15 0.6 0.1 0.4 6 5
+sensor = o1 0.601 0.1 0.15  0.601 0.7 0.15 0.601 0.1 0.4 6 5
+end
+EOT
+} > "$WORK/bf2.ppfd"
+run bf2.ppfd
+chk "sensor on a bed side: PPFD" "$(sumrow o0 5)"  "$(sumrow o1 5)"  1e-2
+chk "sensor on a bed side: R:FR" "$(sumrow o0 15)" "$(sumrow o1 15)" 1e-2
+
+# 白い壁の部屋の、群落のすぐ上の下向きの面 (以前は -7.6%)
+{ cat "$WORK/bf.inc"; cat <<EOT
+patchdiv = 6 6
+targetsub = 4
+patchsub = 2
+chamber = 0.75 1.15 1.3
+wall = all w
+canopy = 0.3 0 1.9 0.5 k
+led = 0.375 0.575 0.95 1 q
+sensor = dn 0 0 0.31 0 1.15 0.31 0.75 0 0.31 8 8
+end
+EOT
+} | sed '3d' > "$WORK/bf3.ppfd"
+sed 's/^end/montecarlo = 3000000 7\nend/' "$WORK/bf3.ppfd" > "$WORK/bf3m.ppfd"
+run bf3m.ppfd
+v=$(sumval 5)
+run bf3.ppfd
+chk "downward plane above a canopy == MC" "$(sumval 5)" "$v" 3e-2
+
+# 鏡のすぐ近くの灯具 : 葉がほとんど無い群落は何も吸収しない (以前は 10 W のうち 3.8 W)
+{ cat "$WORK/bf.inc"; cat <<EOT
+material = m gray 0.1 specular 0.9
+chamber = 1 0.7 0.8
+wall = all k
+wall = xmin m
+led = 0.001 0.375 0.645 10 q iso
+canopy = 0.4 0.2 1e-9 0.5 k
+specbounce = 0
+target = t 0.1 4 4
+end
+EOT
+} > "$WORK/bf4.ppfd"
+run bf4.ppfd
+chkabs "empty canopy absorbs nothing [W]" "$(logval 'absorbed by canopy')" 0.05
+
+# 棚で仕切った段の R:FR : 上の段の白い灯具が、下の段の数え違いを隠さない
+{ cat "$WORK/bf.inc"; cat <<EOT
+wavelength = 400 780 5
+chamber = 1 0.6 1
+wall = all d
+occluder = shelf 0 1 0 0.6 0.5 0.5 d
+spectrum = white table 380:0.1 420:1 780:1
+spectrum = r mono 660
+spectrum = f mono 733
+led = 0.5 0.3 0.95 100 white
+led = 0.4 0.3 0.45 5 r
+led = 0.6 0.3 0.45 0.25 f
+target = up 0.6 6 6
+target = low 0.1 6 6
+end
+EOT
+} | sed '2d' > "$WORK/bf5.ppfd"
+warned "R:FR of one tier: warned"         bf5.ppfd 'target "low" : R:FR is not resolved' 1
+warned "R:FR of the white tier: silent"   bf5.ppfd 'target "up" : R:FR is not resolved' 0
+# 傾けた細い配光の面光源
+{ cat "$WORK/bf.inc"; cat <<EOT
+chamber = 2 1 1
+wall = all k
+target = t 0.5 100 50
+led = 0.5 0.5 0.6 10 q beam 160 size 0.9 0.02 4 1 dir 0.37461 0 -0.92718
+end
+EOT
+} > "$WORK/bf6.ppfd"
+warned "coarse tilted narrow lamp: warned" bf6.ppfd 'split too coarsely' 1
+# 群落のむら : 2 x 2 では足りない / 下からの光は montecarlo / 棚が小さくても陰の測定面
+{ cat "$WORK/bf.inc"; cat <<EOT
+chamber = 1.6 1 1.2
+wall = all d
+canopy = 0.5 0.2 3 0.5 leaf
+leafscatter = on
+leafdiv = 2 2
+target = bel 0.12 4 4
+led = 0.55 0.5 1.1 20 q
+end
+EOT
+} > "$WORK/bf7.ppfd"
+sed 's/^leafdiv .*/leafdiv = 4 4/; s/^led .*/led = 0.8 0.5 0.02 20 q dir 0 0 1/' "$WORK/bf7.ppfd" > "$WORK/bf7b.ppfd"
+sed 's/^leafdiv .*/leafdiv = 4 4/; s/^led .*/array = 0.2 0.25 1.15 4 2 0.4 0.5 10 q/' "$WORK/bf7.ppfd" > "$WORK/bf7c.ppfd"
+sed 's/^target .*/occluder = s 0.5 1.1 0.25 0.75 0.17 0.17 d\ntarget = ut 0.05 4 4 0.5 1.1 0.25 0.75/' "$WORK/bf7c.ppfd" > "$WORK/bf7d.ppfd"
+warned "one-sided light, leafdiv 2 2: warned"  bf7.ppfd  'lit unevenly.*leafdiv = 4 4' 1
+warned "light from below, leafdiv 4 4: warned" bf7b.ppfd 'lit unevenly from below.*(use montecarlo)' 1
+warned "even light, leafdiv 4 4: silent"       bf7c.ppfd 'leafscatter :' 0
+warned "plane under a small tray: warned"      bf7d.ppfd 'shelf or tray close' 1
+# 段数が上限なら、増やすようには勧めない
+{ cat "$WORK/bf.inc"; cat <<EOT
+material = m gray 0.05 specular 0.9
+chamber = 0.3 0.3 3
+wall = side m
+specbounce = 30
+led = 0.15 0.15 2.8 1 q
+target = a 0.1 4 4
+end
+EOT
+} > "$WORK/bf8.ppfd"
+warned "specbounce at its cap: use montecarlo" bf8.ppfd 'cannot be raised further here; use montecarlo' 1
+# 6 桁で書いた面光源の角 (壁から 4e-8 m)
+{ cat "$WORK/bf.inc"; cat <<EOT
+chamber = 1.2 0.6 0.5
+wall = all d
+target = t 0.1 4 4
+led = 0.0353553 0.3 0.45 10 q dir 1 0 -1 size 0.6 0.1
+end
+EOT
+} > "$WORK/bf9.ppfd"
+warned "lamp corner typed with 6 digits: accepted" bf9.ppfd 'outside the chamber' 0
+
 echo
 if [ "$status" -ne 0 ]; then
 	echo "*** PPFD validation FAILED" >&2

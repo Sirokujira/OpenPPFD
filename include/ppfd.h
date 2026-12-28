@@ -110,11 +110,12 @@ zmax→xmax は同じ点)。鏡映群は軸ごとの無限二面体群の直積�
 #define PLEN_N         3
 #define CANOPY_MAXSAMP 256
 #define CANOPY_XMIN 0.05            /* 横の拡散の光学的な間隔 3 k Δ の下限 (canopy_exchange) */
-#define CANOPY_CUTTAU 1.0           /* 群落の横の壁のパッチの、縦の光学厚さの上限 (canopy_cuts) */
+#define CANOPY_CUTTAU 0.25          /* 群落の横の壁のパッチの、縦の光学厚さの上限 (canopy_cuts) */
 #define CANOPY_CUTMAX 16            /* 群落 1 枚あたりの縦の分割数の上限 */
 #define CANOPY_NQ 2                 /* 群落の拡散光の向きの数 (片側の半球。canopy_column) */
 
 #define MAXSPECT 512                /* 変換数の上限 (超えたらログに出して打ち切る) */
+#define MAXBOUNCE 64                /* specbounce の入力の上限 */
 typedef struct {
 	int     n[3];                   /* 軸ごとの展開指数 */
 	int     nmir;                   /* 折り返し回数 = |n0| + |n1| + |n2| */
@@ -533,6 +534,7 @@ void    direct_patch(ppfd_t *);
 void    setup_images(ppfd_t *);
 void    spec_fit_order(ppfd_t *);
 int     has_mirror(const ppfd_t *);
+int     spec_at_cap(const ppfd_t *);
 int     spec_transforms(const ppfd_t *, strans_t *, int);
 vec3_t  spec_apply(const ppfd_t *, const strans_t *, vec3_t);
 vec3_t  spec_apply_dir(const strans_t *, vec3_t);
@@ -544,6 +546,7 @@ static inline double spec_axis_map(double c, double L, int n)
 	return ((n % 2) == 0) ? (c + ((double)n * L)) : (((double)(n + 1) * L) - c);
 }
 void    direct_point(const ppfd_t *, vec3_t, vec3_t, double *);
+void    direct_average(const ppfd_t *, const patch_t *, double *);
 void    direct_point_ex(const ppfd_t *, vec3_t, vec3_t, double *, double *, double *, unsigned char *);
 
 /* montecarlo.c */
