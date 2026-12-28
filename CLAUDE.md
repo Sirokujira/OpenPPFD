@@ -22,6 +22,8 @@ cmake --build build -j"$(nproc)"
 
 # 検証 : 解析解・SI 定義値との比較 (全 457 判定)
 sh data/sample/ppfd_check.sh bin/oppfd /tmp/ppfd-check
+# 節を 3 組に分けて同時に流す (判定は同じ。macOS の CI はこちら)
+sh data/sample/ppfd_check_par.sh bin/oppfd /tmp/ppfd-check 3
 ```
 
 ## 移植性の絶対規則 (OpenFDTD の Windows CI で実際に踏んだもの)
@@ -141,6 +143,9 @@ sh data/sample/ppfd_check.sh bin/oppfd /tmp/ppfd-check
   あれば警告する (`tray_shades`)。群落を下・横から照らすむらは `leafdiv` で割っても 10% 残るので
   `montecarlo` を、2・3 分割で片寄った光には 4 分割以上を勧める。`specbounce` が上限なら増やす
   ようには勧めない (`spec_at_cap`)。判定 (bf)。
+- **検証の節 `== (xx)` は 1 つだけでも動くように書く**。`ppfd_check_par.sh` が節を分けて同時に流すので、
+  前の節で作ったファイルや変数を使うと落ちる (共有してよいのは前書きと節 (a) だけ)。CI の macOS は
+  1 スレッドで、直列では 15 分の制限を超えた。
 - 新機能には data/sample/ の**解析解付き**検証ケースを追加し、
   `ppfd_check.sh` に判定を足す (CI 3 OS で自動実行される)。解析解が
   取れない機能は、既存の厳密な性質 (エネルギー収支・単調性・対称性) で

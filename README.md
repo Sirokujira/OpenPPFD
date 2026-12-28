@@ -171,6 +171,8 @@ cmake --build build -j"$(nproc)"
 
 # 検証 (すべて解析解・定義値との比較)
 sh data/sample/ppfd_check.sh bin/oppfd /tmp/ppfd-check
+# 節を 3 組に分けて同時に流す (判定は同じ。1 スレッドのビルドで速い)
+sh data/sample/ppfd_check_par.sh bin/oppfd /tmp/ppfd-check 3
 ```
 
 - Linux / macOS / Windows (MSVC + Ninja) の 3 OS を CI で検証しています。
