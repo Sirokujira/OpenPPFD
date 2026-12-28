@@ -1052,7 +1052,7 @@ static void warn_leaf_off(ppfd_t *p, const strans_t *str, int nstr, const double
 		for (jf = 0; jf < nf; jf++) {
 			const cslab_t *c;
 			vec3_t cr[4], nz;
-			double *E, *g = &G[(size_t)jf * nl];
+			double *E, *Ed, *g = &G[(size_t)jf * nl];
 			int k, kf = jf % 6;
 			js = jf / 6;
 			c = &p->slab[js];
@@ -1063,13 +1063,14 @@ static void warn_leaf_off(ppfd_t *p, const strans_t *str, int nstr, const double
 				cr[0] = v_make(c->x0, c->y0, z); cr[1] = v_make(c->x1, c->y0, z); cr[3] = v_make(c->x0, c->y1, z);
 			}
 			else if (!leaf_side(p, js, kf - 2, cr, &nz)) continue;
-			E = (double *)xcalloc((size_t)nl, sizeof(double));
+			E = (double *)xcalloc((size_t)nl * 2, sizeof(double));
+			Ed = &E[nl];
 			for (k = 0; k < NG * NG; k++) {
 				/* 有理数の格子から少しずらす (影の縁に乗らないように) */
 				const vec3_t x = v_add(cr[0], v_add(v_scale(v_sub(cr[1], cr[0]), ((k % NG) + 0.4871) / NG),
 				                                    v_scale(v_sub(cr[3], cr[0]), ((k / NG) + 0.5113) / NG)));
 				if (pass == 0) {
-					direct_point(p, x, nz, E);
+					direct_point(p, x, nz, Ed);
 					gather_indirect(p, x, nz, str, nstr, kext, E);
 				}
 				else {
@@ -1081,7 +1082,13 @@ static void warn_leaf_off(ppfd_t *p, const strans_t *str, int nstr, const double
 				const double q = sqrt(1.0 - canopy_omega_slab(p, js, il));
 				const double T = (kf < 2) ? leaf_depth(p, js, 0.0, 0, il)
 				                          : (c->k0 * c->a * q * ((kf < 4) ? (c->x1 - c->x0) : (c->y1 - c->y0)));
-				g[il] = (E[il] / (NG * NG)) * leaf_refl(q, T);
+				/*
+				灯具の光は上から立って入り、深い所で散乱するので、一様に入る光より返りが少ない
+				(1 - q H(μ)、H(μ) = (1 + 2μ) / (1 + 2μq)。μ = 0.85 で代表させる)。
+				*/
+				const double mu = 0.85, rb = 1.0 - (q * (1.0 + (2.0 * mu)) / (1.0 + (2.0 * mu * q)));
+				const double wd = ((kf < 2) && (q < 1.0)) ? (rb * (1.0 + q) / (1.0 - q)) : 1.0;
+				g[il] = ((E[il] + (wd * Ed[il])) / (NG * NG)) * leaf_refl(q, T);
 			}
 			free(E);
 		}
