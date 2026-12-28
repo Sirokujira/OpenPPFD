@@ -35,6 +35,10 @@ run() {
 # chk <label> <actual> <expected> <tol> : 相対誤差判定
 chk() {
 	awk -v a="$2" -v e="$3" -v tol="$4" -v lb="$1" 'BEGIN {
+		if ((a == "") || (e == "")) {
+			printf "%-28s no value (actual=%s expected=%s) -> NG\n", lb, a, e;
+			exit 1
+		}
 		d = (e == 0) ? (a - e) : ((a - e) / e); ad = (d < 0) ? -d : d;
 		printf "%-28s actual=%.7g expected=%.7g -> %s %+.4f%%\n", lb, a, e, (ad <= tol) ? "OK" : "NG", d * 100;
 		exit (ad <= tol) ? 0 : 1
@@ -44,6 +48,10 @@ chk() {
 # chkabs <label> <actual> <limit> : |actual| <= limit 判定
 chkabs() {
 	awk -v a="$2" -v l="$3" -v lb="$1" 'BEGIN {
+		if (a == "") {
+			printf "%-28s no value -> NG\n", lb;
+			exit 1
+		}
 		aa = (a < 0) ? -a : a;
 		printf "%-28s actual=%.4g -> %s (|x| <= %g)\n", lb, a, (aa <= l) ? "OK" : "NG", l;
 		exit (aa <= l) ? 0 : 1
@@ -87,9 +95,10 @@ maxdiff() {
 				d = a[k] - $5; if (d < 0) d = -d
 				m = (a[k] > $5) ? a[k] : $5
 				if (m > 0 && d / m > x) x = d / m
+				n++
 			}
 		}
-		END {printf "%.3e", x}
+		END {if (n) printf "%.3e", x}
 	' "$WORK/$1" "$WORK/$2"
 }
 
@@ -1971,10 +1980,10 @@ warned "patchsub: 2 is enough, quiet" shade2.ppfd 'warning : target' 0
 # 効く分まで見積もらないと 0.7% とみなして警告が出ない
 sed -e '/^patchsub/d' -e 's/^material = w .*/material = w gray 0.6/' "$WORK/shade2.ppfd" > "$WORK/shade1.ppfd"
 warned "patchsub: dark floor without it, warned" shade1.ppfd 'wall patches are coarse' 1
-# 棚板の下へほとんど光が届かない配置 : patchsub = 2 でも光子追跡より 2% 明るい
+# 棚板の下へほとんど光が届かない配置を粗い 4 x 4 で : patchsub = 2 でも光子追跡より 2.7% 明るい
 sed -e 's/^chamber .*/chamber = 1.266 1.078 1.477/' \
 	-e 's/^led .*/led = 0.834 0.751 1.0339 1 g ies asym.ies rot 173 size 0.27 0.159 6 6/' \
-	-e 's/^occluder .*/occluder = s 0 1.246 0.299 0.92 0.647 0.647 q/' \
+	-e 's/^occluder .*/occluder = s 0 1.246 0.299 0.92 0.647 0.647 q/' -e 's/^patchdiv .*/patchdiv = 4 4/' \
 	-e 's/^target = .*/target = low 0.154 12 12/' "$WORK/shade2.ppfd" > "$WORK/shade3.ppfd"
 warned "patchsub: 2 is too coarse, warned" shade3.ppfd 'even with patchsub = 2' 1
 
@@ -2162,6 +2171,42 @@ chkabs "leaf return: R:FR estimate" "$(awk -v a="$rf" -v b="$ro" -v e="${est:-99
 warned "leaf return: quiet for black leaves" leafblack.ppfd 'scattered back by the leaves' 0
 run leafmc.ppfd
 chk "leaf return: leafscatter R:FR == mc" "$ro" "$(sumrow up 15)" 8e-2
+
+echo
+echo "== (az) exact shadows and the patch grid next to narrow gaps =="
+# 側壁から 3 cm 離した棚板 : 影を光線の標本で数え、格子を棚板の高さにそろえないと、
+# 下の面が光子追跡より 3.3% 明るく、形態係数の行和が 0.8% ずれる
+cat > "$WORK/gap.ppfd" <<EOT
+OpenPPFD 1 0
+wavelength = 550 560 10
+chamber    = 1.706 1.486 1.46
+patchdiv   = 5 5
+targetsub  = 8
+spectrum = g mono 555
+material = w gray 0.8
+material = q gray 0.7
+wall = all w
+led = 0.45 0.674 1.117 1 g beam 1
+occluder = s 0.255 1.574 0.03 1.21 0.486 0.486 q
+target = low 0.208 6 6
+end
+EOT
+sed 's/^targetsub .*/montecarlo = 6000000 5/' "$WORK/gap.ppfd" > "$WORK/gapmc.ppfd"
+sed 's/^occluder .*/panel = s 0.255 0.03 0.486 1.574 0.03 0.486 0.255 1.21 0.486 q/' "$WORK/gap.ppfd" > "$WORK/gappan.ppfd"
+run gapmc.ppfd
+gm=$(sumrow low 5)
+run gap.ppfd
+chk "narrow gap: under the shelf == mc" "$(sumrow low 5)" "$gm" 1.5e-2
+if grep -q 'aligned to contact lines' "$WORK/ppfd.log"; then
+	echo "narrow gap: grid aligned and logged -> OK"
+else
+	echo "narrow gap: grid aligned and logged -> NG" >&2
+	status=1
+fi
+chkabs "narrow gap: form factor row sums" "$(sed -n 's/.*row sum error = \([^,]*\),.*/\1/p' "$WORK/ppfd.log")" 6e-3
+cp "$WORK/ppfd_map_low.csv" "$WORK/gap_low.csv"
+run gappan.ppfd
+chkabs "narrow gap: flat panel == thin occluder" "$(maxdiff ppfd_map_low.csv gap_low.csv)" 1e-9
 
 echo
 if [ "$status" -ne 0 ]; then

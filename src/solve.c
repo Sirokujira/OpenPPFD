@@ -294,9 +294,14 @@ static void warn_patch_uniform(ppfd_t *p, const target_t *t, const strans_t *str
 	}
 	/*
 	明暗が 1 回届いた分と、反射をくり返した分は打ち消し合うことがあり、そのときほど
-	見積もりは当てにならない。どちらかが 1% を超えれば知らせ、大きいほうを書く。
+	見積もりは当てにならない (棚板の下の面で、合計 -1.0% に対して実際は 2.0%)。
+	それぞれと合計のどれかが 1% を超えれば知らせ、いちばん大きいものを書く。
 	*/
-	if (fabs(sd + sr) > fabs(sd)) sd += sr;
+	{
+		const double st = sd + sr;
+		if (fabs(sr) > fabs(sd)) sd = sr;
+		if (fabs(st) > fabs(sd)) sd = st;
+	}
 	if (p->patchsub > 1) sd /= p->patchsub * sqrt((double)p->patchsub);
 	if ((ss <= 0.0) || (fabs(sd) <= (0.01 * ss))) return;
 	if (p->patchsub > 1) {
@@ -1167,6 +1172,10 @@ void solve(ppfd_t *p)
 			/* 格子を変えたことは黙らない (接触する遮蔽物の外形と群落の高さの線へ寄せた) */
 			plog(p, "patch grid aligned to contact lines%s : %d lines moved, %d inserted\n",
 				p->canopy.on ? " / canopy heights" : "", p->nsnap_moved, p->nsnap_ins);
+		}
+		if (p->nsnap_skip) {
+			plog(p, "  warning : the patch grid is not aligned to objects next to narrow gaps (more than %d patches); "
+				"light under them may be too high (reduce patchdiv, or use montecarlo)\n", MAXPATCH);
 		}
 		if (p->nsnap_diag > 0) {
 			/* 斜めの接触線はそろえられない : パッチがまたぐので、そこを通して光が漏れうる */
