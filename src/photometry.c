@@ -264,7 +264,16 @@ static int expand_cplanes(const double *c, int n, double **cout, int **iout)
 		for (i = n - 2; i >= 0; i--) { ca[m] = 360.0 - c[i]; ia[m] = i; m++; }
 	}
 	else if (cmax < (360.0 - 1e-6)) {
-		/* 全周だが末尾が 360 で閉じていない (0..350 等) : 周期性で閉じる */
+		/*
+		全周だが末尾が 360 で閉じていない (0..350 等) : 周期性で閉じる。360 までの
+		すき間が面の間隔より広いもの (0..45 など) は一部の面しか無い表なので読まない
+		(残りの 315 度を 45 度の面と 0 度の面の補間で埋めると、対称な器具が 43% 片寄る)。
+		*/
+		double dmax = 0.0;
+		for (i = 1; i < n; i++) {
+			if (c[i] - c[i - 1] > dmax) dmax = c[i] - c[i - 1];
+		}
+		if ((360.0 - cmax) > (1.5 * dmax)) { free(ca); free(ia); return 0; }
 		ca[m] = 360.0;
 		ia[m] = 0;
 		m++;
@@ -277,6 +286,48 @@ static int expand_cplanes(const double *c, int n, double **cout, int **iout)
 }
 
 /* ---- IESNA LM-63 -------------------------------------------------- */
+/*
+角度の並びと光度の値を確かめる。角度が昇順でない表・負の光度は、正規化の積分の
+符号が崩れて光を作る (負の光度 -30 cd で収支 +32%) ので読まない。実測の雑音に
+よるわずかな負 (最大値の 1% 以内) だけ 0 とみなす。戻り値 = 1 : 正しい
+*/
+static int photdist_check(photdist_t *d, const double *gam, int ng, const double *c, int nc, double *I)
+{
+	double vmax = 0.0, vmin = 0.0;
+	int    i;
+
+	for (i = 1; i < ng; i++) {
+		if (gam[i] < gam[i - 1]) {
+			sprintf(d->why, "vertical angles are not ascending (%g after %g)", gam[i], gam[i - 1]);
+			return 0;
+		}
+	}
+	for (i = 1; (c != NULL) && (i < nc); i++) {
+		if (c[i] <= c[i - 1]) {
+			sprintf(d->why, "horizontal angles are not ascending (%g after %g)", c[i], c[i - 1]);
+			return 0;
+		}
+	}
+	for (i = 0; i < ng * nc; i++) {
+		if (I[i] > vmax) vmax = I[i];
+		if (I[i] < vmin) vmin = I[i];
+	}
+	if (vmax <= 0.0) {
+		sprintf(d->why, "no positive intensity in the table");
+		return 0;
+	}
+	if (vmin < -0.01 * vmax) {
+		sprintf(d->why, "negative intensity in the table (%.4g)", vmin);
+		return 0;
+	}
+	if (vmin < 0.0) {
+		for (i = 0; i < ng * nc; i++) {
+			if (I[i] < 0.0) I[i] = 0.0;
+		}
+	}
+	return 1;
+}
+
 static int load_ies(photdist_t *d, const char *path)
 {
 	FILE   *fp = fopen(path, "r");
@@ -327,10 +378,19 @@ static int load_ies(photdist_t *d, const char *path)
 			if (!read_nums(fp, iraw + ((size_t)j * ng), ng, 0)) { ok = 0; break; }
 		}
 	}
+	if (ok) {
+		/* 小数点のコンマは区切りとして読むので、値が 2 倍の個数になって余る */
+		double v;
+		if (read_num(fp, &v, 0)) {
+			sprintf(d->why, "more values than the header declares (%d x %d); decimal commas?", ncr, ng);
+			ok = 0;
+		}
+	}
 	fclose(fp);
 	if (!ok) { free(gam); free(craw); free(iraw); return 1; }
 
 	for (i = 0; i < ng * ncr; i++) iraw[i] *= scale;
+	if (!photdist_check(d, gam, ng, craw, ncr, iraw)) { free(gam); free(craw); free(iraw); return 1; }
 
 	/* 光度分布型 (hdr[5]) : 1 = type C、2 = type B、3 = type A */
 	d->ptype = (int)(hdr[5] + 0.5);
@@ -394,7 +454,14 @@ static int load_ies(photdist_t *d, const char *path)
 	}
 	else {
 		nce = expand_cplanes(craw, ncr, &cexp, &cidx);
-		if (nce < 2) { free(gam); free(craw); free(iraw); return 1; }
+		if (nce < 2) {
+			sprintf(d->why, "horizontal angles %g - %g do not match a LM-63 symmetry (0-90, 0-180, 0-360, 90-270)",
+				craw[0], craw[ncr - 1]);
+			free(gam);
+			free(craw);
+			free(iraw);
+			return 1;
+		}
 		d->nc  = nce;
 		d->cpl = cexp;
 		d->I   = (double *)xmalloc((size_t)nce * ng * sizeof(double));
@@ -413,6 +480,17 @@ static int load_ies(photdist_t *d, const char *path)
 }
 
 /* ---- EULUMDAT (LDT) ------------------------------------------------ */
+/* C 面の角度が 0, 360/mc, ... の等間隔か */
+static int ldt_uniform(const double *c, int mc)
+{
+	const double dc = 360.0 / mc;
+	int j;
+	for (j = 0; j < mc; j++) {
+		if (fabs(c[j] - (j * dc)) > (0.02 * dc)) return 0;
+	}
+	return 1;
+}
+
 static int load_ldt(photdist_t *d, const char *path)
 {
 	FILE   *fp = fopen(path, "r");
@@ -485,6 +563,7 @@ static int load_ldt(photdist_t *d, const char *path)
 	}
 	fclose(fp);
 	if (!ok) { free(craw); free(gam); free(iraw); return 1; }
+	if (!photdist_check(d, gam, ng, NULL, mc1, iraw)) { free(craw); free(gam); free(iraw); return 1; }
 
 	/* 光度は cd/1000lm なので定格光束を掛けて cd にする (形は変わらない) */
 	if (lampflux > 0.0) {
@@ -495,6 +574,49 @@ static int load_ldt(photdist_t *d, const char *path)
 		d->nc  = 1;
 		d->cpl = NULL;
 		d->I   = iraw;
+	}
+	else if (!ldt_uniform(craw, mc)) {
+		/*
+		C 面の間隔が一様でない (Dc = 0) : ファイルの角度のまま、対称な面へ写して展開する。
+		一様とみなすと配光の向きがずれる (平均 -5%、片寄りの軸も変わる)。
+		*/
+		const int st = (isym == 3) ? ((3 * mc) / 4) : 0;       /* 格納の先頭の面 */
+		int bad = (fabs(craw[0]) > 1e-3) || (craw[mc - 1] >= 360.0);
+		nce = mc + 1;
+		for (j = 1; j < mc; j++) {
+			if (craw[j] <= craw[j - 1]) bad = 1;
+		}
+		cexp = (double *)xmalloc((size_t)nce * sizeof(double));
+		d->I = (double *)xmalloc((size_t)nce * ng * sizeof(double));
+		for (j = 0; (j < nce) && !bad; j++) {
+			double a = craw[j % mc];
+			int    src = -1, k;
+			cexp[j] = (j < mc) ? a : 360.0;
+			if ((isym == 2) && (a > 180.0)) a = 360.0 - a;
+			if ((isym == 3) && (a > 90.0) && (a < 270.0)) a = (a <= 180.0) ? (180.0 - a) : (540.0 - a);
+			if (isym == 4) {
+				if (a > 180.0) a = 360.0 - a;
+				if (a > 90.0) a = 180.0 - a;
+			}
+			for (k = 0; k < mc1; k++) {
+				double x = fabs(craw[(st + k) % mc] - a);
+				if (x > 180.0) x = 360.0 - x;
+				if (x < 0.05) { src = k; break; }
+			}
+			if (src < 0) bad = 1;
+			else memcpy(d->I + ((size_t)j * ng), iraw + ((size_t)src * ng), (size_t)ng * sizeof(double));
+		}
+		free(iraw);
+		if (bad) {
+			sprintf(d->why, "the C-plane angles are not ascending from 0 or do not match Isym = %d", isym);
+			free(cexp);
+			free(d->I);
+			free(craw);
+			free(gam);
+			return 1;
+		}
+		d->nc  = nce;
+		d->cpl = cexp;
 	}
 	else {
 		/* 一様な C 面 0, Δ, ..., 360 (末尾は先頭の複製) へ対称性を展開する */
@@ -512,10 +634,9 @@ static int load_ldt(photdist_t *d, const char *path)
 				src = (int)((x / dc) + 0.5);
 				break;
 			}
-			case 3: {                       /* C90-C270 面対称 : 格納は C90..C270 */
-				double x = a - 90.0;
+			case 3: {                       /* C90-C270 面対称 : 格納は C270..C0..C90 */
+				double x = a - 270.0;
 				if (x < -180.0) x += 360.0;
-				if (x > 180.0) x -= 360.0;
 				src = (int)((fabs(x) / dc) + 0.5);
 				break;
 			}
@@ -565,7 +686,10 @@ int photdist_load(ppfd_t *p, const char *path, int isldt)
 	d.isldt = isldt;
 
 	rc = isldt ? load_ldt(&d, path) : load_ies(&d, path);
-	if (rc) return -1;
+	if (rc) {
+		if (d.why[0] != '\0') fprintf(stderr, "*** %s : %s\n", path, d.why);
+		return -1;
+	}
 
 	p->dist = (photdist_t *)realloc(p->dist, (size_t)(p->ndist + 1) * sizeof(photdist_t));
 	if (p->dist == NULL) { fprintf(stderr, "*** out of memory\n"); exit(1); }

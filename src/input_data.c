@@ -255,7 +255,7 @@ static int read_tablefile(ppfd_t *p, const char *path, double **xl, double **y1,
 {
 	FILE   *fp = fopen(path, "r");
 	char    buf[LINELEN];
-	int     n = 0, cap = 0, line = 0, rc, extra = 0;
+	int     n = 0, cap = 0, line = 0, rc, extra = 0, has3 = 0;
 	double *a = NULL, *b = NULL, *c = NULL;
 
 	if (fp == NULL) return 0;
@@ -288,6 +288,16 @@ static int read_tablefile(ppfd_t *p, const char *path, double **xl, double **y1,
 			return 0;
 		}
 		if (nv > maxcol) extra = 1;
+		if ((maxcol == 3) && (n > 0) && ((nv >= 3) != has3)) {
+			fprintf(stderr, "*** %s : line %d : give tau (the third column) on every line or on none\n", path, line);
+			p->ninbad++;
+			fclose(fp);
+			free(a);
+			free(b);
+			free(c);
+			return 0;
+		}
+		has3 = (nv >= 3);
 		if (n >= cap) {
 			cap = cap ? (2 * cap) : 64;
 			a = (double *)realloc(a, (size_t)cap * sizeof(double));
@@ -382,7 +392,7 @@ static int build_material(ppfd_t *p, pmat_t *m, char **tok, int ntok, int k)
 	}
 	else if (streq_ci(tok[k], "table")) {
 		double *xl, *y1, *y2;
-		int     n = 0, j;
+		int     n = 0, j, np0 = 0;
 		const int nmax = ntok - k - 1;
 		if (nmax <= 0) return 1;
 		xl = (double *)xmalloc((size_t)nmax * sizeof(double));
@@ -390,7 +400,14 @@ static int build_material(ppfd_t *p, pmat_t *m, char **tok, int ntok, int k)
 		y2 = (double *)xmalloc((size_t)nmax * sizeof(double));
 		for (j = k + 1; j < ntok; j++) {
 			double lam = 0, v1 = 0, v2 = 0;
-			if (parse_pair(p, tok[j], &lam, &v1, &v2) == 0) continue;
+			const int np = parse_pair(p, tok[j], &lam, &v1, &v2);
+			if (np == 0) continue;
+			if ((n > 0) && (np != np0)) {
+				/* 書いていない点を τ = 0 と読むと、その波長だけ葉が光を通さなくなる */
+				input_bad(p, "give tau at every point of the table or at none", tok[j]);
+				continue;
+			}
+			np0 = np;
 			xl[n] = lam;
 			y1[n] = v1;
 			y2[n] = v2;
@@ -458,10 +475,43 @@ static double table_integral(const double *x, const double *y, int n, double a, 
 	return s;
 }
 
+/* 波長 l の線が帯域に入る割合 (端の上なら半分) */
+static double line_in(double l, double a, double b)
+{
+	if ((fabs(l - a) < 1e-9) || (fabs(l - b) < 1e-9)) return 0.5;
+	return ((l > a) && (l < b)) ? 1.0 : 0.0;
+}
+
+/*
+高さ 1 のガウス形のビン i の重み (分光密度のビン平均)。半値全幅が刻みの 2 倍以上なら
+中心の値で足りる (なめらかなので和は積分に指数的に近い)。それより細いピークを中心の
+値で代表させると、ビンの中心との位置関係で何割も増減し (5 nm 幅・10 nm 刻みで
+PPFD -26%)、刻みより細い線は消えて消灯になるので、ビンの積分を erfc の閉形式で取る。
+*/
+static double gauss_bin(const ppfd_t *p, int i, double c, double fw)
+{
+	if (fw >= (2.0 * p->dlam)) {
+		const double t = (p->lam[i] - c) / fw;
+		return exp(-4.0 * log(2.0) * t * t);
+	}
+	return (0.5 * sqrt(PI / log(2.0)) * fw / p->dlam)
+	     * (1.0 - gauss_out(c, fw, p->lam[i] - (0.5 * p->dlam), p->lam[i] + (0.5 * p->dlam)));
+}
+
+/* 区分線形の表の積分 [a, b]。表の外は端の値を延ばす (interp_table と同じ) */
+static double table_held(const double *x, const double *y, int n, double a, double b)
+{
+	double s = table_integral(x, y, n, a, b);
+	if (a < x[0]) s += y[0] * (((b < x[0]) ? b : x[0]) - a);
+	if (b > x[n - 1]) s += y[n - 1] * (b - ((a > x[n - 1]) ? a : x[n - 1]));
+	return s;
+}
+
 static int build_spectrum(ppfd_t *p, spec_t *s, char **tok, int ntok, int k)
 {
 	const double glo = p->lam0 - (0.5 * p->dlam);
 	const double ghi = p->lam[p->nlam - 1] + (0.5 * p->dlam);
+	double in;              /* 計算する範囲に入る分 */
 	int i;
 
 	s->w = (double *)xcalloc((size_t)p->nlam, sizeof(double));
@@ -477,6 +527,8 @@ static int build_spectrum(ppfd_t *p, spec_t *s, char **tok, int ntok, int k)
 		int    i0;
 		if (ntok != k + 2) return 1;
 		s->mono = numf(p, tok[k + 1]);
+		s->bred = line_in(s->mono, 655.0, 665.0);
+		s->bfr = line_in(s->mono, 725.0, 735.0);
 		f = (s->mono - p->lam0) / p->dlam;
 		if ((f < -EPS) || (f > (p->nlam - 1) + EPS)) return 2;   /* グリッド外 */
 		i0 = (int)f;
@@ -495,11 +547,15 @@ static int build_spectrum(ppfd_t *p, spec_t *s, char **tok, int ntok, int k)
 		const double fw = (k + 2 < ntok) ? numf(p, tok[k + 2]) : 0.0;
 		if ((fw <= 0.0) || (ntok != k + 3)) return 1;
 		for (i = 0; i < p->nlam; i++) {
-			const double t = (p->lam[i] - c) / fw;
-			s->w[i] = exp(-4.0 * log(2.0) * t * t);
+			s->w[i] = gauss_bin(p, i, c, fw);
 		}
 		spec_normalize(s->w, p->nlam);
 		s->fin = spec_fin(gauss_out(c, fw, glo, ghi));
+		in = 1.0 - gauss_out(c, fw, glo, ghi);
+		if (in > EPS) {
+			s->bred = (1.0 - gauss_out(c, fw, 655.0, 665.0)) / in;
+			s->bfr = (1.0 - gauss_out(c, fw, 725.0, 735.0)) / in;
+		}
 		return 0;
 	}
 	else if (streq_ci(tok[k], "sum")) {
@@ -513,18 +569,22 @@ static int build_spectrum(ppfd_t *p, spec_t *s, char **tok, int ntok, int k)
 			const double fw = numf(p, tok[j + 1]);
 			const double a = numf(p, tok[j + 2]);
 			if ((fw <= 0.0) || (a < 0.0)) return 1;           /* 負の放射束は無い */
-			for (i = 0; i < p->nlam; i++) {
-				const double t = (p->lam[i] - c) / fw;
-				s->w[i] += a * exp(-4.0 * log(2.0) * t * t);
-			}
+			for (i = 0; i < p->nlam; i++) s->w[i] += a * gauss_bin(p, i, c, fw);
 			/* ピークの放射束は a × fw に比例 (ガウス形の積分) */
 			wsum += a * fw;
 			wout += a * fw * gauss_out(c, fw, glo, ghi);
+			s->bred += a * fw * (1.0 - gauss_out(c, fw, 655.0, 665.0));
+			s->bfr += a * fw * (1.0 - gauss_out(c, fw, 725.0, 735.0));
 			npeak++;
 		}
 		if (npeak == 0) return 1;
 		spec_normalize(s->w, p->nlam);
 		if (wsum > 0.0) s->fin = spec_fin(wout / wsum);
+		in = wsum - wout;
+		if (in > EPS * wsum) {
+			s->bred /= in;
+			s->bfr /= in;
+		}
 		return 0;
 	}
 	else if (streq_ci(tok[k], "blackbody")) {
@@ -556,6 +616,12 @@ static int build_spectrum(ppfd_t *p, spec_t *s, char **tok, int ntok, int k)
 			sum *= h / 3.0;
 			tot = pow(PI, 4.0) / (15.0 * pow(a, 4.0));
 			s->fin = spec_fin(1.0 - (sum / tot));
+			/* 帯域の割合 (なめらかなので 1 nm ごとの中点則で足りる) */
+			for (j = 0; (j < 10) && (sum > 0.0); j++) {
+				const double l1 = (655.5 + j) * 1e-9, l2 = (725.5 + j) * 1e-9;
+				if (a / l1 < 700.0) s->bred += 1e-9 / (pow(l1, 5.0) * (exp(a / l1) - 1.0)) / sum;
+				if (a / l2 < 700.0) s->bfr += 1e-9 / (pow(l2, 5.0) * (exp(a / l2) - 1.0)) / sum;
+			}
 		}
 		return 0;
 	}
@@ -591,10 +657,30 @@ static int build_spectrum(ppfd_t *p, spec_t *s, char **tok, int ntok, int k)
 		/*
 		テーブルは分光放射束密度 [W/nm 相対]。グリッド中心で標本化して
 		ビン重みにする (どのみち総和 1 へ正規化するので dλ 倍は不要)。
+		表の刻みが計算の刻みより細かければ、ビンの中の平均にする : 中心の値だけを
+		取ると、細い輝線 (蛍光体の赤など) を丸ごと落とすか何倍にも数える。
 		範囲外は interp_table が端値でクランプするため、テーブルの外側で
 		0 にしたい場合は両端に 0 の点を明示すること。
 		*/
-		resample(p, xl, y1, n, s->w);
+		{
+			int fine = 0;
+			for (i = 1; i < n; i++) {
+				if ((xl[i] - xl[i - 1] < p->dlam * (1.0 - 1e-9)) && (xl[i] > glo) && (xl[i - 1] < ghi)) fine = 1;
+			}
+			if (fine) {
+				for (i = 0; i < p->nlam; i++) {
+					s->w[i] = table_held(xl, y1, n, p->lam[i] - (0.5 * p->dlam), p->lam[i] + (0.5 * p->dlam)) / p->dlam;
+				}
+			}
+			else {
+				resample(p, xl, y1, n, s->w);
+			}
+			in = table_held(xl, y1, n, glo, ghi);
+			if (in > 0.0) {
+				s->bred = table_held(xl, y1, n, 655.0, 665.0) / in;
+				s->bfr = table_held(xl, y1, n, 725.0, 735.0) / in;
+			}
+		}
 		for (i = 0; i < p->nlam; i++) {
 			if (s->w[i] < 0.0) {
 				neg -= s->w[i];                 /* 実測の雑音なら僅か */
@@ -713,8 +799,17 @@ static double flux_from_lm(const ppfd_t *p, int is, double lm)
 static int emitter_options(ppfd_t *p, emitter_t *e, char **tok, int ntok, int k)
 {
 	int bycat = 0;          /* ppf / lumens で与えた (範囲内の放射束がそのまま出る) */
+	int nshape = 0;         /* 配光を決めるオプションの数 */
 
 	while (k < ntok) {
+		if (streq_ci(tok[k], "beam") || streq_ci(tok[k], "iso") || streq_ci(tok[k], "ies") || streq_ci(tok[k], "ldt")) {
+			if (nshape++ == 1) {
+				input_warn(p, "a lamp has more than one of beam / iso / ies / ldt; ies / ldt wins, otherwise the last one");
+			}
+		}
+		if ((streq_ci(tok[k], "ppf") || streq_ci(tok[k], "lumens")) && bycat) {
+			input_warn(p, "a lamp has more than one of ppf / lumens; only the last one is used");
+		}
 		if (streq_ci(tok[k], "beam") && (k + 1 < ntok)) {
 			e->mexp = numf(p, tok[k + 1]);
 			if (e->mexp < 0.0) return 1;        /* 負は等方の印に使っている (等方は iso) */
@@ -1141,6 +1236,7 @@ static const char *single_key[NSINGLE] = {
 int input_data(FILE *fp, ppfd_t *p)
 {
 	int    nline = 0, ierr = 0, lineno = 0, ended = 0;
+	int    wallset[6] = {0, 0, 0, 0, 0, 0};     /* 名前で指定した面 */
 	int    seen[NSINGLE];
 	char   strline[LINELEN], strsave[LINELEN];
 	char  *token[MAXTOKEN];
@@ -1378,6 +1474,24 @@ int input_data(FILE *fp, ppfd_t *p)
 				ierr = 1;
 				continue;
 			}
+			{
+				/* 名前で指定した面を後の行が置き換えたら知らせる (all / side の後の個別指定はふつうの書き方) */
+				const int f1 = faceid(token[2]);
+				const int nf = streq_ci(token[2], "all") ? 6 : (streq_ci(token[2], "side") ? 4 : 0);
+				int nover = 0;
+				for (f = 0; f < 6; f++) {
+					if ((f < nf) || (f == f1)) nover += wallset[f];
+				}
+				if (nover > 0) {
+					char msg[160];
+					sprintf(msg, "line %d : wall = %.20s replaces a wall given by name on an earlier line", lineno, token[2]);
+					input_warn(p, msg);
+				}
+				for (f = 0; f < 6; f++) {
+					if (f < nf) wallset[f] = 0;
+					else if (f == f1) wallset[f] = 1;
+				}
+			}
 			if (streq_ci(token[2], "all")) {
 				for (f = 0; f < 6; f++) {
 					p->wallmat[f] = im;
@@ -1483,6 +1597,13 @@ int input_data(FILE *fp, ppfd_t *p)
 				t.x1 = numf(p, token[7]);
 				t.y0 = numf(p, token[8]);
 				t.y1 = numf(p, token[9]);
+				if ((t.x1 <= t.x0) || (t.y1 <= t.y0)) {
+					/* x1 < x0 は「範囲の指定なし」の印なので、ここで弾かないと全面になる */
+					fprintf(stderr, "*** target \"%s\" : extent x %g..%g, y %g..%g is empty or reversed\n",
+						t.name, t.x0, t.x1, t.y0, t.y1);
+					ierr = 1;
+					continue;
+				}
 			}
 			else {
 				t.x0 = 0.0;
@@ -2018,6 +2139,15 @@ int input_data(FILE *fp, ppfd_t *p)
 	運ばれずに消える (収支が黙って破れる : 実測 -1.4%)。入力段で弾く。
 	*/
 	for (i = 0; i < p->nocc; i++) {
+		/* はみ出した面のパッチも相互反射に加わり、光を作る (収支 +15%) */
+		const occluder_t *o = &p->occ[i];
+		const double tol = 1e-9 * (p->Lx + p->Ly + p->Lz);
+		if ((o->x0 < -tol) || (o->x1 > p->Lx + tol) || (o->y0 < -tol) || (o->y1 > p->Ly + tol)
+		 || (o->z0 < -tol) || (o->z1 > p->Lz + tol)) {
+			fprintf(stderr, "*** occluder \"%s\" is outside the chamber : x %g..%g, y %g..%g, z %g..%g\n",
+				o->name, o->x0, o->x1, o->y0, o->y1, o->z0, o->z1);
+			return 1;
+		}
 		if ((p->mat[p->occ[i].imat].rhos > 0.0) && (p->mc_n <= 0)) {
 			fprintf(stderr, "*** occluder \"%s\" : specular material \"%s\" is not supported\n",
 				p->occ[i].name, p->mat[p->occ[i].imat].name);
@@ -2031,6 +2161,30 @@ int input_data(FILE *fp, ppfd_t *p)
 				p->panel[i].name, p->mat[p->panel[i].imat].name);
 			fprintf(stderr, "    (specular reflection is modelled on chamber walls only)\n");
 			return 1;
+		}
+	}
+
+	if ((p->nslab == 0) && p->canopy.scatter) {
+		/* 層の作業領域は群落の層の数で取るので、群落が無いまま散乱を解くとはみ出して書く */
+		input_warn(p, "leafscatter = on has no effect without a canopy");
+		p->canopy.scatter = 0;
+	}
+	if (p->canopy.scatter && (p->mc_n <= 0)) {
+		/*
+		層の中の湧き出しは一様とみなすので、1 層の光学深さが大きいと光が層の下側まで
+		届いたことになる (LAI 12・G 0.9 を 8 層で解くと群落の下が 2.2 倍)。
+		*/
+		double tmax = 0.0;
+		for (i = 0; i < p->nslab; i++) {
+			const double t = p->slab[i].k0 * p->slab[i].lai;
+			if (t > tmax) tmax = t;
+		}
+		if (tmax > 0.4 * p->canopy.nlayer) {
+			const int need = (int)ceil(tmax / 0.2);
+			char msg[200];
+			sprintf(msg, "leaflayers = %d is too coarse for G x LAI = %.3g (light below and inside the canopy may be "
+				"too high by 5 %% or more); use leaflayers = %d", p->canopy.nlayer, tmax, (need < 256) ? need : 256);
+			input_warn(p, msg);
 		}
 	}
 
@@ -2191,8 +2345,11 @@ int input_data(FILE *fp, ppfd_t *p)
 				c->y0 = 0.0;
 				c->y1 = p->Ly;
 			}
-			/* 範囲を限った群落は鏡像の複製へ写すので、チャンバの中に収める */
-			if (!c->full && ((c->zbot < -EPS) || (c->ztop > p->Lz + EPS))) {
+			/*
+			範囲を限った群落は鏡像の複製へ写すので、チャンバの中に収める。断面全体でも、
+			はみ出した分の葉は光に当たらず、LAI の一部だけが効く (群落の下が 1.7 倍)。
+			*/
+			if ((c->zbot < -EPS) || (c->ztop > p->Lz + EPS)) {
 				fprintf(stderr, "*** canopy outside chamber : z = %g..%g\n", c->zbot, c->ztop);
 				return 1;
 			}

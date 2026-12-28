@@ -60,6 +60,51 @@ static void target_stat(const ppfd_t *p, const target_t *t, tstat_t *st)
 	st->rfr = (fr > 0.0) ? (calc_bandppf(p, st->espec, 655.0, 665.0) / fr) : 0.0;
 }
 
+/*
+R:FR は 10 nm 幅の帯域の比なので、細い線・帯域の途中で終わる波長範囲・粗い刻みで
+大きくずれる (既定の 5 nm 刻みで 660 + 733 nm の線が +43%)。光源の合計について、ビンに
+分ける前のスペクトルの割合 (bred / bfr) とビンから数えた割合を比べ、5% を超えたら知らせる。
+*/
+static void warn_rfr(ppfd_t *p)
+{
+	double tr = 0.0, tf = 0.0, br = 0.0, bf = 0.0, er = 0.0, ef = 0.0, sum = 0.0, e;
+	int    ie, il;
+
+	if (p->dlam > 10.0 + 1e-9) return;            /* 刻みの警告が別に出る */
+	for (ie = 0; ie < p->nemit - p->nimage; ie++) {
+		const emitter_t *em = &p->emit[ie];
+		const spec_t    *s = &p->spec[em->ispec];
+		double r = 0.0, f = 0.0;
+		for (il = 0; il < p->nlam; il++) {
+			r += s->w[il] * band_weight(p, il, 655.0, 665.0);
+			f += s->w[il] * band_weight(p, il, 725.0, 735.0);
+		}
+		sum += em->flux;
+		tr += em->flux * s->bred;
+		tf += em->flux * s->bfr;
+		br += em->flux * r;
+		bf += em->flux * f;
+		er += em->flux * fabs(r - s->bred);
+		ef += em->flux * fabs(f - s->bfr);
+	}
+	/* 範囲が遠赤の帯域を全く含まなければ、比は「決まらない」と測定面ごとに出る */
+	if (p->lam[p->nlam - 1] + (0.5 * p->dlam) <= 725.0) return;
+	/* 遠赤か赤がほとんど無い光源では R:FR を使わないので黙っている */
+	if ((sum <= 0.0) || (((tf > bf) ? tf : bf) < 1e-3 * sum) || (((tr > br) ? tr : br) < 1e-3 * sum)) return;
+	e = (er / ((tr > br) ? tr : br)) + (ef / ((tf > bf) ? tf : bf));
+	if (e <= 0.05) return;
+	if ((tf > 0.0) && (bf > 0.0) && (tr > 0.0)) {
+		plog(p, "  * warning : R:FR is not resolved by the wavelength grid : %.4g for the lamps as computed, %.4g for their "
+			"spectra (use a finer step, and a range that covers 655-665 and 725-735 nm)\n", br / bf, tr / tf);
+	}
+	else {
+		plog(p, "  * warning : R:FR is not resolved by the wavelength grid (use a finer step, and a range that covers "
+			"655-665 and 725-735 nm)\n");
+	}
+	fprintf(stderr, "*** warning : R:FR is not resolved by the wavelength grid (use a finer wavelength step, and a range "
+		"that covers 655-665 and 725-735 nm)\n");
+}
+
 void output_log(ppfd_t *p)
 {
 	const int nl = p->nlam;
@@ -177,6 +222,25 @@ void output_log(ppfd_t *p)
 					"the line on a bin centre\n", sc->mono, sc->name, 100.0 * cnt, 100.0 * truth);
 			}
 		}
+		/* 同じことが R:FR の帯域と band の帯域の端でも起きる (R:FR は warn_rfr が知らせる) */
+		for (is = 0; is < p->nspec; is++) {
+			const spec_t *sc = &p->spec[is];
+			int ib2, i2;
+			if (sc->mono <= 0.0) continue;
+			for (ib2 = 0; ib2 < p->nband; ib2++) {
+				const double a = p->band[ib2].lam1, b = p->band[ib2].lam2;
+				const double truth = ((fabs(sc->mono - a) < 1e-9) || (fabs(sc->mono - b) < 1e-9)) ? 0.5
+				                   : (((sc->mono > a) && (sc->mono < b)) ? 1.0 : 0.0);
+				double cnt = 0.0;
+				for (i2 = 0; i2 < p->nlam; i2++) cnt += sc->w[i2] * band_weight(p, i2, a, b);
+				if (fabs(cnt - truth) > 1e-9) {
+					plog(p, "  * warning : band \"%s\" counts %.1f %% of the %g nm line of spectrum \"%s\" "
+						"(should be %.0f %%); put the line on a bin centre\n",
+						p->band[ib2].name, 100.0 * cnt, sc->mono, sc->name, 100.0 * truth);
+				}
+			}
+		}
+		warn_rfr(p);
 		if (p->dlam > 10.0 + 1e-9) {
 			plog(p, "  * warning : the wavelength step %g nm is coarser than the 10 nm R:FR bands "
 				"(655-665 / 725-735 nm); R:FR is not resolved\n", p->dlam);
@@ -238,14 +302,35 @@ void output_log(ppfd_t *p)
 		if (p->canopy.scatter) {
 			plog(p, "canopy scattered  = %12.6g W (returned to the cavity)\n", p->cscat_out);
 			/* 群落の吸収を実計算しているので収支は独立に閉じるはず */
-			plog(p, "closure error     = %12.3e (should be 0; = form factor quadrature error)\n",
+			plog(p, "closure error     = %12.3e (should be 0; = %s)\n",
 				(p->flux_total > 0.0)
-					? (((p->absorb_wall + p->absorb_canopy) - p->flux_total) / p->flux_total) : 0.0);
+					? (((p->absorb_wall + p->absorb_canopy) - p->flux_total) / p->flux_total) : 0.0,
+				(p->nimage > 0) ? "form factor quadrature error + light cut by specbounce" : "form factor quadrature error");
 		}
 	}
 	else {
-		plog(p, "closure error     = %12.3e (should be 0; = form factor quadrature error)\n",
-			(p->flux_total > 0.0) ? ((p->absorb_wall - p->flux_total) / p->flux_total) : 0.0);
+		plog(p, "closure error     = %12.3e (should be 0; = %s)\n",
+			(p->flux_total > 0.0) ? ((p->absorb_wall - p->flux_total) / p->flux_total) : 0.0,
+			(p->nimage > 0) ? "form factor quadrature error + light cut by specbounce" : "form factor quadrature error");
+	}
+
+	if (!p->canopy.on || p->canopy.scatter) {
+		/*
+		収支のずれは、鏡面の経路の打ち切り (specbounce) で消えた光を含む。既定の 2 段では
+		鏡面の側壁が並ぶ棚で PPFD が 12〜28% 低く出るのに、数字だけでは求積の誤差と読める。
+		*/
+		const double ce = (p->flux_total > 0.0)
+			? (((p->absorb_wall + (p->canopy.on ? p->absorb_canopy : 0.0)) - p->flux_total) / p->flux_total) : 0.0;
+		if ((p->nimage > 0) && (ce < -0.01)) {
+			plog(p, "* WARNING : %.1f %% of the light is lost because mirror reflections stop after specbounce = %d "
+				"(raise specbounce, or use montecarlo)\n", -100.0 * ce, p->specbounce);
+			fprintf(stderr, "*** warning : %.1f %% of the light is lost because mirror reflections stop after "
+				"specbounce = %d (raise specbounce, or use montecarlo)\n", -100.0 * ce, p->specbounce);
+		}
+		else if (fabs(ce) > 0.01) {
+			plog(p, "* WARNING : the energy balance is off by %+.1f %% (refine patchdiv, or use montecarlo)\n", 100.0 * ce);
+			fprintf(stderr, "*** warning : the energy balance is off by %+.1f %% (refine patchdiv, or use montecarlo)\n", 100.0 * ce);
+		}
 	}
 
 	/* 測定面 */

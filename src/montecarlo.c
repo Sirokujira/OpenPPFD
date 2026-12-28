@@ -289,6 +289,12 @@ static double canopy_collide(const ppfd_t *p, vec3_t o, vec3_t d, double tmax, u
 /* 測定面のセルを横切った光子を数える (表側から入るもの) */
 static void tally_targets(const ppfd_t *p, vec3_t o, vec3_t e, int il, long long *cnt, const int *off)
 {
+	/*
+	床・棚板の面に乗った測定面では、光子の当たった点が丸めで面のわずかに手前に残る。
+	0 と比べると横切らなかったことになる (z = 0 の測定面で最大 -20%) ので、面から teps
+	以内は面に着いたとみなす。次の飛行はそこから始まるので、2 度は数えない。
+	*/
+	const double teps = 1e-10 * (p->Lx + p->Ly + p->Lz);
 	int it;
 
 	for (it = 0; it < p->ntarget; it++) {
@@ -298,7 +304,7 @@ static void tally_targets(const ppfd_t *p, vec3_t o, vec3_t e, int il, long long
 		vec3_t x, w, a, b;
 		double u, v;
 		int    ix, iy;
-		if (!((s0 > 0.0) && (s1 <= 0.0))) continue;
+		if (!((s0 > teps) && (s1 <= teps))) continue;
 		x = v_add(o, v_scale(v_sub(e, o), s0 / (s0 - s1)));
 		w = v_sub(x, t->org);
 		/* w = u eu + v ev (eu と ev は直交とは限らない) */

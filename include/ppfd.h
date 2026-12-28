@@ -73,12 +73,14 @@ typedef struct {
 	int     i0, i1;                 /* w != 0 のビン範囲 (両端含む)。内側ループの短縮用 */
 	double  fin;                    /* 放射束のうち計算する波長範囲に入る割合 (外れが 1e-4 未満なら 1) */
 	double  mono;                   /* 単色光の波長 [nm] (単色光でなければ 0) */
+	double  bred, bfr;              /* 655-665 / 725-735 nm の割合 (ビンに分ける前の値。範囲内の放射束に対する比) */
 } spec_t;
 
 /* ---- 実測配光 (IESNA LM-63 / EULUMDAT) ----------------------------- */
 typedef struct {
 	char    path[256];              /* ファイルパス (重複読み込みの判定にも使う) */
 	int     isldt;                  /* 0 = IES, 1 = EULUMDAT */
+	char    why[128];               /* 読めなかった理由 (表示用) */
 	int     ptype;                  /* IES の光度分布型 (1 = type C) */
 	int     ng, nc;                 /* 鉛直角 γ の数 / 水平角 C の数 (1 = 回転対称) */
 	double *gam;                    /* [ng] γ [deg] 昇順、0 = 配光軸方向 */
