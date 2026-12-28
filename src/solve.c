@@ -912,7 +912,7 @@ static void warn_leaf_uniform(ppfd_t *p, const strans_t *str, int nstr, const do
 	enum {NG = 8};
 	double *E;
 	int j, it, sees = 0;
-	double worst = 1.0;
+	double worst = 1.0, skew = 1.0;
 
 	if (!p->canopy.on || !p->canopy.scatter) return;
 	E = (double *)xmalloc((size_t)p->nlam * sizeof(double));
@@ -961,6 +961,15 @@ static void warn_leaf_uniform(ppfd_t *p, const strans_t *str, int nstr, const do
 			const double r = edge[k] / sum;
 			if (fabs(r - 1.0) > fabs(worst - 1.0)) worst = r;
 		}
+		for (k = 0; k < 4; k += 2) {
+			/*
+			片寄り : 平均との比が小さくても、暗い側の端からは平均の明るさで出る。
+			その向きに分けてあれば、区画の間のやりとりが片寄りを運ぶので見ない。
+			*/
+			const double hi = fmax(edge[k], edge[k + 1]), lo = fmin(edge[k], edge[k + 1]);
+			if (((k == 0) ? p->canopy.ndivx : p->canopy.ndivy) > 1) continue;
+			if (hi > skew * lo) skew = (lo > 0.0) ? (hi / lo) : 1e9;
+		}
 		for (it = 0; it < p->ntarget; it++) {
 			const target_t *t = &p->target[it];
 			const double z0 = t->sensor ? t->org.z : t->z;
@@ -971,7 +980,16 @@ static void warn_leaf_uniform(ppfd_t *p, const strans_t *str, int nstr, const do
 		}
 	}
 	free(E);
-	if ((worst >= 0.7) && (worst <= 1.4)) return;
+	if ((worst >= 0.7) && (worst <= 1.4)) {
+		if (skew <= 1.4) return;
+		plog(p, "* WARNING : leafscatter : one canopy edge gets %.2f x the light of the opposite edge, but the "
+			"scattered light is treated as uniform in that direction (use leafdiv = 4 4 or more)\n", skew);
+		if (sees) {
+			fprintf(stderr, "*** warning : leafscatter : the canopy is lit unevenly (one edge gets %.2f x the light of the "
+				"opposite edge); the light it returns may be off by 10 %% or more (use leafdiv = 4 4 or more)\n", skew);
+		}
+		return;
+	}
 	plog(p, "* WARNING : leafscatter : the direct light at a canopy edge is %.2f x the canopy average, but the "
 		"scattered light is treated as uniform across %s (use leafdiv = 4 4 or more)\n",
 		worst, ((p->canopy.ndivx * p->canopy.ndivy) > 1) ? "each division" : "the canopy");
@@ -1145,6 +1163,81 @@ static void gather_target(ppfd_t *p)
 }
 
 /* 放射束・光量子束の総量と収支 */
+/*
+鏡像を specbounce 段で打ち切って消えた光。N 段目の経路で鏡面のパッチ i に届いた光の
+うち正反射する ρs の分は N+1 段目の鏡像が運ぶはずだったもので、その経路は作っていない :
+    Σ_i A_i ρs_i E_i(N 段目の経路だけ)
+群落の無い閉キャビティでは収支のずれ (closure error) に等しい。散乱なしの群落の吸収は
+残差で出すので、引いておかないと消えた光まで群落が吸収したことになる。
+Ecut [nlam] に波長ごとの放射束 [W] を返す。
+*/
+static void spec_cut_flux(const ppfd_t *p, double *Ecut)
+{
+	static const double gx[3] = {0.5 * (1.0 - 0.7745966692414834), 0.5, 0.5 * (1.0 + 0.7745966692414834)};
+	static const double gw[3] = {0.5 * 0.5555555555555556, 0.5 * 0.8888888888888888, 0.5 * 0.5555555555555556};
+	const int nl = p->nlam, n = p->npatch;
+	strans_t *tr;
+	ppfd_t   *q;                    /* 最後の段の鏡像だけを光源に持つ写し */
+	double   *part;                 /* パッチごとに溜めて固定順に足す (スレッド数不変) */
+	int       ie, i, il;
+
+	for (il = 0; il < nl; il++) Ecut[il] = 0.0;
+	/* 群落の吸収を残差で出すときだけ要る (ほかは収支のずれで分かる)。鏡像の形態係数 ffs も群落があるときだけ持つ */
+	if (!has_mirror(p) || !p->canopy.on || p->canopy.scatter) return;
+	tr = (strans_t *)xmalloc((size_t)MAXSPECT * sizeof(strans_t));
+	spec_transforms(p, tr, MAXSPECT);
+	q = (ppfd_t *)xmalloc(sizeof(ppfd_t));
+	*q = *p;
+	q->emit = (emitter_t *)xmalloc((size_t)p->nemit * sizeof(emitter_t));
+	q->nemit = 0;
+	for (ie = 0; ie < p->nemit; ie++) {
+		const emitter_t *e = &p->emit[ie];
+		if (abs(e->img[0]) + abs(e->img[1]) + abs(e->img[2]) == p->specbounce) q->emit[q->nemit++] = *e;
+	}
+	part = (double *)xcalloc((size_t)n * nl, sizeof(double));
+#ifdef _OPENMP
+#pragma omp parallel for schedule(dynamic)
+#endif
+	for (i = 0; i < n; i++) {
+		const patch_t *pi = &p->patch[i];
+		const double w = pi->area * p->mat[pi->imat].rhos;
+		const vec3_t eu = v_sub(pi->p[1], pi->p[0]), ev = v_sub(pi->p[3], pi->p[0]);
+		double *a = &part[(size_t)i * nl], *E;
+		int k, m, t, j;
+		if ((w <= 0.0) || p->pcov[i]) continue;
+		E = (double *)xmalloc((size_t)nl * sizeof(double));
+		for (k = 0; k < 36; k++) {
+			/* 2 x 2 の小矩形それぞれに 3 x 3 点の Gauss 求積 */
+			const int gu = k % 3, gv = (k / 3) % 3, su = (k / 9) % 2, sv = k / 18;
+			const vec3_t x = v_add(pi->p[0], v_add(v_scale(eu, 0.5 * (su + gx[gu])), v_scale(ev, 0.5 * (sv + gx[gv]))));
+			memset(E, 0, (size_t)nl * sizeof(double));
+			direct_point(q, x, pi->n, E);
+			for (m = 0; m < nl; m++) a[m] += w * 0.25 * gw[gu] * gw[gv] * E[m];
+		}
+		free(E);
+		/* t = -1 は折り返さない経路 (specbounce = 0 のときの最後の段) */
+		for (t = -1; t < p->nst; t++) {
+			const double *f = (t < 0) ? p->ff : p->ffs;
+			const float  *s = (t < 0) ? p->plen : p->plens;
+			if (((t < 0) ? 0 : tr[t].nmir) != p->specbounce) continue;
+			for (j = 0; j < n; j++) {
+				const size_t c = ((size_t)((t < 0) ? 0 : t) * n * n) + ((size_t)i * n) + j;
+				if (f[c] <= 0.0) continue;
+				for (m = 0; m < nl; m++) {
+					a[m] += w * f[c] * plen_trans(&s[c * PLEN_N], canopy_kext(p, m)) * p->B[((size_t)j * nl) + m];
+				}
+			}
+		}
+	}
+	for (i = 0; i < n; i++) {
+		for (il = 0; il < nl; il++) Ecut[il] += part[((size_t)i * nl) + il];
+	}
+	free(part);
+	free(q->emit);
+	free(q);
+	free(tr);
+}
+
 static void energy_balance(ppfd_t *p)
 {
 	const int nl = p->nlam;
@@ -1188,6 +1281,11 @@ static void energy_balance(ppfd_t *p)
 		p->ppf_wall += p->patch[ip].area * calc_ppfd(p, E);
 	}
 
+	spec_cut_flux(p, E);
+	p->spec_cut = 0.0;
+	for (il = 0; il < nl; il++) p->spec_cut += E[il];
+	p->ppf_cut = calc_ppfd(p, E);
+
 	if (p->canopy.on && p->canopy.scatter) {
 		/* 残差ではなく実計算 : 群落が吸収した分を層ごとに足し上げてある */
 		double a = 0.0;
@@ -1199,8 +1297,9 @@ static void energy_balance(ppfd_t *p)
 		p->canopy_abs = calc_ppfd(p, E);
 	}
 	else {
-		p->absorb_canopy = p->flux_total - p->absorb_wall;
-		p->canopy_abs = p->ppf_total - p->ppf_wall;
+		/* 残差。鏡面の打ち切りで消えた光は群落が吸収したものではない */
+		p->absorb_canopy = p->flux_total - p->absorb_wall - p->spec_cut;
+		p->canopy_abs = p->ppf_total - p->ppf_wall - p->ppf_cut;
 	}
 
 	free(E);

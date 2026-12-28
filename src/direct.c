@@ -135,6 +135,16 @@ void spec_fit_order(ppfd_t *p)
 	}
 }
 
+/* 鏡面の壁があるか (specbounce = 0 でも、鏡面に届いた光は壁に吸収されずに消える) */
+int has_mirror(const ppfd_t *p)
+{
+	int f;
+	for (f = 0; f < 6; f++) {
+		if (p->mat[p->wallmat[f]].rhos > 0.0) return 1;
+	}
+	return 0;
+}
+
 /* 拡散光の輸送用 : specbounce 段までの変換 (setup_images と同一の数え方) */
 int spec_transforms(const ppfd_t *p, strans_t *tr, int maxn)
 {

@@ -2484,6 +2484,89 @@ warned "tray close below the canopy: warned" bb6.ppfd 'shelf or tray' 1
 warned "vertical plane in the canopy: warned" bb7.ppfd 'tilted plane' 1
 warned "canopy lit unevenly from below: warned" bb8.ppfd 'lit unevenly' 1
 
+echo "== (bc) light cut by specbounce with a canopy, one-sided canopies, names and command line =="
+# 節だけを取り出しても動くように、ここでも定義する
+warned() {
+	(cd "$WORK" && "$OPPFD" -n 1 "$2" > /dev/null 2> ba.err) || true
+	if grep -q "$3" "$WORK/ba.err"; then w=1; else w=0; fi
+	if grep -q "normal end" "$WORK/ppfd.log" && [ "$w" = "$4" ]; then
+		echo "$1 -> OK"
+	else
+		echo "$1 -> NG" >&2
+		status=1
+	fi
+}
+# refused <説明> <メッセージ> <引数...> : 終了コードが 0 でなく、メッセージが出る
+refused() {
+	d=$1; m=$2; shift 2
+	if (cd "$WORK" && "$OPPFD" "$@" > /dev/null 2> bc.err); then r=0; else r=1; fi
+	if [ "$r" = 1 ] && grep -q "$m" "$WORK/bc.err"; then
+		echo "$d -> OK"
+	else
+		echo "$d -> NG" >&2
+		status=1
+	fi
+}
+# 鏡面の側壁 + 葉のほとんど無い群落 : 消えた光 = 群落の無いときの収支のずれ。群落の吸収は 0
+# (引かないと、消えた 1 割以上の光まで群落が吸収したことになる)
+cat > "$WORK/bc1.ppfd" <<EOT
+OpenPPFD 1 0
+wavelength = 550 560 10
+chamber = 1.2 0.6 0.5
+patchdiv = 4 4
+spectrum = g mono 555
+material = m gray 0.05 specular 0.9
+material = w gray 0.5
+material = leaf gray 0.1 0.1
+wall = all w
+wall = side m
+led = 0.6 0.3 0.45 1 g beam 1
+canopy = 0.2 0.1 1e-7 0.5 leaf
+target = c 0.3 6 6
+end
+EOT
+sed '/^canopy/d' "$WORK/bc1.ppfd" > "$WORK/bc1n.ppfd"
+sed 's/ 1e-7 0.5 leaf/ 3 0.5 leaf/' "$WORK/bc1.ppfd" > "$WORK/bc1c.ppfd"
+run bc1n.ppfd
+v0=$(logval 'closure error' | sed 's/^-//')
+run bc1.ppfd
+chk "light cut by specbounce == closure error" "$(logval 'light cut after the last bounce')" "$v0" 2e-3
+chkabs "canopy without leaves absorbs nothing" "$(logval 'absorbed by canopy')" 1e-3
+sed 's/^patchdiv .*/&\nspecbounce = 0/' "$WORK/bc1.ppfd" > "$WORK/bc1z.ppfd"
+run bc1z.ppfd
+chkabs "same with specbounce = 0" "$(logval 'absorbed by canopy')" 2e-3
+warned "mirror light lost above a canopy: warned" bc1c.ppfd 'light is lost' 1
+
+# 天井で反射した光だけで照らす群落 : 片寄っていれば知らせ、対称なら黙っている
+cat > "$WORK/bc2.ppfd" <<EOT
+OpenPPFD 1 0
+wavelength = 550 560 10
+chamber = 2 1 1
+patchdiv = 4 4
+spectrum = g mono 555
+material = w gray 0.7
+material = leaf gray 0.4 0.4
+wall = all w
+array = 0.2 0.125 0.65 2 4 0.2 0.25 2 g beam 1 dir 0 0 1
+canopy = 0.6 0.1 3 0.5 leaf
+leafscatter = on
+target = low 0.05 8 8
+end
+EOT
+sed 's/^array .*/array = 0.25 0.125 0.65 4 4 0.5 0.25 1 g beam 1 dir 0 0 1/' "$WORK/bc2.ppfd" > "$WORK/bc2s.ppfd"
+warned "canopy lit from one side by the ceiling: warned" bc2.ppfd 'lit unevenly' 1
+warned "canopy lit evenly by the ceiling: silent" bc2s.ppfd 'lit unevenly' 0
+
+# 黙って別の計算になっていた入力とコマンド行
+sed 's/leaf gray 0.4 0.4/leaf table 0.4:0.1 0.7:0.3/' "$WORK/bc2s.ppfd" > "$WORK/bc3.ppfd"
+sed 's/leaf gray 0.4 0.4/leaf table 400:0.1 600:0.3/; s/^wavelength .*/wavelength = 400 750 50/' "$WORK/bc2s.ppfd" > "$WORK/bc4.ppfd"
+sed 's/leaf/leaf_of_a_very_long_name_0123456789/g; s/^leaf.*scatter.*//' "$WORK/bc2s.ppfd" > "$WORK/bc5.ppfd"
+refused "reflectance table in micrometres" 'must be in nm' bc3.ppfd
+warned "reflectance table ends inside PAR: warned" bc4.ppfd 'end values are held' 1
+refused "name too long" 'longer than 31' bc5.ppfd
+refused "-n without a number" 'number of threads' -n abc bc2s.ppfd
+refused "two input files" 'one input file' bc2s.ppfd bc1.ppfd
+
 echo
 if [ "$status" -ne 0 ]; then
 	echo "*** PPFD validation FAILED" >&2

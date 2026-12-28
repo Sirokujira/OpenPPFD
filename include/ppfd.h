@@ -366,6 +366,8 @@ typedef struct {
 	int       nwatt;                /* 消費電力を書いた光源の数 */
 	double    absorb_wall;          /* 壁が吸収した放射束 [W] */
 	double    absorb_canopy;        /* 群落が吸収した放射束 [W] = 収支の残り */
+	double    spec_cut;             /* specbounce 段の先へ運ばれず消えた放射束 [W] (spec_cut_flux) */
+	double    ppf_cut;              /* 同、PPF [µmol/s] */
 	double    ppf_wall;             /* 壁が吸収した PPF [µmol/s] */
 	double    canopy_abs;           /* 群落が吸収した PPF [µmol/s] */
 
@@ -524,6 +526,7 @@ void    setup_ff(ppfd_t *);
 void    direct_patch(ppfd_t *);
 void    setup_images(ppfd_t *);
 void    spec_fit_order(ppfd_t *);
+int     has_mirror(const ppfd_t *);
 int     spec_transforms(const ppfd_t *, strans_t *, int);
 vec3_t  spec_apply(const ppfd_t *, const strans_t *, vec3_t);
 vec3_t  spec_apply_dir(const strans_t *, vec3_t);

@@ -129,6 +129,10 @@ void output_log(ppfd_t *p)
 		plog(p, "specular     : %d mirror images, %d bounces, truncated %.3e W\n",
 			p->nimage, p->specbounce, p->spec_lost);
 	}
+	if (has_mirror(p) && (p->mc_n <= 0) && p->canopy.on && !p->canopy.scatter) {
+		plog(p, "light cut after the last bounce = %.3e W (%.2f %% of the flux)\n",
+			p->spec_cut, (p->flux_total > 0.0) ? (100.0 * p->spec_cut / p->flux_total) : 0.0);
+	}
 	plog(p, "photoperiod  : %g h/day\n", p->photoperiod);
 	for (ie = 0; ie < p->nocc; ie++) {
 		const occluder_t *o = &p->occ[ie];
@@ -296,7 +300,8 @@ void output_log(ppfd_t *p)
 		(awall > 0.0) ? (ewall / awall) : 0.0, awall);
 	if (p->canopy.on) {
 		plog(p, "absorbed by canopy= %12.6g W%s\n", p->absorb_canopy,
-			p->canopy.scatter ? "" : " (residual; scattering discarded)");
+			p->canopy.scatter ? "" : (has_mirror(p) ? " (residual, without the light cut by specbounce; scattering discarded)"
+				: " (residual; scattering discarded)"));
 		plog(p, "canopy PPF capture= %12.6g umol/s (%.2f %% of PPF)\n",
 			p->canopy_abs, (p->ppf_total > 0.0) ? (100.0 * p->canopy_abs / p->ppf_total) : 0.0);
 		if (p->canopy.scatter) {
@@ -305,23 +310,24 @@ void output_log(ppfd_t *p)
 			plog(p, "closure error     = %12.3e (should be 0; = %s)\n",
 				(p->flux_total > 0.0)
 					? (((p->absorb_wall + p->absorb_canopy) - p->flux_total) / p->flux_total) : 0.0,
-				(p->nimage > 0) ? "form factor quadrature error + light cut by specbounce" : "form factor quadrature error");
+				has_mirror(p) ? "form factor quadrature error + light cut by specbounce" : "form factor quadrature error");
 		}
 	}
 	else {
 		plog(p, "closure error     = %12.3e (should be 0; = %s)\n",
 			(p->flux_total > 0.0) ? ((p->absorb_wall - p->flux_total) / p->flux_total) : 0.0,
-			(p->nimage > 0) ? "form factor quadrature error + light cut by specbounce" : "form factor quadrature error");
+			has_mirror(p) ? "form factor quadrature error + light cut by specbounce" : "form factor quadrature error");
 	}
 
-	if (!p->canopy.on || p->canopy.scatter) {
+	{
 		/*
 		収支のずれは、鏡面の経路の打ち切り (specbounce) で消えた光を含む。既定の 2 段では
 		鏡面の側壁が並ぶ棚で PPFD が 12〜28% 低く出るのに、数字だけでは求積の誤差と読める。
 		*/
 		const double ce = (p->flux_total > 0.0)
 			? (((p->absorb_wall + (p->canopy.on ? p->absorb_canopy : 0.0)) - p->flux_total) / p->flux_total) : 0.0;
-		if ((p->nimage > 0) && (ce < -0.01)) {
+		/* 散乱なしの群落の吸収は残差なので、上の式は打ち切りの分 (spec_cut) だけになる */
+		if (has_mirror(p) && (ce < -0.01)) {
 			plog(p, "* WARNING : %.1f %% of the light is lost because mirror reflections stop after specbounce = %d "
 				"(raise specbounce, or use montecarlo)\n", -100.0 * ce, p->specbounce);
 			fprintf(stderr, "*** warning : %.1f %% of the light is lost because mirror reflections stop after "

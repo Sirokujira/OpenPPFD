@@ -181,6 +181,40 @@ static void resample(const ppfd_t *p, const double *xl, const double *y, int n, 
 	}
 }
 
+/* 名前を写す。長い名前を黙って切ると、正しく書いた参照が「知らない名前」になる */
+static void copy_name(ppfd_t *p, char *dst, const char *src)
+{
+	if (strlen(src) > NAMELEN - 1) {
+		char msg[80];
+		sprintf(msg, "name longer than %d characters", NAMELEN - 1);
+		input_bad(p, msg, src);
+	}
+	strncpy(dst, src, NAMELEN - 1);
+	dst[NAMELEN - 1] = '\0';
+}
+
+/*
+反射率の表が計算する波長範囲を覆っているか。外側は端の値を延ばすので、µm で書いた表は
+全波長が一定の値になり (PPFD が半分)、PAR だけの表は遠赤色も赤色と同じ反射率になる。
+*/
+static void table_cover(ppfd_t *p, const double *xl, int n, const char *name)
+{
+	/* 評価に効く 400 - 735 nm (PAR と R:FR の帯域) のうち、計算する範囲だけを見る */
+	const double glo = (p->lam0 > 400.0) ? p->lam0 : 400.0;
+	const double end = p->lam0 + ((p->nlam - 1) * p->dlam), ghi = (end < 735.0) ? end : 735.0;
+	char msg[200];
+
+	if (n < 2) return;                      /* 1 点だけの表は一定の値のつもり */
+	if (xl[n - 1] < 20.0) {
+		input_bad(p, "wavelengths must be in nm (micrometres?)", name);
+	}
+	else if ((xl[0] > glo + 10.0) || (xl[n - 1] < ghi - 10.0)) {
+		sprintf(msg, "material %.40s : the table covers %g - %g nm; its end values are held over the rest of %g - %g nm",
+			name, xl[0], xl[n - 1], glo, ghi);
+		input_warn(p, msg);
+	}
+}
+
 /* 波長は昇順でなければ補間できない (降順だと全波長が先頭の値になる) */
 static int table_ascending(ppfd_t *p, const double *xl, int n, const char *name)
 {
@@ -414,6 +448,7 @@ static int build_material(ppfd_t *p, pmat_t *m, char **tok, int ntok, int k)
 			n++;
 		}
 		if ((n == 0) || !table_ascending(p, xl, n, "table")) { free(xl); free(y1); free(y2); return 1; }
+		table_cover(p, xl, n, m->name);
 		resample(p, xl, y1, n, m->rho);
 		resample(p, xl, y2, n, m->tau);
 		free(xl); free(y1); free(y2);
@@ -425,6 +460,7 @@ static int build_material(ppfd_t *p, pmat_t *m, char **tok, int ntok, int k)
 		if (k + 1 >= ntok) return 1;
 		n = read_tablefile(p, tok[k + 1], &xl, &y1, &y2, 3);
 		if (n == 0) return 1;
+		table_cover(p, xl, n, m->name);
 		resample(p, xl, y1, n, m->rho);
 		resample(p, xl, y2, n, m->tau);
 		free(xl); free(y1); free(y2);
@@ -1411,7 +1447,7 @@ int input_data(FILE *fp, ppfd_t *p)
 		else if (!strcmp(token[0], "material")) {
 			pmat_t m;
 			memset(&m, 0, sizeof(m));
-			strncpy(m.name, token[2], NAMELEN - 1);
+			copy_name(p, m.name, token[2]);
 			if (find_mat(p, m.name) >= 1) {
 				/* 先に書いた方だけが使われるので、2 つ目は黙って無視されていた */
 				input_bad(p, "material defined twice", m.name);
@@ -1429,7 +1465,7 @@ int input_data(FILE *fp, ppfd_t *p)
 			spec_t s;
 			int    rc;
 			memset(&s, 0, sizeof(s));
-			strncpy(s.name, token[2], NAMELEN - 1);
+			copy_name(p, s.name, token[2]);
 			if (find_spec(p, s.name) >= 0) {
 				/* 先に書いた方だけが使われるので、2 つ目は黙って無視されていた */
 				input_bad(p, "spectrum defined twice", s.name);
@@ -1587,7 +1623,7 @@ int input_data(FILE *fp, ppfd_t *p)
 			target_t t;
 			if (ntok < 6) { fprintf(stderr, "*** invalid target data\n"); ierr = 1; continue; }
 			memset(&t, 0, sizeof(t));
-			strncpy(t.name, token[2], NAMELEN - 1);
+			copy_name(p, t.name, token[2]);
 			t.z = numf(p, token[3]);
 			t.nx = numi(p, token[4]);
 			t.ny = numi(p, token[5]);
@@ -1626,7 +1662,7 @@ int input_data(FILE *fp, ppfd_t *p)
 			double   an;
 			if (ntok < 14) { fprintf(stderr, "*** invalid sensor data\n"); ierr = 1; continue; }
 			memset(&t, 0, sizeof(t));
-			strncpy(t.name, token[2], NAMELEN - 1);
+			copy_name(p, t.name, token[2]);
 			t.sensor = 1;
 			t.org = v_make(numf(p, token[3]), numf(p, token[4]), numf(p, token[5]));
 			t.eu  = v_sub(v_make(numf(p, token[6]), numf(p, token[7]), numf(p, token[8])), t.org);
@@ -1652,7 +1688,7 @@ int input_data(FILE *fp, ppfd_t *p)
 			int im;
 			if (ntok < 10) { fprintf(stderr, "*** invalid occluder data\n"); ierr = 1; continue; }
 			memset(&o, 0, sizeof(o));
-			strncpy(o.name, token[2], NAMELEN - 1);
+			copy_name(p, o.name, token[2]);
 			o.x0 = numf(p, token[3]);  o.x1 = numf(p, token[4]);
 			o.y0 = numf(p, token[5]);  o.y1 = numf(p, token[6]);
 			o.z0 = numf(p, token[7]);  o.z1 = numf(p, token[8]);
@@ -1704,7 +1740,7 @@ int input_data(FILE *fp, ppfd_t *p)
 			int     im;
 			if (ntok < 13) { fprintf(stderr, "*** invalid panel data\n"); ierr = 1; continue; }
 			memset(&pn, 0, sizeof(pn));
-			strncpy(pn.name, token[2], NAMELEN - 1);
+			copy_name(p, pn.name, token[2]);
 			pn.org = v_make(numf(p, token[3]), numf(p, token[4]), numf(p, token[5]));
 			pn.eu  = v_sub(v_make(numf(p, token[6]), numf(p, token[7]), numf(p, token[8])), pn.org);
 			pn.ev  = v_sub(v_make(numf(p, token[9]), numf(p, token[10]), numf(p, token[11])), pn.org);
@@ -1750,7 +1786,7 @@ int input_data(FILE *fp, ppfd_t *p)
 			int    nseg, im, k, nu = 0, nv = 1, it;
 			if (ntok < 12) { fprintf(stderr, "*** invalid cylinder data\n"); ierr = 1; continue; }
 			memset(&cy, 0, sizeof(cy));
-			strncpy(cy.name, token[2], NAMELEN - 1);
+			copy_name(p, cy.name, token[2]);
 			a0 = v_make(numf(p, token[3]), numf(p, token[4]), numf(p, token[5]));
 			a1 = v_make(numf(p, token[6]), numf(p, token[7]), numf(p, token[8]));
 			r = numf(p, token[9]);
@@ -1875,7 +1911,7 @@ int input_data(FILE *fp, ppfd_t *p)
 			band_t b;
 			if (ntok < 5) { fprintf(stderr, "*** invalid band data\n"); ierr = 1; continue; }
 			memset(&b, 0, sizeof(b));
-			strncpy(b.name, token[2], NAMELEN - 1);
+			copy_name(p, b.name, token[2]);
 			b.lam1 = numf(p, token[3]);
 			b.lam2 = numf(p, token[4]);
 			if (b.lam2 <= b.lam1) input_bad(p, "band with lambda2 <= lambda1", b.name);
