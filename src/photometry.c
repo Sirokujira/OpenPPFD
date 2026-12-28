@@ -751,11 +751,21 @@ double photdist_dir(const ppfd_t *p, const emitter_t *e, vec3_t u)
 		return photdist_value(d, acos(cg) * (180.0 / PI), ca);
 	}
 	{
-		const vec3_t ex = e->dir;
-		vec3_t ez = (fabs(ex.z) < 0.99) ? v_make(0.0, 0.0, 1.0) : e->cx;
+		/*
+		鏡像の器具は左手系になる。上の向き (+z) と右手系から座標を組み直すと、
+		鏡像でなく向きの違う実物の配光になる (反射光が -32%〜+33%)。奇数回の
+		鏡映を戻し、実物の器具の座標で測る。
+		*/
+		const double sx = (e->img[0] % 2) ? -1.0 : 1.0;
+		const double sy = (e->img[1] % 2) ? -1.0 : 1.0;
+		const double sz = (e->img[2] % 2) ? -1.0 : 1.0;
+		const vec3_t ex = v_make(sx * e->dir.x, sy * e->dir.y, sz * e->dir.z);
+		const vec3_t c0 = v_make(sx * e->cx.x, sy * e->cx.y, sz * e->cx.z);
+		vec3_t ez = (fabs(ex.z) < DIR_VERT) ? v_make(0.0, 0.0, 1.0) : c0;
 		vec3_t ey;
 		double x, y, z, h, v;
 		const double cr = cos(e->crot * (PI / 180.0)), sr = sin(e->crot * (PI / 180.0));
+		u = v_make(sx * u.x, sy * u.y, sz * u.z);
 		ez = v_sub(ez, v_scale(ex, v_dot(ez, ex)));
 		ez = v_scale(ez, 1.0 / v_norm(ez));
 		ey = v_cross(ez, ex);
@@ -828,4 +838,15 @@ double photdist_value(const photdist_t *d, double gam, double cang)
 	   + (d->I[((size_t)(ic + 1) * d->ng) + ig + 1] * fg);
 
 	return (i0 * (1.0 - fc)) + (i1 * fc);
+}
+
+/* 向き u への光度 (放射束 1 W あたり、∫I dΩ = 1) */
+double emit_intensity(const ppfd_t *p, const emitter_t *e, vec3_t u)
+{
+	double c;
+
+	if (e->idist >= 0) return photdist_dir(p, e, u);
+	if (e->mexp < 0.0) return 1.0 / (4.0 * PI);
+	c = v_dot(e->dir, u);
+	return (c <= 0.0) ? 0.0 : ((e->mexp + 1.0) / (2.0 * PI) * pow(c, e->mexp));
 }

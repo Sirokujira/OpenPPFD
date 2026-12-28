@@ -497,7 +497,8 @@ void setup_patch(ppfd_t *p)
 {
 	/* 面 : 原点 org と 2 辺 ue, ve。ue × ve が内向き法線を向くよう並べる */
 	vec3_t org[6], ue[6], ve[6], nrm[6];
-	int    f, k, io, n, g, nface, cap, near;
+	int    f, k, io, g, nface, cap, near;
+	double n;                               /* パッチの数 (int で掛けると桁あふれする) */
 	const int ncl = (4 * (p->nocc + p->npanel)) + 1 + (p->canopy.on ? (p->nslab * (CANOPY_CUTMAX + 1)) : 0);
 	double *cuts, *cl;
 	int    *nfu, *nfv;
@@ -529,6 +530,26 @@ void setup_patch(ppfd_t *p)
 	面ごとの分割点 (壁 6 面 + 遮蔽物 6 面ずつ)。接触線にそろえる (snap_cuts)。
 	面 g の分割点は cuts[g] の先頭 (nfu[g] + 1 個) と cuts[g] + cap の先頭。
 	*/
+	{
+		/* 大きすぎる分割は、数を掛けて桁あふれする前に弾く */
+		int dmax = 1;
+		for (f = 0; f < 6; f++) {
+			if (p->wdivu[f] > dmax) dmax = p->wdivu[f];
+			if (p->wdivv[f] > dmax) dmax = p->wdivv[f];
+		}
+		for (io = 0; io < p->nocc; io++) {
+			if (p->occ[io].ndivu > dmax) dmax = p->occ[io].ndivu;
+			if (p->occ[io].ndivv > dmax) dmax = p->occ[io].ndivv;
+		}
+		for (io = 0; io < p->npanel; io++) {
+			if (p->panel[io].ndivu > dmax) dmax = p->panel[io].ndivu;
+			if (p->panel[io].ndivv > dmax) dmax = p->panel[io].ndivv;
+		}
+		if (dmax > MAXPATCH) {
+			fprintf(stderr, "*** too many patches : %d divisions on one side (limit : %d patches in total)\n", dmax, MAXPATCH);
+			exit(1);
+		}
+	}
 	nface = 6 + (6 * p->nocc);
 	cap = ncl;
 	for (f = 0; f < 6; f++) {
@@ -589,7 +610,7 @@ void setup_patch(ppfd_t *p)
 			ncv = canopy_cuts(p, fo, fv, fu, clv, ncv);
 			nfu[g] = snap_cuts(cu, du, clu, ncu, tol, &p->nsnap_moved, &p->nsnap_ins);
 			nfv[g] = snap_cuts(cv, dv, clv, ncv, tol, &p->nsnap_moved, &p->nsnap_ins);
-			n += nfu[g] * nfv[g];
+			n += (double)nfu[g] * nfv[g];
 		}
 
 		for (io = 0; io < p->npanel; io++) {
@@ -599,19 +620,19 @@ void setup_patch(ppfd_t *p)
 			panel_contacts(p, io, pcl, &ncu, pcl + npcl, &ncv, &p->nsnap_diag);
 			npu[io] = snap_cuts(pu, pn->ndivu, pcl, ncu, 1e-9, &p->nsnap_moved, &p->nsnap_ins);
 			npv[io] = snap_cuts(pu + pcap, pn->ndivv, pcl + npcl, ncv, 1e-9, &p->nsnap_moved, &p->nsnap_ins);
-			n += 2 * npu[io] * npv[io];            /* 表と裏 */
+			n += 2.0 * npu[io] * npv[io];            /* 表と裏 */
 		}
 		if ((n <= MAXPATCH) || (near == 0)) break;
 		p->nsnap_skip = 1;
 	}
 	free(cl);
 
-	p->npatch = n;
-	if (p->npatch > MAXPATCH) {
-		fprintf(stderr, "*** too many patches : %d > %d (reduce patchdiv / occluder div)\n",
-			p->npatch, MAXPATCH);
+	if (n > MAXPATCH) {
+		fprintf(stderr, "*** too many patches : %.0f > %d (reduce patchdiv / occluder div)\n",
+			n, MAXPATCH);
 		exit(1);
 	}
+	p->npatch = (int)n;
 	p->patch = (patch_t *)xcalloc((size_t)p->npatch, sizeof(patch_t));
 
 	k = 0;

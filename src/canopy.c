@@ -734,6 +734,7 @@ double canopy_plane_ff_point(const ppfd_t *p, vec3_t x, vec3_t nz, const vec3_t 
 */
 void canopy_setup(ppfd_t *p)
 {
+	char *bur;                              /* 数えたパッチの印 */
 	const canopy_t *c = &p->canopy;
 	const int n = p->npatch;
 	const int nsl = p->nslab;
@@ -851,6 +852,7 @@ void canopy_setup(ppfd_t *p)
 	}
 
 	p->cnburied = 0;
+	bur = (char *)xcalloc((size_t)n, 1);
 	for (js = 0; js < nsl; js++) {
 		const cslab_t *sl = &p->slab[js];
 		double *fu = &p->cffup[(size_t)js * n];
@@ -930,7 +932,8 @@ void canopy_setup(ppfd_t *p)
 			sdn += (q->area * stop) * fd[i];
 			if ((fu[i] <= 0.0) && (fd[i] <= 0.0)
 			 && (q->c.z < sl->ztop) && (q->c.z > sl->zbot)) {
-				p->cnburied++;
+				if (!bur[i]) p->cnburied++;     /* leafdiv で割ると同じパッチを何度も見る */
+				bur[i] = 1;
 			}
 		}
 
@@ -1065,6 +1068,7 @@ void canopy_setup(ppfd_t *p)
 	}
 	free(tr);
 	(void)m;
+	free(bur);
 }
 
 /* 区間 [a0, a1] と [b0, b1] の重なりの長さ */

@@ -115,6 +115,9 @@ void radiosity_spread(const ppfd_t *p, double *e)
 	free(g);
 }
 
+#define LOCAL_FLOOR 1e-12        /* これより暗いパッチは相対誤差を見ない (最大との比) */
+#define LOCAL_TOL   100.0
+
 void solve_radiosity(ppfd_t *p)
 {
 	const int n = p->npatch;
@@ -192,9 +195,9 @@ void solve_radiosity(ppfd_t *p)
 		-13% のまま「収束」していた)。λ を連続する r の比で見積もり、
 		r_k / (1 - λ) が判定値を下回るまで回す。
 		*/
-		double rprev = -1.0;
+		double rprev = -1.0, lprev = -1.0;
 		for (iter = 0; iter < p->maxiter; iter++) {
-			double dmax = 0.0, bmax = 0.0, cdmax = 0.0, cmax = 0.0;
+			double dmax = 0.0, bmax = 0.0, cdmax = 0.0, cmax = 0.0, rloc = 0.0;
 			if (scat) {
 				/*
 				群落の拡散場を現在の B から解き直す。反復行列の一部として
@@ -218,6 +221,12 @@ void solve_radiosity(ppfd_t *p)
 					if (d2 > cdmax) cdmax = d2;
 					if (et > cmax) cmax = et;
 					if (eb > cmax) cmax = eb;
+				}
+				for (js = 0; multi && (js < p->nslab); js++) {
+					const double et = p->cbtop[((size_t)js * nl) + il];
+					const double eb = p->cbbot[((size_t)js * nl) + il];
+					if (et > LOCAL_FLOOR * cmax) rloc = fmax(rloc, fabs(et - ctmp[2 * js]) / et);
+					if (eb > LOCAL_FLOOR * cmax) rloc = fmax(rloc, fabs(eb - ctmp[(2 * js) + 1]) / eb);
 				}
 			}
 
@@ -247,13 +256,16 @@ void solve_radiosity(ppfd_t *p)
 				const double d = fabs(Bnew[i] - Bold[i]);
 				if (d > dmax) dmax = d;
 				if (Bnew[i] > bmax) bmax = Bnew[i];
+			}
+			for (i = 0; i < n; i++) {
+				if (Bnew[i] > LOCAL_FLOOR * bmax) rloc = fmax(rloc, fabs(Bnew[i] - Bold[i]) / Bnew[i]);
 				Bold[i] = Bnew[i];
 				if (scat) Bfull[((size_t)i * nl) + il] = Bold[i];
 			}
 
 			if (iter + 1 > itermax) itermax = iter + 1;
 			{
-				double r, lam, reff;
+				double r, lam, reff, lloc;
 				if (multi) {
 					const double rb = (bmax > 0.0) ? (dmax / bmax) : 0.0;
 					const double rc = (cmax > 0.0) ? (cdmax / cmax) : 0.0;
@@ -270,7 +282,16 @@ void solve_radiosity(ppfd_t *p)
 				if (lam > 0.999999) lam = 0.999999;
 				reff = r / (1.0 - lam);
 				rprev = r;
-				if (reff < p->converg) {
+				/*
+				いちばん明るいパッチとの比だけで見ると、棚板で仕切った暗い段が
+				収束する前に止まる (上の段が 3 万倍明るいと -29%)。パッチごとの
+				比でも残りの誤差を見る (判定値の LOCAL_TOL 倍。仕切りの無い部屋では
+				先に満たすので、止まる回数も値も変わらない)。
+				*/
+				lloc = ((lprev > 0.0) && (iter >= 2)) ? (rloc / lprev) : 0.0;
+				if (lloc > 0.999999) lloc = 0.999999;
+				lprev = rloc;
+				if ((reff < p->converg) && (rloc / (1.0 - lloc) < LOCAL_TOL * p->converg)) {
 					if (reff > residmax) residmax = reff;
 					break;
 				}

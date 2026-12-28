@@ -2560,12 +2560,222 @@ warned "canopy lit evenly by the ceiling: silent" bc2s.ppfd 'lit unevenly' 0
 # 黙って別の計算になっていた入力とコマンド行
 sed 's/leaf gray 0.4 0.4/leaf table 0.4:0.1 0.7:0.3/' "$WORK/bc2s.ppfd" > "$WORK/bc3.ppfd"
 sed 's/leaf gray 0.4 0.4/leaf table 400:0.1 600:0.3/; s/^wavelength .*/wavelength = 400 750 50/' "$WORK/bc2s.ppfd" > "$WORK/bc4.ppfd"
-sed 's/leaf/leaf_of_a_very_long_name_0123456789/g; s/^leaf.*scatter.*//' "$WORK/bc2s.ppfd" > "$WORK/bc5.ppfd"
+LONG=name_of_thirty_two_characters_01
+LONG=$LONG$LONG$LONG$LONG
+sed "s/leaf/$LONG/g; s/^$LONG.*scatter.*//" "$WORK/bc2s.ppfd" > "$WORK/bc5.ppfd"
 refused "reflectance table in micrometres" 'must be in nm' bc3.ppfd
 warned "reflectance table ends inside PAR: warned" bc4.ppfd 'end values are held' 1
-refused "name too long" 'longer than 31' bc5.ppfd
+refused "name too long" 'longer than 127' bc5.ppfd
 refused "-n without a number" 'number of threads' -n abc bc2s.ppfd
 refused "two input files" 'one input file' bc2s.ppfd bc1.ppfd
+
+echo "== (bd) mirrored type B lamps, tilted bars, separated rooms, warnings that must stay silent =="
+# 節だけを取り出しても動くように、ここでも定義する
+warned() {
+	(cd "$WORK" && "$OPPFD" -n 1 "$2" > /dev/null 2> ba.err) || true
+	if grep -q "$3" "$WORK/ba.err"; then w=1; else w=0; fi
+	if grep -q "normal end" "$WORK/ppfd.log" && [ "$w" = "$4" ]; then
+		echo "$1 -> OK"
+	else
+		echo "$1 -> NG" >&2
+		status=1
+	fi
+}
+# refused <説明> <メッセージ> <引数...> : 終了コードが 0 でなく、メッセージが出る
+refused() {
+	d=$1; m=$2; shift 2
+	if (cd "$WORK" && "$OPPFD" "$@" > /dev/null 2> bc.err); then r=0; else r=1; fi
+	if [ "$r" = 1 ] && grep -q "$m" "$WORK/bc.err"; then
+		echo "$d -> OK"
+	else
+		echo "$d -> NG" >&2
+		status=1
+	fi
+}
+# 光度分布型 B の器具の鏡像 = 鏡映した 2 倍の箱に置いた実物 (rot は符号が逆になる)
+cat > "$WORK/bdband.ies" <<EOT
+IESNA:LM-63-2002
+[TEST] synthetic band, photometric type B
+TILT=NONE
+1 1000 1 10 4 2 2 0 0 0
+1 1 100
+0 10 20 30 40 50 60 70 80 90
+0 30 60 90
+100 100 100 100 0 0 0 0 0 0
+100 100 100 100 0 0 0 0 0 0
+100 100 100 100 0 0 0 0 0 0
+100 100 100 100 0 0 0 0 0 0
+EOT
+cat > "$WORK/bd1.ppfd" <<EOT
+OpenPPFD 1 0
+wavelength = 550 560 10
+chamber = 0.9 0.8 0.7
+patchdiv = 6 6
+spectrum = g mono 555
+material = k gray 0
+material = m gray 0 specular 1.0
+wall = all k
+wall = xmax m
+specbounce = 1
+led = 0.6 0.35 0.5 1 g ies bdband.ies rot 35
+target = c 0 4 4 0.6 0.9 0 0.3
+end
+EOT
+sed 's/^chamber .*/chamber = 1.8 0.8 0.7/; /^wall = xmax/d; s/^led .*/&\nled = 1.2 0.35 0.5 1 g ies bdband.ies rot -35/' "$WORK/bd1.ppfd" > "$WORK/bd1d.ppfd"
+sed 's/^wall = xmax/wall = zmin/; s/^led .*/led = 0.4 0.35 0.4 1 g ies bdband.ies rot 25 dir 1 0.3 -0.5/; s/^target .*/sensor = c 0.89 0 0 0.89 0 0.7 0.89 0.8 0 5 5/' "$WORK/bd1.ppfd" > "$WORK/bd2.ppfd"
+sed 's/^chamber .*/chamber = 0.9 0.8 1.4/; /^wall = zmin/d; s/^led .*/led = 0.4 0.35 1.1 1 g ies bdband.ies rot 25 dir 1 0.3 -0.5\nled = 0.4 0.35 0.3 1 g ies bdband.ies rot -25 dir 1 0.3 0.5/; s/^sensor .*/sensor = c 0.89 0 0.7 0.89 0 1.4 0.89 0.8 0.7 5 5/' "$WORK/bd2.ppfd" > "$WORK/bd2d.ppfd"
+run bd1d.ppfd
+v0=$(sumval 5)
+run bd1.ppfd
+chk "type B lamp in a wall mirror == doubled box" "$(sumval 5)" "$v0" 1e-5
+run bd2d.ppfd
+v0=$(sumval 5)
+run bd2.ppfd
+chk "type B lamp in a floor mirror == doubled box" "$(sumval 5)" "$v0" 1e-5
+# 傾けた型 B の器具 : 上の向きが 8 度を境に 90 度回らない
+sed 's/^wall = xmax.*//; s/^led .*/led = 0.4 0.2 0.5 1 g ies bdband.ies dir 0 0.140 -1/; s/^target .*/target = c 0.05 8 8 0.2 0.6 0.2 0.8/' "$WORK/bd1.ppfd" > "$WORK/bd3.ppfd"
+sed 's/ 0.140 -1/ 0.145 -1/' "$WORK/bd3.ppfd" > "$WORK/bd3b.ppfd"
+run bd3b.ppfd
+v0=$(sumval 5)
+run bd3.ppfd
+chk "type B lamp tilted 8.0 deg == 8.3 deg (no jump)" "$(sumval 5)" "$v0" 1e-2
+# 傾けた棒状の器具 : w は水平 (分割した点を 1 つずつ書いたものと同じ)
+cat > "$WORK/bd4.ppfd" <<EOT
+OpenPPFD 1 0
+wavelength = 550 560 10
+chamber = 2 1.6 1
+patchdiv = 6 6
+spectrum = g mono 555
+led = 1 0.5 0.6 4 g size 0.8 0.04 4 1 dir 0 0.2 -1
+target = c 0.2 8 8 0.2 1.8 0.4 1.0
+end
+EOT
+sed 's/^led .*/led = 0.7 0.5 0.6 1 g dir 0 0.2 -1\nled = 0.9 0.5 0.6 1 g dir 0 0.2 -1\nled = 1.1 0.5 0.6 1 g dir 0 0.2 -1\nled = 1.3 0.5 0.6 1 g dir 0 0.2 -1/' "$WORK/bd4.ppfd" > "$WORK/bd4p.ppfd"
+run bd4p.ppfd
+v0=$(sumval 5)
+run bd4.ppfd
+chk "tilted bar lies horizontally == its points" "$(sumval 5)" "$v0" 1e-9
+sed 's/size 0.8 0.04 4 1/size 2.1 0.04 4 1/' "$WORK/bd4.ppfd" > "$WORK/bd4o.ppfd"
+refused "area lamp longer than the chamber" 'its corner' bd4o.ppfd
+
+# 棚板で仕切った暗い段は、上の段の明るさに左右されない
+cat > "$WORK/bd5.ppfd" <<EOT
+OpenPPFD 1 0
+wavelength = 655 665 5
+chamber = 1 1 1
+patchdiv = 6 6
+material = a gray 0.3
+material = b gray 0.98
+wall = zmax a
+wall = side b
+wall = zmin b
+occluder = s 0 1 0 1 0.5 0.5 b
+spectrum = m mono 660
+led = 0.5 0.5 0.9 1000 m
+led = 0.5 0.5 0.4 0.005 m
+target = low 0.1 5 5
+end
+EOT
+sed '/ 1000 m$/d' "$WORK/bd5.ppfd" > "$WORK/bd5n.ppfd"
+run bd5n.ppfd
+v0=$(sumval 5)
+run bd5.ppfd
+chk "dim white room below a shelf == upper lamp off" "$(sumval 5)" "$v0" 1e-3
+cat > "$WORK/bd6.ppfd" <<EOT
+OpenPPFD 1 0
+wavelength = 655 665 10
+chamber = 1 1 1
+patchdiv = 2 2
+material = a gray 0.1
+material = b gray 0.98
+wall = all a
+occluder = shelf 0 1 0 1 0.6 0.6 a
+occluder = u 0.2 0.8 0.2 0.8 0.320 0.330 b
+occluder = l 0.2 0.8 0.2 0.8 0.290 0.300 b
+spectrum = m mono 660
+led = 0.1 0.5 0.31 10 m dir 1 0 0
+led = 0.5 0.5 0.95 5000 m
+sensor = mid 0.2 0.2 0.31 0.8 0.2 0.31 0.2 0.8 0.31 4 4
+patchsub = 2
+end
+EOT
+sed '/ 5000 m$/d' "$WORK/bd6.ppfd" > "$WORK/bd6n.ppfd"
+run bd6n.ppfd
+v0=$(sumval 5)
+run bd6.ppfd
+chk "patchsub below a shelf == upper lamp off" "$(sumval 5)" "$v0" 1e-3
+
+# 無い誤差・届かない器具・使い切った助言で警告しない
+cat > "$WORK/bd7.ppfd" <<EOT
+OpenPPFD 1 0
+wavelength = 550 560 10
+chamber = 1.2 0.6 0.8
+patchdiv = 8 6
+spectrum = g mono 555
+material = w gray 0.8
+material = tray gray 0.6
+wall = all w
+targetsub = 4
+occluder = sh 0 1.0 0 0.6 0.42 0.42 tray
+led = 0.5 0.3 0.37 5 g beam 1 dir 0 0 1
+target = low 0.3 12 8
+end
+EOT
+warned "spot on a shelf underside: no false patch warning" bd7.ppfd 'wall patches are' 0
+cat > "$WORK/bd8.ppfd" <<EOT
+OpenPPFD 1 0
+wavelength = 550 560 10
+chamber = 1 1 1
+patchdiv = 4 4
+spectrum = g mono 555
+led = 0.5 0.5 0.5 1 g beam 1
+sensor = up 0 0 0.52 0 1 0.52 1 0 0.52 6 6
+target = low 0.1 6 6
+end
+EOT
+sed 's/ beam 1/ iso/' "$WORK/bd8.ppfd" > "$WORK/bd8i.ppfd"
+warned "lamp facing away from a close plane: silent" bd8.ppfd 'nearest lamp' 0
+warned "lamp shining on a close plane: warned" bd8i.ppfd 'nearest lamp' 1
+cat > "$WORK/bd9.ppfd" <<EOT
+OpenPPFD 1 0
+wavelength = 550 560 10
+chamber = 1.5 0.8 0.6
+patchdiv = 3 2
+leaflayers = 3
+spectrum = g mono 555
+material = w gray 0.8
+material = leaf gray 0.1 0.05
+wall = all w
+occluder = tray 0.1 1.0 0.1 0.7 0.16 0.16 w
+array = 0.25 0.2 0.55 3 2 0.5 0.4 5 g beam 1
+canopy = 0.4 0.2 2 0.5 leaf
+leafscatter = on
+leafdiv = 4 4
+target = low 0.1 4 4
+end
+EOT
+run bd9.ppfd
+chk "tray under a divided canopy: warned once" "$(grep -c 'close below the canopy' "$WORK/ppfd.log")" 1 1e-9
+chk "buried wall patches counted once" "$(sed -n 's/.*buried patches = \([0-9]*\) of/\1/p' "$WORK/ppfd.log" | awk '{print ($1 > 0 && $1 <= $2) ? 1 : 0}')" 1 1e-9
+warned "leafdiv = 4 4 is not advised again" bd9.ppfd 'leafdiv = 4 4' 0
+# 赤と遠赤が同じ向きにずれるスペクトル : 比は合っているので警告しない
+sed 's/^wavelength .*/wavelength = 400 780 10/; s/ mono 555/ table 400:0 640:1 660:1.3 680:1 710:0.1 730:0.13 750:0.1 780:0/' "$WORK/bd8.ppfd" > "$WORK/bd10.ppfd"
+warned "red and far red off alike: R:FR silent" bd10.ppfd 'R:FR is not resolved' 0
+
+# 黙って読み替えていた入力
+printf '400 0.05 0.90 0.05\n700 0.05 0.90 0.05\n' > "$WORK/bd4col.txt"
+sed 's/^material = a .*/material = a file bd4col.txt/' "$WORK/bd5.ppfd" > "$WORK/bd11.ppfd"
+sed 's/^material = a .*/material = a table 800:0.2 1000:0.4/' "$WORK/bd5.ppfd" > "$WORK/bd12.ppfd"
+sed 's/^patchdiv .*/actionspectrum = table 400:0.5/' "$WORK/bd5.ppfd" > "$WORK/bd13.ppfd"
+sed 's/^patchdiv .*/patchdiv = 65536 65536/' "$WORK/bd5.ppfd" > "$WORK/bd14.ppfd"
+sed 's/ mono 660/ table 0.4:1 0.7:1/' "$WORK/bd5.ppfd" > "$WORK/bd15.ppfd"
+sed 's/ b$/ 壁面用白色反射フィルム/; s/ b gray/ 壁面用白色反射フィルム gray/' "$WORK/bd5n.ppfd" > "$WORK/bd16.ppfd"
+refused "material file with four columns" 'more than 3 columns' bd11.ppfd
+refused "reflectance table outside the range" 'outside the computed' bd12.ppfd
+refused "actionspectrum without file" 'actionspectrum = file' bd13.ppfd
+refused "patchdiv = 65536" 'too many patches' bd14.ppfd
+refused "spectrum table in micrometres" 'must be in nm' bd15.ppfd
+warned "Japanese material name of 33 bytes" bd16.ppfd 'unknown material' 0
 
 echo
 if [ "$status" -ne 0 ]; then

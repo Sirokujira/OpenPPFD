@@ -43,7 +43,8 @@ h, c, N_A はいずれも SI 定義値なので、この係数は厳密量。
 */
 #define PHOTON_K(lam) ((lam) * 1e-3 / (H_PLANCK * C0 * N_AVOG))
 
-#define NAMELEN 32
+#define NAMELEN 128
+#define DIR_VERT (1.0 - 1e-9)       /* |dir.z| がこれ以上なら真上・真下とみなす */
 /*
 1 行の長さの上限。BUFSIZ は使わない : glibc 8192、macOS 1024、MSVC 512 と
 処理系で違い、実測スペクトルの表 (81 点で 900 文字) が Windows だけ途中で
@@ -452,6 +453,7 @@ double  calc_irradiance(const ppfd_t *, const double *);
 int     photdist_load(ppfd_t *, const char *, int);
 double  photdist_value(const photdist_t *, double, double);
 double  photdist_dir(const ppfd_t *, const emitter_t *, vec3_t);
+double  emit_intensity(const ppfd_t *, const emitter_t *, vec3_t);
 
 /* input_data.c */
 int     input_data(FILE *, ppfd_t *);

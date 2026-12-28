@@ -68,6 +68,7 @@ R:FR は 10 nm 幅の帯域の比なので、細い線・帯域の途中で終�
 static void warn_rfr(ppfd_t *p)
 {
 	double tr = 0.0, tf = 0.0, br = 0.0, bf = 0.0, er = 0.0, ef = 0.0, sum = 0.0, e;
+	double rl = 1e300, rh = 0.0, fl = 1e300, fh = 0.0;     /* 刻みで見た / 元の、赤・遠赤それぞれの比の範囲 */
 	int    ie, il;
 
 	if (p->dlam > 10.0 + 1e-9) return;            /* 刻みの警告が別に出る */
@@ -86,12 +87,27 @@ static void warn_rfr(ppfd_t *p)
 		bf += em->flux * f;
 		er += em->flux * fabs(r - s->bred);
 		ef += em->flux * fabs(f - s->bfr);
+		if ((em->flux > 0.0) && ((s->bred > 1e-6) || (r > 1e-6))) {
+			const double q = (s->bred > 0.0) ? (r / s->bred) : 1e300;
+			rl = fmin(rl, q);
+			rh = fmax(rh, q);
+		}
+		if ((em->flux > 0.0) && ((s->bfr > 1e-6) || (f > 1e-6))) {
+			const double q = (s->bfr > 0.0) ? (f / s->bfr) : 1e300;
+			fl = fmin(fl, q);
+			fh = fmax(fh, q);
+		}
 	}
 	/* 範囲が遠赤の帯域を全く含まなければ、比は「決まらない」と測定面ごとに出る */
 	if (p->lam[p->nlam - 1] + (0.5 * p->dlam) <= 725.0) return;
 	/* 遠赤か赤がほとんど無い光源では R:FR を使わないので黙っている */
 	if ((sum <= 0.0) || (((tf > bf) ? tf : bf) < 1e-3 * sum) || (((tr > br) ? tr : br) < 1e-3 * sum)) return;
 	e = (er / ((tr > br) ? tr : br)) + (ef / ((tf > bf) ? tf : bf));
+	/*
+	同じ向きの誤差は比で打ち消し合う。どの灯具の光がどう混ざっても、比のずれは
+	(赤の比の範囲) / (遠赤の比の範囲) に収まる (スペクトルが 1 種類なら厳密)。
+	*/
+	if ((rl > 0.0) && (fl > 0.0) && (rh < 1e6) && (fh < 1e6)) e = fmin(e, fmax((rh / fl) - 1.0, 1.0 - (rl / fh)));
 	if (e <= 0.05) return;
 	if ((tf > 0.0) && (bf > 0.0) && (tr > 0.0)) {
 		plog(p, "  * warning : R:FR is not resolved by the wavelength grid : %.4g for the lamps as computed, %.4g for their "
@@ -132,6 +148,13 @@ void output_log(ppfd_t *p)
 	if (has_mirror(p) && (p->mc_n <= 0) && p->canopy.on && !p->canopy.scatter) {
 		plog(p, "light cut after the last bounce = %.3e W (%.2f %% of the flux)\n",
 			p->spec_cut, (p->flux_total > 0.0) ? (100.0 * p->spec_cut / p->flux_total) : 0.0);
+	}
+	for (ie = 0; ie < p->nemit - p->nimage; ie++) {
+		/* 傾けた面光源は w の向きを取り違えやすい */
+		const emitter_t *e = &p->emit[ie];
+		if ((e->nu * e->nv <= 1) || (fabs(e->dir.z) >= DIR_VERT)) continue;
+		plog(p, "area lamp %d  : w (%g m) runs along (%.3g %.3g %.3g), h (%g m) along (%.3g %.3g %.3g)\n", ie + 1,
+			e->wsize, e->ax.x, e->ax.y, e->ax.z, e->hsize, e->ay.x, e->ay.y, e->ay.z);
 	}
 	plog(p, "photoperiod  : %g h/day\n", p->photoperiod);
 	for (ie = 0; ie < p->nocc; ie++) {

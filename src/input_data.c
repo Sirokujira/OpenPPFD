@@ -186,7 +186,7 @@ static void copy_name(ppfd_t *p, char *dst, const char *src)
 {
 	if (strlen(src) > NAMELEN - 1) {
 		char msg[80];
-		sprintf(msg, "name longer than %d characters", NAMELEN - 1);
+		sprintf(msg, "name longer than %d bytes", NAMELEN - 1);
 		input_bad(p, msg, src);
 	}
 	strncpy(dst, src, NAMELEN - 1);
@@ -207,6 +207,9 @@ static void table_cover(ppfd_t *p, const double *xl, int n, const char *name)
 	if (n < 2) return;                      /* 1 点だけの表は一定の値のつもり */
 	if (xl[n - 1] < 20.0) {
 		input_bad(p, "wavelengths must be in nm (micrometres?)", name);
+	}
+	else if ((xl[n - 1] < p->lam0) || (xl[0] > end)) {
+		input_bad(p, "the table lies outside the computed wavelength range", name);
 	}
 	else if ((xl[0] > glo + 10.0) || (xl[n - 1] < ghi - 10.0)) {
 		sprintf(msg, "material %.40s : the table covers %g - %g nm; its end values are held over the rest of %g - %g nm",
@@ -230,7 +233,7 @@ static int table_ascending(ppfd_t *p, const double *xl, int n, const char *name)
 
 /*
 表のファイルの 1 行を数値に分ける。区切りは空白・タブ・セミコロン・コンマ
-(分光器の CSV)。戻り値 = 読めた値の数 (最大 3、4 列目から先は見ない)。
+(分光器の CSV)。戻り値 = 読めた値の数 (最大 4、5 列目から先は見ない)。
 読めない文字があれば *bad にその場所を返す。
 
 コンマは小数点にも使われる (欧州の分光器の "400 0,5")。sscanf で読むと整数部
@@ -267,7 +270,7 @@ static int split_table_line(char *buf, double *v, const char **bad)
 		return 0;
 	}
 
-	for (q = strtok(buf, " \t\r\n;,"); (q != NULL) && (n < 3); q = strtok(NULL, " \t\r\n;,")) {
+	for (q = strtok(buf, " \t\r\n;,"); (q != NULL) && (n < 4); q = strtok(NULL, " \t\r\n;,")) {
 		char *end;
 		v[n] = strtod(q, &end);
 		if ((*end != '\0') || !((v[n] - v[n]) == 0.0)) {
@@ -295,7 +298,7 @@ static int read_tablefile(ppfd_t *p, const char *path, double **xl, double **y1,
 	if (fp == NULL) return 0;
 
 	while ((rc = read_line(fp, buf, sizeof(buf))) != 0) {
-		double      v[3] = {0.0, 0.0, 0.0};
+		double      v[4] = {0.0, 0.0, 0.0, 0.0};
 		const char *bad;
 		int         nv;
 		line++;
@@ -314,6 +317,16 @@ static int read_tablefile(ppfd_t *p, const char *path, double **xl, double **y1,
 				: ((nv == 0) && (strchr(bad, ',') != NULL))
 					? "decimal comma? (use a point, or commas only as separators)" : "not a number",
 				(bad == NULL) ? buf : bad);
+			p->ninbad++;
+			fclose(fp);
+			free(a);
+			free(b);
+			free(c);
+			return 0;
+		}
+		if ((nv > maxcol) && (maxcol == 3)) {
+			/* 吸収率を挟んだ表 (λ R A T) の 3 列目を τ と読むと、葉が何倍も光を通す */
+			fprintf(stderr, "*** %s : line %d : more than 3 columns (a material file takes lambda, rho, tau)\n", path, line);
 			p->ninbad++;
 			fclose(fp);
 			free(a);
@@ -731,12 +744,20 @@ static int build_spectrum(ppfd_t *p, spec_t *s, char **tok, int ntok, int k)
 			return 1;
 		}
 		if (neg > 0.01 * pos) {
-			sprintf(msg, "spectrum \"%s\" : negative values (%.3g %% of the total) are taken as 0",
+			sprintf(msg, "spectrum \"%.60s\" : negative values (%.3g %% of the total) are taken as 0",
 				s->name, 100.0 * neg / pos);
 			input_warn(p, msg);
 		}
-		if (ext > 0.01 * pos) {
-			sprintf(msg, "spectrum \"%s\" : the table covers %g - %g nm; its end values are held outside, which "
+		if ((n > 1) && (xl[n - 1] < 20.0)) {
+			input_bad(p, "wavelengths must be in nm (micrometres?)", s->name);
+		}
+		else if ((xl[n - 1] < glo) || (xl[0] > ghi)) {
+			sprintf(msg, "spectrum \"%.60s\" : the table covers %g - %g nm, outside the computed range; it gives no light",
+				s->name, xl[0], xl[n - 1]);
+			input_warn(p, msg);
+		}
+		else if (ext > 0.01 * pos) {
+			sprintf(msg, "spectrum \"%.60s\" : the table covers %g - %g nm; its end values are held outside, which "
 				"is %.3g %% of the flux (add points with 0)", s->name, xl[0], xl[n - 1], 100.0 * ext / pos);
 			input_warn(p, msg);
 		}
@@ -794,7 +815,8 @@ static void make_frame(emitter_t *e)
 	vec3_t t;
 	double s;
 
-	if (fabs(v_dot(e->dir, up)) > 0.9) up = v_make(1, 0, 0);
+	/* 真上・真下だけ w を y 方向にする (傾けた器具では w は水平) */
+	if (fabs(e->dir.z) >= DIR_VERT) up = v_make(1, 0, 0);
 	e->ax = v_unit(v_cross(up, e->dir));
 	e->ay = v_unit(v_cross(e->dir, e->ax));
 
@@ -894,7 +916,7 @@ static int emitter_options(ppfd_t *p, emitter_t *e, char **tok, int ntok, int k)
 			/* 放射束をカタログの PPF [µmol/s] で与える (W 欄は無視される) */
 			const double q = numf(p, tok[k + 1]);
 			e->flux = flux_from_ppf(p, e->ispec, q);
-			if ((q > 0.0) && (e->flux <= 0.0)) {
+			if ((q > 0.0) && ((e->flux <= 0.0) || (p->spec[e->ispec].fin < 1e-9))) {
 				/* 遠赤だけの光源など。以前は放射束 0 (消灯) として計算していた */
 				input_bad(p, "ppf given for a spectrum that emits no light in 400-700 nm", p->spec[e->ispec].name);
 			}
@@ -904,7 +926,7 @@ static int emitter_options(ppfd_t *p, emitter_t *e, char **tok, int ntok, int k)
 		else if (streq_ci(tok[k], "lumens") && (k + 1 < ntok)) {
 			const double q = numf(p, tok[k + 1]);
 			e->flux = flux_from_lm(p, e->ispec, q);
-			if ((q > 0.0) && (e->flux <= 0.0)) {
+			if ((q > 0.0) && ((e->flux <= 0.0) || (p->spec[e->ispec].fin < 1e-9))) {
 				/* 遠赤だけの光源など。以前は放射束 0 (消灯) として計算していた */
 				input_bad(p, "lumens given for a spectrum that emits no visible light", p->spec[e->ispec].name);
 			}
@@ -987,18 +1009,7 @@ static double emit_frac_back(const ppfd_t *p, const emitter_t *e, vec3_t ns)
 		for (ip = 0; ip < np; ip++) {
 			const double ph = (ip + 0.5) * (2.0 * PI / np);
 			const vec3_t d = v_add(v_scale(w, ct), v_add(v_scale(t1, st * cos(ph)), v_scale(t2, st * sin(ph))));
-			double I;
-			if (e->idist >= 0) {
-				I = photdist_dir(p, e, d);
-			}
-			else if (e->mexp < 0.0) {
-				I = 1.0 / (4.0 * PI);
-			}
-			else {
-				const double cs = v_dot(e->dir, d);
-				I = (cs <= 0.0) ? 0.0 : ((e->mexp + 1.0) / (2.0 * PI) * pow(cs, e->mexp));
-			}
-			f += I * dom;
+			f += emit_intensity(p, e, d) * dom;
 		}
 	}
 	return f;
@@ -1020,6 +1031,17 @@ static int check_emitter_surfaces(const ppfd_t *p)
 
 	for (ie = 0; ie < p->nemit; ie++) {
 		const emitter_t *e = &p->emit[ie];
+		/* 面光源の角 : 分割した点だけを見ると、はみ出した器具が分割の細かさしだいで通る */
+		for (iu = 0; (iu < 4) && (e->nu * e->nv > 1); iu++) {
+			const vec3_t q = v_add(e->pos, v_add(v_scale(e->ax, ((iu % 2) ? 0.5 : -0.5) * e->wsize),
+			                                     v_scale(e->ay, ((iu / 2) ? 0.5 : -0.5) * e->hsize)));
+			if ((q.x < -tol) || (q.y < -tol) || (q.z < -tol)
+			 || (q.x > p->Lx + tol) || (q.y > p->Ly + tol) || (q.z > p->Lz + tol)) {
+				fprintf(stderr, "*** light source %d : its corner (%g, %g, %g) is outside the chamber "
+					"(size <w> <h> : w runs along (%.3g, %.3g, %.3g))\n", ie + 1, q.x, q.y, q.z, e->ax.x + 0.0, e->ax.y + 0.0, e->ax.z + 0.0);
+				return 1;
+			}
+		}
 		for (iv = 0; iv < e->nv; iv++) {
 			for (iu = 0; iu < e->nu; iu++) {
 				vec3_t sp = e->pos;
@@ -1338,6 +1360,9 @@ int input_data(FILE *fp, ppfd_t *p)
 				fprintf(stderr, "*** cannot read actionspectrum file : %s\n", token[3]);
 				ierr = 1;
 			}
+		}
+		else if (!strcmp(token[0], "actionspectrum") && (ntok >= 4)) {
+			input_bad(p, "expected actionspectrum = file <path>", token[2]);
 		}
 	}
 	if (ierr || (p->ninbad > 0)) return 1;
@@ -1838,7 +1863,7 @@ int input_data(FILE *fp, ppfd_t *p)
 				panel_t pn;
 				vec3_t  c;
 				memset(&pn, 0, sizeof(pn));
-				snprintf(pn.name, NAMELEN, "%s.%d", cy.name, k);
+				snprintf(pn.name, NAMELEN, "%.100s.%d", cy.name, k);
 				pn.org = v_add(a0, va);
 				pn.eu  = v_sub(a1, a0);
 				pn.ev  = v_sub(vb, va);
