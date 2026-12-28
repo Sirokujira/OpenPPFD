@@ -1314,6 +1314,172 @@ static void warn_unknown_key(ppfd_t *p, const char *key, int line)
 	input_warn(p, msg);
 }
 
+/*
+leafscatter = on で計算できる置き方か (できなければ理由を書いて 1)。quiet は、警告が
+leafscatter を勧めてよいかを確かめるときに使う (leafscatter_allowed)。
+*/
+static int leafscatter_check(ppfd_t *p, int quiet)
+{
+	int j, k;
+
+	/*
+	散乱モデルではスラブごとに 1 本のカラム (水平範囲 = 床面積) を解く。
+	段ごとに断面全体のスラブなら、隣り合う段と向かい合う面どうしで
+	拡散光をやりとりする (canopy_setup の cxup / cxdn)。栽培ベッドの段
+	(範囲を限ったスラブ、または同じ高さに並ぶ複数のスラブ) は :
+	  - 上下の面と、通路に面した側面から散乱光が出る (canopy.c の
+	    spread_faces)
+	  - 隣の段との間に断面いっぱいの棚板を要求する (ベッドの面から出た
+	    光が通路を抜けて別の段のベッドを通る経路を運べないため)
+	  - 床・天井の鏡面とは併用させない (面の鏡像が別のベッドの面へ戻る
+	    経路を持たない)。床・天井・トレイに乗るのは可 (上の resttop / restbot)
+	*/
+	const int zmir = (p->mat[p->wallmat[4]].rhos > 0.0) || (p->mat[p->wallmat[5]].rhos > 0.0);
+	/*
+	群落の中を通る遮蔽物・斜めの板は弾く。散乱場はスラブごとに 1 本の鉛直
+	カラムで、カラムの中に遮るものを持たないので、群落を横切る棚板があると
+	散乱光がカラムの中を通って棚板の向こうへ出る (光源が棚板の下だけでも
+	上の測定面に 0.11 umol/m2/s)。棚板の高さで群落を 2 枚に割れば段として
+	正しく扱える (面が棚板に乗る : 検証 (ad))。光子追跡 (montecarlo) は
+	群落を 3 次元で追うのでこの制限は無い。
+	*/
+	{
+		const double tol = 1e-9 * (p->Lx + p->Ly + p->Lz);
+		int io;
+		for (j = 0; j < p->nslab; j++) {
+			const cslab_t *c = &p->slab[j];
+			const double slo[3] = {c->x0, c->y0, c->zbot}, shi[3] = {c->x1, c->y1, c->ztop};
+			for (io = 0; io < p->nocc; io++) {
+				const occluder_t *o = &p->occ[io];
+				const double lo[3] = {o->x0, o->y0, o->z0}, hi[3] = {o->x1, o->y1, o->z1};
+				int ax, in = 1;
+				for (ax = 0; ax < 3; ax++) {
+					if (hi[ax] - lo[ax] <= 1e-12) {
+						/* 厚さ 0 の向き : 板の平面が群落の内側を通るか */
+						if (!((lo[ax] > slo[ax] + tol) && (lo[ax] < shi[ax] - tol))) in = 0;
+					}
+					else {
+						const double w = ((hi[ax] < shi[ax]) ? hi[ax] : shi[ax]) - ((lo[ax] > slo[ax]) ? lo[ax] : slo[ax]);
+						if (w <= tol) in = 0;
+					}
+				}
+				if (in) {
+					if (!quiet) fprintf(stderr, "*** leafscatter : occluder \"%s\" passes through the canopy z = %g..%g\n",
+						o->name, c->zbot, c->ztop);
+					if (!quiet) fprintf(stderr, "    (split the canopy at the occluder into separate canopy lines, "
+						"or use montecarlo)\n");
+					return 1;
+				}
+			}
+			for (io = 0; io < p->npanel; io++) {
+				double ilo[3], ihi[3];
+				int ax;
+				for (ax = 0; ax < 3; ax++) {
+					ilo[ax] = slo[ax] + tol;
+					ihi[ax] = shi[ax] - tol;
+				}
+				if (panel_box_area(&p->panel[io], ilo, ihi) > tol * tol) {
+					if (!quiet) fprintf(stderr, "*** leafscatter : panel \"%s\" passes through the canopy z = %g..%g\n",
+						p->panel[io].name, c->zbot, c->ztop);
+					if (!quiet) fprintf(stderr, "    (split the canopy at the panel, move the panel out, or use montecarlo)\n");
+					return 1;
+				}
+			}
+		}
+	}
+	/*
+	面が何かに乗っているか。同一平面で向かい合う面 (床・棚板の上面など)
+	が面を全部覆えば、面から出る散乱光はそのパッチがそのまま受け、面は
+	ほかのどこからも見えない (canopy_setup / gather_target)。一部だけ
+	覆うなら、覆われていない部分だけを他へ配る経路を持たないので弾く
+	(以前は覆われた部分の光が棚板を素通りして下の段へ漏れていた)。
+	*/
+	for (j = 0; j < p->nslab; j++) {
+		cslab_t *c = &p->slab[j];
+		const double ac = (c->x1 - c->x0) * (c->y1 - c->y0);
+		int side;
+		for (side = 0; side < 2; side++) {
+			const double cov = face_cover(p, c, side);
+			if (cov > ac * (1.0 + 1e-9)) {
+				if (!quiet) fprintf(stderr, "*** leafscatter : surfaces under/over the canopy face z = %g overlap\n",
+					side ? c->ztop : c->zbot);
+				return 1;
+			}
+			if (cov >= ac * (1.0 - 1e-9)) {
+				if (side) c->resttop = 1;
+				else      c->restbot = 1;
+			}
+			else if (cov > ac * 1e-9) {
+				if (!quiet) fprintf(stderr, "*** leafscatter : the canopy %s face z = %g rests only partly on a surface "
+					"(%.4g of %.4g m2)\n", side ? "top" : "bottom", side ? c->ztop : c->zbot, cov, ac);
+				if (!quiet) fprintf(stderr, "    (make the shelf/tray cover the canopy footprint, or leave a gap)\n");
+				return 1;
+			}
+		}
+	}
+	for (j = 0; j < p->nslab; j++) {
+		int bedtier = !p->slab[j].full;
+		for (k = 0; k < p->nslab; k++) {
+			if ((k != j) && (p->slab[k].tier == p->slab[j].tier)) bedtier = 1;
+		}
+		/* 段どうしの高さ範囲は重ならない (並んだベッドは同じ範囲) */
+		for (k = 0; k < p->nslab; k++) {
+			if ((p->slab[k].tier != p->slab[j].tier)
+			 && (p->slab[k].zbot < p->slab[j].ztop - EPS) && (p->slab[j].zbot < p->slab[k].ztop - EPS)) {
+				if (!quiet) fprintf(stderr, "*** leafscatter : canopy beds side by side must share one height range "
+					"(z = %g..%g and %g..%g)\n", p->slab[j].zbot, p->slab[j].ztop,
+					p->slab[k].zbot, p->slab[k].ztop);
+				return 1;
+			}
+		}
+		if (!bedtier) continue;
+		if (zmir) {
+			if (!quiet) fprintf(stderr, "*** leafscatter : canopy beds (or leafdiv) cannot be combined with a specular floor/ceiling\n");
+			return 1;
+		}
+		/* 隣の段との間の棚板 */
+		for (k = 0; k < p->nslab; k++) {
+			double zlo, zhi;
+			int    io, shelf = 0;
+			if ((p->slab[k].tier != p->slab[j].tier + 1) && (p->slab[k].tier != p->slab[j].tier - 1)) continue;
+			zlo = (p->slab[k].tier > p->slab[j].tier) ? p->slab[k].ztop : p->slab[j].ztop;
+			zhi = (p->slab[k].tier > p->slab[j].tier) ? p->slab[j].zbot : p->slab[k].zbot;
+			for (io = 0; io < p->nocc; io++) {
+				const occluder_t *o = &p->occ[io];
+				if ((o->x0 <= EPS) && (o->x1 >= p->Lx - EPS) && (o->y0 <= EPS) && (o->y1 >= p->Ly - EPS)
+				 && (o->z0 >= zlo - EPS) && (o->z1 <= zhi + EPS)) {
+					shelf = 1;
+					break;
+				}
+			}
+			if (!shelf) {
+				if (!quiet) fprintf(stderr, "*** leafscatter with canopy beds (or leafdiv) needs a shelf (occluder) covering the "
+					"whole cross-section between z = %g and %g\n", zlo, zhi);
+				return 1;
+			}
+		}
+	}
+	return 0;
+}
+
+int leafscatter_allowed(ppfd_t *p)
+{
+	int *r = (int *)xmalloc(((size_t)p->nslab * 2 + 1) * sizeof(int));
+	int j, ok;
+
+	for (j = 0; j < p->nslab; j++) {
+		r[2 * j] = p->slab[j].resttop;
+		r[(2 * j) + 1] = p->slab[j].restbot;
+	}
+	ok = !leafscatter_check(p, 1);
+	for (j = 0; j < p->nslab; j++) {
+		p->slab[j].resttop = r[2 * j];
+		p->slab[j].restbot = r[(2 * j) + 1];
+	}
+	free(r);
+	return ok;
+}
+
 /* 1 度しか書けないキー (2 度書くと後の値だけが効く) */
 #define NSINGLE 15
 static const char *single_key[NSINGLE] = {
@@ -2398,10 +2564,10 @@ int input_data(FILE *fp, ppfd_t *p)
 		波長ごとの重みが段ごとに変わり、パッチ対の経路長を 1 個のスカラに
 		まとめられなくなる。leafscatter = on ではビームを素の遮断 k = G a
 		(波長によらない) で運び、ω は段ごとのカラムにしか現れないので、
-		段ごとに違う葉材料 (段ごとに違う作物) を置ける。
+		段ごとに違う葉材料 (段ごとに違う作物) を置ける。光子追跡も段ごとの葉で追う。
 		*/
 		for (j = 1; j < p->nslab; j++) {
-			if ((p->slab[j].imat != p->slab[0].imat) && !p->canopy.scatter) {
+			if ((p->slab[j].imat != p->slab[0].imat) && !p->canopy.scatter && (p->mc_n <= 0)) {
 				fprintf(stderr, "*** canopy slabs with different leaf materials (\"%s\" != \"%s\") "
 					"need leafscatter = on\n", p->mat[p->slab[j].imat].name, p->mat[p->slab[0].imat].name);
 				fprintf(stderr, "    (without scattering the extinction G a sqrt(1-omega) depends on the "
@@ -2529,145 +2695,7 @@ int input_data(FILE *fp, ppfd_t *p)
 				}
 			}
 		}
-		if (p->canopy.scatter) {
-			/*
-			散乱モデルではスラブごとに 1 本のカラム (水平範囲 = 床面積) を解く。
-			段ごとに断面全体のスラブなら、隣り合う段と向かい合う面どうしで
-			拡散光をやりとりする (canopy_setup の cxup / cxdn)。栽培ベッドの段
-			(範囲を限ったスラブ、または同じ高さに並ぶ複数のスラブ) は :
-			  - 上下の面と、通路に面した側面から散乱光が出る (canopy.c の
-			    spread_faces)
-			  - 隣の段との間に断面いっぱいの棚板を要求する (ベッドの面から出た
-			    光が通路を抜けて別の段のベッドを通る経路を運べないため)
-			  - 床・天井の鏡面とは併用させない (面の鏡像が別のベッドの面へ戻る
-			    経路を持たない)。床・天井・トレイに乗るのは可 (上の resttop / restbot)
-			*/
-			const int zmir = (p->mat[p->wallmat[4]].rhos > 0.0) || (p->mat[p->wallmat[5]].rhos > 0.0);
-			/*
-			群落の中を通る遮蔽物・斜めの板は弾く。散乱場はスラブごとに 1 本の鉛直
-			カラムで、カラムの中に遮るものを持たないので、群落を横切る棚板があると
-			散乱光がカラムの中を通って棚板の向こうへ出る (光源が棚板の下だけでも
-			上の測定面に 0.11 umol/m2/s)。棚板の高さで群落を 2 枚に割れば段として
-			正しく扱える (面が棚板に乗る : 検証 (ad))。光子追跡 (montecarlo) は
-			群落を 3 次元で追うのでこの制限は無い。
-			*/
-			if (p->mc_n <= 0) {
-				const double tol = 1e-9 * (p->Lx + p->Ly + p->Lz);
-				int io;
-				for (j = 0; j < p->nslab; j++) {
-					const cslab_t *c = &p->slab[j];
-					const double slo[3] = {c->x0, c->y0, c->zbot}, shi[3] = {c->x1, c->y1, c->ztop};
-					for (io = 0; io < p->nocc; io++) {
-						const occluder_t *o = &p->occ[io];
-						const double lo[3] = {o->x0, o->y0, o->z0}, hi[3] = {o->x1, o->y1, o->z1};
-						int ax, in = 1;
-						for (ax = 0; ax < 3; ax++) {
-							if (hi[ax] - lo[ax] <= 1e-12) {
-								/* 厚さ 0 の向き : 板の平面が群落の内側を通るか */
-								if (!((lo[ax] > slo[ax] + tol) && (lo[ax] < shi[ax] - tol))) in = 0;
-							}
-							else {
-								const double w = ((hi[ax] < shi[ax]) ? hi[ax] : shi[ax]) - ((lo[ax] > slo[ax]) ? lo[ax] : slo[ax]);
-								if (w <= tol) in = 0;
-							}
-						}
-						if (in) {
-							fprintf(stderr, "*** leafscatter : occluder \"%s\" passes through the canopy z = %g..%g\n",
-								o->name, c->zbot, c->ztop);
-							fprintf(stderr, "    (split the canopy at the occluder into separate canopy lines, "
-								"or use montecarlo)\n");
-							return 1;
-						}
-					}
-					for (io = 0; io < p->npanel; io++) {
-						double ilo[3], ihi[3];
-						int ax;
-						for (ax = 0; ax < 3; ax++) {
-							ilo[ax] = slo[ax] + tol;
-							ihi[ax] = shi[ax] - tol;
-						}
-						if (panel_box_area(&p->panel[io], ilo, ihi) > tol * tol) {
-							fprintf(stderr, "*** leafscatter : panel \"%s\" passes through the canopy z = %g..%g\n",
-								p->panel[io].name, c->zbot, c->ztop);
-							fprintf(stderr, "    (split the canopy at the panel, move the panel out, or use montecarlo)\n");
-							return 1;
-						}
-					}
-				}
-			}
-			/*
-			面が何かに乗っているか。同一平面で向かい合う面 (床・棚板の上面など)
-			が面を全部覆えば、面から出る散乱光はそのパッチがそのまま受け、面は
-			ほかのどこからも見えない (canopy_setup / gather_target)。一部だけ
-			覆うなら、覆われていない部分だけを他へ配る経路を持たないので弾く
-			(以前は覆われた部分の光が棚板を素通りして下の段へ漏れていた)。
-			*/
-			for (j = 0; j < p->nslab; j++) {
-				cslab_t *c = &p->slab[j];
-				const double ac = (c->x1 - c->x0) * (c->y1 - c->y0);
-				int side;
-				for (side = 0; side < 2; side++) {
-					const double cov = face_cover(p, c, side);
-					if (cov > ac * (1.0 + 1e-9)) {
-						fprintf(stderr, "*** leafscatter : surfaces under/over the canopy face z = %g overlap\n",
-							side ? c->ztop : c->zbot);
-						return 1;
-					}
-					if (cov >= ac * (1.0 - 1e-9)) {
-						if (side) c->resttop = 1;
-						else      c->restbot = 1;
-					}
-					else if (cov > ac * 1e-9) {
-						fprintf(stderr, "*** leafscatter : the canopy %s face z = %g rests only partly on a surface "
-							"(%.4g of %.4g m2)\n", side ? "top" : "bottom", side ? c->ztop : c->zbot, cov, ac);
-						fprintf(stderr, "    (make the shelf/tray cover the canopy footprint, or leave a gap)\n");
-						return 1;
-					}
-				}
-			}
-			for (j = 0; j < p->nslab; j++) {
-				int bedtier = !p->slab[j].full;
-				for (k = 0; k < p->nslab; k++) {
-					if ((k != j) && (p->slab[k].tier == p->slab[j].tier)) bedtier = 1;
-				}
-				/* 段どうしの高さ範囲は重ならない (並んだベッドは同じ範囲) */
-				for (k = 0; k < p->nslab; k++) {
-					if ((p->slab[k].tier != p->slab[j].tier)
-					 && (p->slab[k].zbot < p->slab[j].ztop - EPS) && (p->slab[j].zbot < p->slab[k].ztop - EPS)) {
-						fprintf(stderr, "*** leafscatter : canopy beds side by side must share one height range "
-							"(z = %g..%g and %g..%g)\n", p->slab[j].zbot, p->slab[j].ztop,
-							p->slab[k].zbot, p->slab[k].ztop);
-						return 1;
-					}
-				}
-				if (!bedtier) continue;
-				if (zmir) {
-					fprintf(stderr, "*** leafscatter : canopy beds (or leafdiv) cannot be combined with a specular floor/ceiling\n");
-					return 1;
-				}
-				/* 隣の段との間の棚板 */
-				for (k = 0; k < p->nslab; k++) {
-					double zlo, zhi;
-					int    io, shelf = 0;
-					if ((p->slab[k].tier != p->slab[j].tier + 1) && (p->slab[k].tier != p->slab[j].tier - 1)) continue;
-					zlo = (p->slab[k].tier > p->slab[j].tier) ? p->slab[k].ztop : p->slab[j].ztop;
-					zhi = (p->slab[k].tier > p->slab[j].tier) ? p->slab[j].zbot : p->slab[k].zbot;
-					for (io = 0; io < p->nocc; io++) {
-						const occluder_t *o = &p->occ[io];
-						if ((o->x0 <= EPS) && (o->x1 >= p->Lx - EPS) && (o->y0 <= EPS) && (o->y1 >= p->Ly - EPS)
-						 && (o->z0 >= zlo - EPS) && (o->z1 <= zhi + EPS)) {
-							shelf = 1;
-							break;
-						}
-					}
-					if (!shelf) {
-						fprintf(stderr, "*** leafscatter with canopy beds (or leafdiv) needs a shelf (occluder) covering the "
-							"whole cross-section between z = %g and %g\n", zlo, zhi);
-						return 1;
-					}
-				}
-			}
-		}
+		if (p->canopy.scatter && (p->mc_n <= 0) && leafscatter_check(p, 0)) return 1;
 	}
 
 	/*

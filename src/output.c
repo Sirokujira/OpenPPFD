@@ -130,16 +130,16 @@ static void warn_band_edges(ppfd_t *p)
 
 /*
 全部の灯具の光を合わせた R:FR が合っていても、棚で仕切った段のように一部の灯具だけが
-照らす面ではずれうる。面ごとに、スペクトル別の直接光から正しい比を見積もって比べる。
-反射光しか届かない面は、裏向きの面に届く直接光で代える。
+照らす面ではずれうる。面ごとに、スペクトル別の直接光と反射光 (lamp_light) から正しい比を
+見積もって比べる。直接光だけで見ると、上向きの灯具で反射光だけが届く段の +43% を見落とす。
 */
 static void warn_rfr_targets(ppfd_t *p)
 {
 	const int ns = p->nspec, nreal = p->nemit;
 	double  *r = (double *)xcalloc((size_t)ns * 2, sizeof(double)), *f = &r[ns];
-	double  *E = (double *)xmalloc((size_t)p->nlam * sizeof(double));
+	double  *T;                     /* [スペクトル][測定面][nlam] 灯具のスペクトルごとの、面に届く光 */
 	ppfd_t  *q = (ppfd_t *)xmalloc(sizeof(ppfd_t));
-	int      is, it, ie, k, il, side, bad = 0;
+	int      is, it, ie, il, bad = 0;
 
 	*q = *p;
 	q->emit = (emitter_t *)xmalloc((size_t)(nreal + 1) * sizeof(emitter_t));
@@ -152,46 +152,51 @@ static void warn_rfr_targets(ppfd_t *p)
 		if ((fabs(r[is] - p->spec[is].bred) > 0.02 * fmax(r[is], p->spec[is].bred))
 		 || (fabs(f[is] - p->spec[is].bfr) > 0.02 * fmax(f[is], p->spec[is].bfr))) bad = 1;
 	}
+	T = (double *)xcalloc((size_t)ns * p->ntarget * p->nlam + 1, sizeof(double));
+	for (is = 0; bad && (is < ns); is++) {
+		q->nemit = 0;
+		for (ie = 0; ie < nreal; ie++) {
+			if (p->emit[ie].ispec == is) q->emit[q->nemit++] = p->emit[ie];
+		}
+		if (q->nemit > 0) lamp_light(p, q, &T[(size_t)is * p->ntarget * p->nlam]);
+	}
 	for (it = 0; bad && (it < p->ntarget); it++) {
 		const target_t *t = &p->target[it];
 		double cr = 0.0, cf = 0.0, tr = 0.0, tf = 0.0, tot = 0.0;    /* 計算の / 正しい 赤と遠赤 */
-		for (side = 1; (side >= -1) && (tot <= 0.0); side -= 2) {
-			for (is = 0; is < ns; is++) {
-				double er = 0.0, ef = 0.0, es = 0.0;
-				q->nemit = 0;
-				for (ie = 0; ie < nreal; ie++) {
-					if (p->emit[ie].ispec == is) q->emit[q->nemit++] = p->emit[ie];
-				}
-				if (q->nemit == 0) continue;
-				for (k = 0; k < 25; k++) {
-					const double a = ((k % 5) + 0.4871) / 5, b = ((k / 5) + 0.5113) / 5;
-					memset(E, 0, (size_t)p->nlam * sizeof(double));
-					direct_point(q, v_add(t->org, v_add(v_scale(t->eu, a), v_scale(t->ev, b))), v_scale(t->n, side), E);
-					for (il = 0; il < p->nlam; il++) {
-						const double w = E[il] * p->lam[il];
-						er += w * band_weight(p, il, 655.0, 665.0);
-						ef += w * band_weight(p, il, 725.0, 735.0);
-						es += w;
-					}
-				}
-				tot += es;
-				cr += er;
-				cf += ef;
-				/* 刻みで 0 になった帯域は、その光の全体に対する割合で補う */
-				tr += (r[is] > 0.0) ? (er * p->spec[is].bred / r[is]) : (es * p->spec[is].bred);
-				tf += (f[is] > 0.0) ? (ef * p->spec[is].bfr / f[is]) : (es * p->spec[is].bfr);
+		for (is = 0; is < ns; is++) {
+			const double *E = &T[(((size_t)is * p->ntarget) + it) * p->nlam];
+			double er = 0.0, ef = 0.0, es = 0.0;
+			for (il = 0; il < p->nlam; il++) {
+				const double w = E[il] * p->lam[il];
+				er += w * band_weight(p, il, 655.0, 665.0);
+				ef += w * band_weight(p, il, 725.0, 735.0);
+				es += w;
 			}
+			tot += es;
+			cr += er;
+			cf += ef;
+			/* 刻みで 0 になった帯域は、その光の全体に対する割合で補う */
+			tr += (r[is] > 0.0) ? (er * p->spec[is].bred / r[is]) : (es * p->spec[is].bred);
+			tf += (f[is] > 0.0) ? (ef * p->spec[is].bfr / f[is]) : (es * p->spec[is].bfr);
+		}
+		if ((tot <= 0.0) && (p->mc_n > 0)) {
+			/* 光子追跡で直接光が届かない面 : どの光源の光がどれだけ混ざるか分からない */
+			plog(p, "  * warning : target \"%s\" : a lamp spectrum is not resolved by the wavelength grid in 655-665 or 725-735 nm; "
+				"R:FR may be off (use a finer step)\n", t->name);
+			fprintf(stderr, "*** warning : target \"%s\" : R:FR may not be resolved by the wavelength grid (use a finer wavelength step)\n",
+				t->name);
+			continue;
 		}
 		if ((tot <= 0.0) || (fmax(cr, tr) < 1e-3 * tot) || (fmax(cf, tf) < 1e-3 * tot)) continue;
 		if (fabs((cr * tf) - (tr * cf)) <= 0.05 * tr * cf) continue;
-		plog(p, "  * warning : target \"%s\" : R:FR of the lamps that light it is not resolved by the wavelength grid : %.4g as "
+		plog(p, "  * warning : target \"%s\" : R:FR of the light that reaches it is not resolved by the wavelength grid : %.4g as "
 			"computed, %.4g for their spectra (use a finer step)\n", t->name, (cf > 0.0) ? (cr / cf) : 0.0, (tf > 0.0) ? (tr / tf) : 0.0);
 		fprintf(stderr, "*** warning : target \"%s\" : R:FR is not resolved by the wavelength grid (use a finer wavelength step)\n",
 			t->name);
 	}
 	free(q->emit);
 	free(q);
-	free(E);
+	free(T);
 	free(r);
 }
 

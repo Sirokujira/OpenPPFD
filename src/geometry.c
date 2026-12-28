@@ -641,8 +641,10 @@ void setup_patch(ppfd_t *p)
 			npv[io] = snap_cuts(pu + pcap, pn->ndivv, pcl + npcl, ncv, 1e-9, &p->nsnap_moved, &p->nsnap_ins);
 			n += 2.0 * npu[io] * npv[io];            /* 表と裏 */
 		}
-		if ((n <= MAXPATCH) || (near == 0)) break;
-		p->nsnap_skip = 1;
+		if (near == 0) break;
+		if (n > MAXPATCH) p->nsnap_skip = 1;
+		else if (!spec_canopy_fits(p, n, p->specbounce)) p->nsnap_skip = 2;   /* 鏡面 + 群落の形態係数が多すぎる */
+		else break;
 	}
 	free(cl);
 

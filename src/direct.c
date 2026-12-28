@@ -139,7 +139,15 @@ void spec_fit_order(ppfd_t *p)
 /* これ以上 specbounce を増やせない (変換の数か入力の上限に届いている) か */
 int spec_at_cap(const ppfd_t *p)
 {
-	return (p->specbounce >= MAXBOUNCE) || (enum_transforms(p, NULL, 0, p->specbounce + 2) > MAXSPECT);
+	return (p->specbounce >= MAXBOUNCE) || (enum_transforms(p, NULL, 0, p->specbounce + 2) > MAXSPECT)
+	    || !spec_canopy_fits(p, (double)p->npatch, p->specbounce + 1);
+}
+
+/* 鏡面と群落を併用したとき、パッチ n 個・反射 ord 段の形態係数が上限に収まるか */
+int spec_canopy_fits(const ppfd_t *p, double n, int ord)
+{
+	if (!p->canopy.on || !has_mirror(p)) return 1;
+	return enum_transforms(p, NULL, 0, ord) * n * n <= (double)MAXFFS;
 }
 
 int has_mirror(const ppfd_t *p)

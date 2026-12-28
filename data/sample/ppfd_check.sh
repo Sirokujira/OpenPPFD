@@ -2942,6 +2942,262 @@ EOT
 } > "$WORK/bf9.ppfd"
 warned "lamp corner typed with 6 digits: accepted" bf9.ppfd 'outside the chamber' 0
 
+echo "== (bg) photon tracing : seeds, many layers, narrow beams, noise =="
+# seed 0 : 隣の光子が同じ乱数列を使わない (以前は白い壁で -8%)
+cat > "$WORK/bg1.ppfd" <<EOT
+OpenPPFD 1 0
+wavelength = 450 460 10
+chamber = 1 1 1
+patchdiv = 4 4
+spectrum = g mono 450
+material = w gray 0.98
+wall = all w
+led = 0.5 0.5 0.9 1 g
+target = t 0.3 8 8
+end
+EOT
+sed 's/^end/montecarlo = 100000 0\nend/' "$WORK/bg1.ppfd" > "$WORK/bg1m.ppfd"
+run bg1.ppfd
+v=$(sumval 5)
+run bg1m.ppfd
+chk "seed 0 in a white cavity == radiosity" "$(sumval 5)" "$v" 1.2e-2
+# 群落を 100 枚に分けて書いても 1 枚と同じ光子 (以前は 65 枚目から素通りした)
+cat > "$WORK/bg2.ppfd" <<EOT
+OpenPPFD 1 0
+wavelength = 550 560 10
+chamber = 1 1 1
+spectrum = g mono 555
+material = k gray 0
+material = lf gray 0.1 0.1
+wall = all k
+led = 0.5 0.5 0.95 1 g
+target = t 0.05 4 4
+montecarlo = 400000 3
+canopy = 0.9 0.1 6 0.5 lf
+end
+EOT
+{ sed '/^canopy/d; /^end/d' "$WORK/bg2.ppfd"
+awk 'BEGIN {for (i = 0; i < 100; i++) printf "canopy = %.10g %.10g 0.06 0.5 lf\n", 0.9 - 0.008 * i, 0.9 - 0.008 * (i + 1)}'
+echo end; } > "$WORK/bg2n.ppfd"
+run bg2.ppfd
+v=$(sumval 5)
+run bg2n.ppfd
+chk "100 touching layers == 1 slab" "$(sumval 5)" "$v" 1e-3
+# 細い実測配光 : 全球から選ぶと受理されず、軸へまっすぐ出していた
+iesn() {     # iesn <型> <鉛直角> <水平角> <光度...>
+	cat <<EOT
+IESNA:LM-63-2002
+TILT=NONE
+1 -1 1 $(echo $2 | wc -w) $(echo $3 | wc -w) $1 2 0 0 0
+1 1 0
+$2
+$3
+$4
+EOT
+}
+iesn 1 "0 0.2 0.4" "0" "1000 500 0" > "$WORK/bgc.ies"
+iesn 2 "-3 -1 0 2 4" "-2 0 1 5" "0 0 0 0 0  0 400 1000 300 0  0 200 700 100 0  0 0 0 0 0" > "$WORK/bgb.ies"
+iesn 3 "-30 -10 0 20 40" "-20 0 10 50" "0 0 0 0 0  0 400 1000 300 0  0 200 700 100 0  0 0 0 0 0" > "$WORK/bga.ies"
+cat > "$WORK/bg3.ppfd" <<EOT
+OpenPPFD 1 0
+wavelength = 550 560 10
+chamber = 1 1 1
+patchdiv = 4 4
+spectrum = g mono 555
+material = k gray 0
+wall = all k
+led = 0.5 0.5 0.9 1 g ies bgc.ies
+target = t 0.4 24 24 0.49912736 0.50087264 0.49912736 0.50087264
+end
+EOT
+sed 's/^end/montecarlo = 200000 1\nend/' "$WORK/bg3.ppfd" > "$WORK/bg3m.ppfd"
+run bg3.ppfd
+v=$(sumval 5)
+run bg3m.ppfd
+chk "narrow IES beam (0.2 deg) == direct" "$(sumval 5)" "$v" 1e-2
+for a in a b; do
+	if [ $a = a ]; then r="0 24 24 0.45 1 0.3 1"; else r="0 24 24 0.72 0.8 0.36 0.42"; fi
+	sed -e "s/^led .*/led = 0.4 0.3 0.9 1 g ies bg$a.ies rot 25 dir 0.4 0.1 -1/" -e "s/^target .*/target = t $r/" "$WORK/bg3.ppfd" > "$WORK/bg4.ppfd"
+	sed 's/^end/montecarlo = 400000 1\nend/' "$WORK/bg4.ppfd" > "$WORK/bg4m.ppfd"
+	run bg4.ppfd
+	cp "$WORK/ppfd_map_t.csv" "$WORK/bg4_t.csv"
+	v=$(sumval 5)
+	run bg4m.ppfd
+	chk "IES type $a, tilted and rotated == direct" "$(sumval 5)" "$v" 1e-2
+done
+# 光子追跡にはカラムの近似の制限が要らない : 高さと葉の違うベッド、鏡面の床
+cat > "$WORK/bg5.ppfd" <<EOT
+OpenPPFD 1 0
+wavelength = 650 740 10
+chamber = 1.2 0.8 0.8
+spectrum = q sum 660 20 1 730 20 0.5
+material = w gray 0.8
+material = m gray 0.1 specular 0.8
+material = l1 table 650:0.05:0.03 700:0.2:0.18 780:0.48:0.45
+material = l2 table 650:0.08:0.05 700:0.2:0.18 780:0.40:0.40
+wall = all w
+wall = floor m
+led = 0.6 0.4 0.75 2 q
+canopy = 0.4 0.1 3 0.5 l1 0.1 0.5 0.1 0.7
+canopy = 0.5 0.1 3 0.5 l2 0.7 1.1 0.1 0.7
+target = t 0.6 6 6
+montecarlo = 300000 2
+end
+EOT
+warned "beds of different leaves and heights: traced" bg5.ppfd 'warning' 0
+chkabs "  closure" "$(logval 'closure error')" 1e-6
+sed 's/^end/leafscatter = on\nend/' "$WORK/bg5.ppfd" > "$WORK/bg5s.ppfd"
+warned "  also with leafscatter = on" bg5s.ppfd 'warning' 0
+# 統計誤差 : 光子が足りなければ警告する
+sed 's/^montecarlo .*/montecarlo = 3000 2/' "$WORK/bg5.ppfd" > "$WORK/bg5n.ppfd"
+warned "too few photons: warned" bg5n.ppfd 'too few photons' 1
+
+echo "== (bh) canopies next to walls, shelves and other beds =="
+# 白い壁との間が狭い通路 : 側面へ入る反射光を数えないと R:FR が 9〜13% 高い (光子追跡 6e7 個の値と比べる)
+cat > "$WORK/bh1.ppfd" <<EOT
+OpenPPFD 1 0
+wavelength = 650 740 10
+chamber = 1.2 0.8 0.7
+patchdiv = 6 6
+spectrum = q sum 660 20 1 730 20 0.3
+material = w gray 0.88
+material = tray gray 0.35
+material = leaf table 650:0.05:0.02 660:0.05:0.02 690:0.10:0.08 700:0.22:0.20 720:0.42:0.42 740:0.45:0.45
+wall = all w
+wall = floor tray
+occluder = tr 0.1 1.1 0.1 0.7 0.08 0.1 tray
+canopy = 0.35 0.1 5 0.6 leaf 0.1 1.1 0.1 0.7
+led = 0.6 0.4 0.65 20 q size 0.6 1 4 6
+target = top 0.37 8 6 0.1 1.1 0.1 0.7
+target = fl 0.02 12 8
+sensor = side 0.02 0 0.1 0.02 0.8 0.1 0.02 0 0.35 12 6
+leafscatter = on
+end
+EOT
+run bh1.ppfd
+chk "narrow aisle, floor R:FR == traced" "$(sumrow fl 15)" 1.4345 0.05
+chk "  bed side R:FR == traced" "$(sumrow side 15)" 1.4170 0.05
+chkabs "  closure" "$(logval 'closure error')" 1e-3
+# 散乱しない葉では leafscatter の有無によらず同じ (以前は patchsub で棚の下が合わず、警告も出なかった)
+cat > "$WORK/bh2.ppfd" <<EOT
+OpenPPFD 1 0
+wavelength = 550 560 10
+chamber = 1.8 1.2 1.4
+patchdiv = 3 3
+spectrum = g mono 555
+material = k gray 0.05
+material = f gray 0.9
+material = lf gray 0 0
+wall = all k
+wall = floor f
+occluder = s0 0 1.4 0 1.2 0.07 0.07 f
+canopy = 0.35 0.07 1 0.5 lf 0 1.4 0 1.2
+led = 0.7 0.6 1 10 g size 0.05 0.9 1 6
+target = under 0.02 4 4 0 1.4 0 1.2
+patchsub = 2
+end
+EOT
+sed 's/^end/leafscatter = on\nend/' "$WORK/bh2.ppfd" > "$WORK/bh2s.ppfd"
+run bh2.ppfd
+v=$(sumval 5)
+run bh2s.ppfd
+chk "patchsub, black leaves: scatter on == off" "$(sumval 5)" "$v" 1e-4
+warned "  remaining error warned" bh2s.ppfd 'even with patchsub' 1
+# 上から 1 列の器具で照らした群落を、下や横から照らしたとは書かない
+cat > "$WORK/bh3.ppfd" <<EOT
+OpenPPFD 1 0
+wavelength = 660 730 70
+chamber = 1.8 1 0.6
+patchdiv = 4 4
+spectrum = q sum 660 20 1 730 20 1
+material = w gray 0.7
+material = leaf table 650:0.05:0.03 740:0.45:0.40
+wall = all w
+canopy = 0.3 0.1 3 0.5 leaf
+array = 0.9 0.125 0.42 1 4 0 0.25 10 q
+target = low 0.09 6 4
+leafscatter = on
+leafdiv = 8 1
+end
+EOT
+warned "one lamp row above: not 'from below'" bh3.ppfd 'from below or from the side' 0
+# 上向きの器具で反射光だけが届く段の R:FR も確かめる
+cat > "$WORK/bh4.ppfd" <<EOT
+OpenPPFD 1 0
+wavelength = 400 780 5
+patchdiv = 3 3
+material = d gray 0.6
+wall = all d
+chamber = 1 0.6 1
+occluder = shelf 0 1 0 0.6 0.5 0.5 d
+spectrum = white table 380:0.1 420:1 780:1
+spectrum = r mono 660
+spectrum = f mono 733
+led = 0.5 0.3 0.95 100 white
+led = 0.4 0.3 0.35 5 r dir 0 0 1
+led = 0.6 0.3 0.35 0.25 f dir 0 0 1
+target = up 0.6 4 4
+target = low 0.1 4 4
+end
+EOT
+warned "R:FR of an indirectly lit tier: warned" bh4.ppfd 'target "low" : R:FR' 1
+warned "  not for the other tier" bh4.ppfd 'target "up" : R:FR' 0
+sed 's/^wavelength .*/wavelength = 400 780 1/' "$WORK/bh4.ppfd" > "$WORK/bh4f.ppfd"
+warned "  quiet with a 1 nm step" bh4f.ppfd 'R:FR' 0
+# leafscatter なしの警告 : 重ねて書いた群落 = 1 枚、低いベッドの上、使えない設定は勧めない
+cat > "$WORK/bh5.ppfd" <<EOT
+OpenPPFD 1 0
+wavelength = 650 740 10
+chamber = 1.2 0.8 0.8
+patchdiv = 4 4
+spectrum = q sum 660 20 1 730 20 0.5
+material = w gray 0.8
+material = leaf table 650:0.05:0.03 700:0.2:0.18 740:0.45:0.40
+wall = all w
+led = 0.6 0.4 0.75 20 q
+target = mid 0.2 4 4
+canopy = 0.4 0.1 3 0.5 leaf
+end
+EOT
+{ sed '/^canopy/d; /^end/d' "$WORK/bh5.ppfd"
+echo "canopy = 0.4 0.3 1 0.5 leaf"
+echo "canopy = 0.3 0.1 2 0.5 leaf"
+echo end; } > "$WORK/bh5n.ppfd"
+warned "leafscatter off, inside the canopy" bh5.ppfd 'use leafscatter = on' 1
+v=$(sed -n 's/.*(about \([0-9.]*\) % in PPFD and \([0-9]*\) %.*/\2/p' "$WORK/ba.err")
+warned "  same canopy in 2 layers" bh5n.ppfd 'scattered back' 1
+chk "  same estimate" "$(sed -n 's/.*(about \([0-9.]*\) % in PPFD and \([0-9]*\) %.*/\2/p' "$WORK/ba.err")" "$v" 1e-9
+sed -e 's/^canopy .*/canopy = 0.45 0.05 3.5 0.5 leaf 0.1 0.55 0.1 0.7\ncanopy = 0.15 0.05 0.8 0.5 leaf 0.6 1.1 0.1 0.7/' \
+	-e 's/^target .*/target = low 0.17 4 4 0.6 1.1 0.1 0.7/' "$WORK/bh5.ppfd" > "$WORK/bh6.ppfd"
+warned "above a low bed next to a tall one: warned" bh6.ppfd 'target "low" : light scattered back' 1
+warned "  no leafscatter advice (not allowed here)" bh6.ppfd 'use leafscatter' 0
+# 鏡面の側壁と群落 : 細かい格子で形態係数の上限を超えるときは粗い格子で計算する
+cat > "$WORK/bh7.ppfd" <<EOT
+OpenPPFD 1 0
+wavelength = 655 665 10
+material = w gray 0.7
+material = m gray 0.02 specular 0.95
+material = leaf gray 0 0
+spectrum = q mono 660
+specbounce = 9
+wall = all w
+wall = side m
+patchdiv = 5 5
+chamber = 1.2 0.6 0.5
+led = 0.5 0.3 0.45 20 q
+canopy = 0.3 0.05 10 0.5 leaf
+target = t0 0.31 3 2
+end
+EOT
+run bh7.ppfd
+if grep -q 'too many mirror images x patches' "$WORK/ppfd.log"; then echo "mirrors + canopy: coarse grid, logged -> OK"
+else echo "mirrors + canopy: coarse grid, logged -> NG" >&2; status=1; fi
+# 出す光が消費電力より多い灯具
+sed 's/^led .*/led = 0.6 0.4 0.75 20 q input 8/; /^canopy/d' "$WORK/bh5.ppfd" > "$WORK/bh8.ppfd"
+warned "more light than electrical input: warned" bh8.ppfd 'emit more light than' 1
+sed 's/input 8/input 38/' "$WORK/bh8.ppfd" > "$WORK/bh8b.ppfd"
+warned "  quiet for a real lamp" bh8b.ppfd 'emit more light than' 0
+
 echo
 if [ "$status" -ne 0 ]; then
 	echo "*** PPFD validation FAILED" >&2

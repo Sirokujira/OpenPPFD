@@ -730,6 +730,35 @@ static double photdist_value_hv(const photdist_t *d, double h, double v)
 	return (i0 * (1.0 - fc)) + (i1 * fc);
 }
 
+/* 型 A / B の器具の座標 (x = 配光軸、z = 上)。鏡像の器具は実物の座標に戻す */
+static void lamp_frame_ab(const emitter_t *e, vec3_t *px, vec3_t *py, vec3_t *pz)
+{
+	const double sx = (e->img[0] % 2) ? -1.0 : 1.0;
+	const double sy = (e->img[1] % 2) ? -1.0 : 1.0;
+	const double sz = (e->img[2] % 2) ? -1.0 : 1.0;
+	const vec3_t ex = v_make(sx * e->dir.x, sy * e->dir.y, sz * e->dir.z);
+	const vec3_t c0 = v_make(sx * e->cx.x, sy * e->cx.y, sz * e->cx.z);
+	const double cr = cos(e->crot * (PI / 180.0)), sr = sin(e->crot * (PI / 180.0));
+	vec3_t ez = (fabs(ex.z) < DIR_VERT) ? v_make(0.0, 0.0, 1.0) : c0;
+	vec3_t ey;
+
+	ez = v_sub(ez, v_scale(ex, v_dot(ez, ex)));
+	ez = v_scale(ez, 1.0 / v_norm(ez));
+	ey = v_cross(ez, ex);
+	/* rot : 器具を配光軸まわりに回す */
+	*px = ex;
+	*py = v_add(v_scale(ey, cr), v_scale(ez, sr));
+	*pz = v_sub(v_scale(ez, cr), v_scale(ey, sr));
+}
+
+/* 型 A / B の器具の座標で (x, y, z) の向きを部屋の座標にする (鏡像でない器具) */
+vec3_t photdist_unmap(const emitter_t *e, double x, double y, double z)
+{
+	vec3_t ex, ey, ez;
+	lamp_frame_ab(e, &ex, &ey, &ez);
+	return v_add(v_scale(ex, x), v_add(v_scale(ey, y), v_scale(ez, z)));
+}
+
 /*
 光源 e の向き u (単位ベクトル) への相対光度 Î [1/sr]。
   型 C (と EULUMDAT) : γ = 配光軸からの角、C = cx から cy へ向かう方位 - rot。
@@ -759,23 +788,10 @@ double photdist_dir(const ppfd_t *p, const emitter_t *e, vec3_t u)
 		const double sx = (e->img[0] % 2) ? -1.0 : 1.0;
 		const double sy = (e->img[1] % 2) ? -1.0 : 1.0;
 		const double sz = (e->img[2] % 2) ? -1.0 : 1.0;
-		const vec3_t ex = v_make(sx * e->dir.x, sy * e->dir.y, sz * e->dir.z);
-		const vec3_t c0 = v_make(sx * e->cx.x, sy * e->cx.y, sz * e->cx.z);
-		vec3_t ez = (fabs(ex.z) < DIR_VERT) ? v_make(0.0, 0.0, 1.0) : c0;
-		vec3_t ey;
+		vec3_t ex, ey, ez;
 		double x, y, z, h, v;
-		const double cr = cos(e->crot * (PI / 180.0)), sr = sin(e->crot * (PI / 180.0));
+		lamp_frame_ab(e, &ex, &ey, &ez);
 		u = v_make(sx * u.x, sy * u.y, sz * u.z);
-		ez = v_sub(ez, v_scale(ex, v_dot(ez, ex)));
-		ez = v_scale(ez, 1.0 / v_norm(ez));
-		ey = v_cross(ez, ex);
-		{
-			/* rot : 器具を配光軸まわりに回す */
-			const vec3_t ty = v_add(v_scale(ey, cr), v_scale(ez, sr));
-			const vec3_t tz = v_sub(v_scale(ez, cr), v_scale(ey, sr));
-			ey = ty;
-			ez = tz;
-		}
 		x = v_dot(u, ex);
 		y = v_dot(u, ey);
 		z = v_dot(u, ez);

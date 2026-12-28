@@ -114,6 +114,7 @@ zmax→xmax は同じ点)。鏡映群は軸ごとの無限二面体群の直積�
 #define CANOPY_CUTMAX 16            /* 群落 1 枚あたりの縦の分割数の上限 */
 #define CANOPY_NQ 2                 /* 群落の拡散光の向きの数 (片側の半球。canopy_column) */
 
+#define MAXFFS (32 * 1024 * 1024)    /* 鏡面 + 群落の形態係数の数 (変換の数 x パッチの数の 2 乗) の上限 */
 #define MAXSPECT 512                /* 変換数の上限 (超えたらログに出して打ち切る) */
 #define MAXBOUNCE 64                /* specbounce の入力の上限 */
 typedef struct {
@@ -348,7 +349,7 @@ typedef struct {
 	double    carea;                /* 群落の水平断面積 [m²] */
 	double   *cnorm_up, *cnorm_dn;  /* [nslab] 正規化前の Σ A_i F_i / A_c (1 が理想) */
 	int       cnl;                  /* 層の通し数 = nslab * nlayer (散乱モデルのとき) */
-	double   *cgedge;               /* [cnl] 層ごとの、側面の近くの直接光 / 平均 (canopy_edge。NULL なら 1) */
+	double   *cgedge;               /* [cnl] 層ごとの、側面の近くの光 / 平均 (canopy_edge。NULL なら 1) */
 	double   *cqtop, *cqbot;        /* [nslab*nlam*CANOPY_NQ] cbtop / cbbot の向きごとの内訳 */
 	double   *crtop, *crbot;        /* [nslab] 面から出た放射が鏡面の天井 / 床で同じ面へ戻る割合 */
 	double   *cxup, *cxdn;          /* [nslab] 上面 / 下面から出た放射が隣のスラブの面へ届く割合 */
@@ -458,6 +459,7 @@ double  calc_irradiance(const ppfd_t *, const double *);
 int     photdist_load(ppfd_t *, const char *, int);
 double  photdist_value(const photdist_t *, double, double);
 double  photdist_dir(const ppfd_t *, const emitter_t *, vec3_t);
+vec3_t  photdist_unmap(const emitter_t *, double, double, double);
 double  emit_intensity(const ppfd_t *, const emitter_t *, vec3_t);
 
 /* input_data.c */
@@ -477,8 +479,16 @@ double  canopy_interior(const ppfd_t *, int, int, double, double);
 double  canopy_deposit(const ppfd_t *, vec3_t, vec3_t, double, double *, double *);
 double  plen_trans(const float *, double);
 double  canopy_face_point(const ppfd_t *, int, vec3_t, vec3_t, const strans_t *, int);
+/* 壁・遮蔽物から反射して届く光を任意の点で集めるための組 (gather_mean の引数) */
+typedef struct {
+	const double   *e;              /* [npatch*nlam] パッチの放射照度 */
+	const strans_t *str;
+	int             nstr;
+	const double   *kext;           /* [nlam] */
+} walllight_t;
 double  canopy_plane_ff_point(const ppfd_t *, vec3_t, vec3_t, const vec3_t *, const int *);
-void    canopy_edge(ppfd_t *);
+void    canopy_edge(ppfd_t *, const walllight_t *);
+void    gather_mean(const ppfd_t *, const double *, vec3_t, vec3_t, const strans_t *, int, const double *, double *);
 void    canopy_column(const ppfd_t *, int, double, const double *, const double *, const double *,
                       double *, double *, double *, double *, double *, double *);
 
@@ -535,6 +545,9 @@ void    setup_images(ppfd_t *);
 void    spec_fit_order(ppfd_t *);
 int     has_mirror(const ppfd_t *);
 int     spec_at_cap(const ppfd_t *);
+int     spec_canopy_fits(const ppfd_t *, double, int);
+int     leafscatter_allowed(ppfd_t *);
+void    lamp_light(const ppfd_t *, const ppfd_t *, double *);
 int     spec_transforms(const ppfd_t *, strans_t *, int);
 vec3_t  spec_apply(const ppfd_t *, const strans_t *, vec3_t);
 vec3_t  spec_apply_dir(const strans_t *, vec3_t);

@@ -1401,14 +1401,31 @@ static void canopy_sides(ppfd_t *p, const strans_t *tr, int nt)
 
 層ごとに求める。帯の幅と標本の位置 (間隔 0.1 m、1 辺 40 点まで、層の中央) は群落を
 割っても鏡映しても変わらないので、割った群落 = 1 枚、鏡面 = 2 倍の幾何が保たれる。
+
+r を渡すと、壁や棚から反射して届く光も 6 つの向きから数える (r = NULL は直接光だけ)。
+白い壁に近いベッドでは、側面のすぐ内側が壁の反射光で明るいので、直接光だけで比を
+作ると逃げる遠赤色が足りず、狭い通路の R:FR が 9〜17% 高く出る (数えると 4% 以内)。
+反射光はラジオシティの解から集めるので、1 度解いてから呼び、もう 1 度解く (solve)。
+反射光を集める計算が重すぎる (点 x パッチと鏡像 が EDGE_MAXCOST を超える) 大きな部屋では、
+1 辺が 12 点を超えるとき、縁の 4 点ずつだけをもとの間隔で置き、中は 4 点にする。
 */
-void canopy_edge(ppfd_t *p)
+#define EDGE_MAXCOST 1e8
+
+static double edge_pos(int i, int n, double l, double step, int graded)
+{
+	if (!graded) return (l * i) / n;
+	if (i <= 4) return step * i;
+	if (i >= n - 4) return l - (step * (n - i));
+	return (4.0 * step) + (((l - (8.0 * step)) * (i - 4)) / (n - 8));
+}
+
+void canopy_edge(ppfd_t *p, const walllight_t *r)
 {
 	const double step = 0.1;
 	const int nl = p->canopy.nlayer;
 	int g;
 
-	p->cgedge = (double *)xmalloc((size_t)p->cnl * sizeof(double));
+	if (p->cgedge == NULL) p->cgedge = (double *)xmalloc((size_t)p->cnl * sizeof(double));
 #ifdef _OPENMP
 #pragma omp parallel for schedule(dynamic)
 #endif
@@ -1418,8 +1435,8 @@ void canopy_edge(ppfd_t *p)
 		const double z = sl->ztop - ((((g % nl) + 0.5) * (sl->ztop - sl->zbot)) / nl);
 		int nx = (int)ceil((lx / step) - 1e-6), ny = (int)ceil((ly / step) - 1e-6);
 		double d, s = 0.0, open = 0.0, near = 0.0, b[4] = {0.0, 0.0, 0.0, 0.0}, w[4] = {0.0, 0.0, 0.0, 0.0};
-		double *E;
-		int ix, iy, k;
+		double *E, hx = 0.0, hy = 0.0;
+		int ix, iy, k, grx = 0, gry = 0;
 		p->cgedge[g] = 1.0;
 		if ((sl->gside <= 0.0) || (sl->k0 * sl->a <= 0.0)) continue;
 		E = (double *)xmalloc((size_t)p->nlam * sizeof(double));
@@ -1427,11 +1444,22 @@ void canopy_edge(ppfd_t *p)
 		if (ny < 1) ny = 1;
 		if (nx > 40) nx = 40;
 		if (ny > 40) ny = 40;
+		if (r != NULL) {
+			hx = lx / nx;
+			hy = ly / ny;
+			if ((double)nx * ny * p->cnl * p->npatch * (1.0 + r->nstr) > EDGE_MAXCOST) {
+				grx = nx > 12;
+				gry = ny > 12;
+			}
+			if (grx) nx = 12;
+			if (gry) ny = 12;
+		}
 		d = fmin(1.0 / (sl->k0 * sl->a), 0.5 / sl->gside);
 		for (iy = 0; iy < ny; iy++) {
 			for (ix = 0; ix < nx; ix++) {
-				const double x0 = (lx * ix) / nx, x1 = (lx * (ix + 1)) / nx;
-				const double y0 = (ly * iy) / ny, y1 = (ly * (iy + 1)) / ny;
+				const double x0 = edge_pos(ix, nx, lx, hx, grx), x1 = edge_pos(ix + 1, nx, lx, hx, grx);
+				const double y0 = edge_pos(iy, ny, ly, hy, gry), y1 = edge_pos(iy + 1, ny, ly, hy, gry);
+				const double wa = ((x1 - x0) * (y1 - y0)) / (lx * ly);
 				double f[4], q;                                       /* 帯に入る割合 */
 				f[0] = overlap(0.0, d, x0, x1) / (x1 - x0);
 				f[1] = overlap(lx - d, lx, x0, x1) / (x1 - x0);
@@ -1439,13 +1467,19 @@ void canopy_edge(ppfd_t *p)
 				f[3] = overlap(ly - d, ly, y0, y1) / (y1 - y0);
 				memset(E, 0, (size_t)p->nlam * sizeof(double));
 				/* 葉は向きによらず受けるので、下からの光 (鏡面の床など) も数える */
-				direct_point(p, v_make(sl->x0 + (0.5 * (x0 + x1)), sl->y0 + (0.5 * (y0 + y1)), z), v_make(0.0, 0.0, 1.0), E);
-				direct_point(p, v_make(sl->x0 + (0.5 * (x0 + x1)), sl->y0 + (0.5 * (y0 + y1)), z), v_make(0.0, 0.0, -1.0), E);
+				{
+					const vec3_t n6[6] = {{0.0, 0.0, 1.0}, {0.0, 0.0, -1.0}, {1.0, 0.0, 0.0}, {-1.0, 0.0, 0.0}, {0.0, 1.0, 0.0}, {0.0, -1.0, 0.0}};
+					const vec3_t x = v_make(sl->x0 + (0.5 * (x0 + x1)), sl->y0 + (0.5 * (y0 + y1)), z);
+					for (k = 0; k < ((r != NULL) ? 6 : 2); k++) {
+						direct_point(p, x, n6[k], E);
+						if (r != NULL) gather_mean(p, r->e, x, n6[k], r->str, r->nstr, r->kext, E);
+					}
+				}
 				q = calc_ppfd(p, E);
-				s += q / ((double)nx * ny);
+				s += q * wa;
 				for (k = 0; k < 4; k++) {
-					b[k] += f[k] * q;
-					w[k] += f[k];
+					b[k] += f[k] * q * wa;
+					w[k] += f[k] * wa;
 				}
 			}
 		}
