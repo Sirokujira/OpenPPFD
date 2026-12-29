@@ -230,6 +230,7 @@ typedef struct {
 	patch_t q;                      /* 角・外向きの法線・重心・面積 */
 	int     js;                     /* ベッドの番号 */
 	int     m0, m1;                 /* 覆う層 [m0, m1) */
+	int     kind;                   /* 0 : 側面、1 : 上面、2 : 下面 (上下面は cfree のときだけ) */
 	double  open;                   /* 開いた面積 [m²] (隣のベッドや板が覆う分を除く) */
 	double  norm;                   /* 放射束を過不足なく配るための係数 */
 } cface_t;
@@ -337,7 +338,8 @@ typedef struct {
 	double   *cbtop, *cbbot;        /* [nslab*nlam] 上面/下面から出る拡散流束 [W/m²] */
 	double   *csfr;                 /* [npatch*cnl] 側壁パッチの面積のうち層 g の側面に接する割合 */
 	double   *cside;                /* [cnl*nlam] 層 g が側壁へ当てる拡散放射照度 [W/m²] */
-	int       nsf;                  /* 通路に面したベッドの側面の小矩形の数 */
+	int       cfree;                /* 1 : 段の間が棚板で仕切られていないか、ベッド + 床・天井の鏡面 (群落の上下面も小矩形として配る) */
+	int       nsf;                  /* 通路に面したベッドの側面 (cfree なら上下面も) の小矩形の数 */
 	cface_t  *csf;                  /* [nsf] */
 	double   *csfp;                 /* [npatch*nsf] 側面の放射発散度 1 あたりのパッチの放射照度 */
 	double   *csfd;                 /* [nsf*cnl] 同 層への預け入れ [m²] */

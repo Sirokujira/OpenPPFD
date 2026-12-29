@@ -423,6 +423,8 @@ static double deposit_beds(const ppfd_t *p, vec3_t a, vec3_t b, double w, double
 	int    gi[BED_MAXSEG];
 	int    n = 0, j, m, i, k;
 	const double pad = 1e-9 * (p->Lx + p->Ly + p->Lz);
+	/* 床・天井が鏡面なら、展開した z は実際の高さと違うので層を先に除かない */
+	const int zmir = (p->mat[p->wallmat[4]].rhos > 0.0) || (p->mat[p->wallmat[5]].rhos > 0.0);
 
 	for (j = 0; j < p->nslab; j++) {
 		const cslab_t *sl = &p->slab[j];
@@ -455,7 +457,7 @@ static double deposit_beds(const ppfd_t *p, vec3_t a, vec3_t b, double w, double
 		}
 		for (m = 0; m < nl; m++) {
 			double u0[64], u1[64];
-			if ((p->nslab > 1) && ((sl->ztop - (m * h) < zlo - pad) || (sl->ztop - ((m + 1) * h) > zhi + pad))) continue;
+			if ((p->nslab > 1) && !zmir && ((sl->ztop - (m * h) < zlo - pad) || (sl->ztop - ((m + 1) * h) > zhi + pad))) continue;
 			const int ni = canopy_box_intervals(p, sl->x0, sl->x1, sl->y0, sl->y1,
 			                                    sl->ztop - ((m + 1) * h), sl->ztop - (m * h), a, b, u0, u1, 64);
 			for (k = 0; (k < ni) && (n < BED_MAXSEG); k++) {
@@ -498,7 +500,7 @@ double canopy_deposit(const ppfd_t *p, vec3_t a, vec3_t b, double w, double *dep
 	double tr = 1.0;
 	int    nc = 0, k, k0, k1, i;
 
-	if (p->cbeds) return deposit_beds(p, a, b, w, dep);   /* ベッドは床・天井の鏡面と併用しない */
+	if (p->cbeds) return deposit_beds(p, a, b, w, dep);   /* 鏡面の複製ごとの箱と照合する */
 	if (!zmir || ((a.z >= 0.0) && (a.z <= p->Lz) && (b.z >= 0.0) && (b.z <= p->Lz))) {
 		return deposit_straight(p, a, b, w, dep, seg);
 	}
@@ -783,7 +785,7 @@ void canopy_setup(ppfd_t *p)
 		}
 		if ((cnt > 1) || !p->slab[js].full) p->cbeds = 1;
 	}
-	for (js = 0; js < nsl; js++) {
+	for (js = 0; (js < nsl) && !p->cfree; js++) {
 		int k;
 		for (k = 0; k < nsl; k++) {
 			const int single_js = p->slab[js].full, single_k = p->slab[k].full;
@@ -898,8 +900,8 @@ void canopy_setup(ppfd_t *p)
 			const double stop = 1.0 - p->mat[q->imat].rhos;
 			int t, v;
 			/* 上面は「群落より上」の求積点だけ、下面は「群落より下」だけが見る */
-			fu[i] = ontop ? 0.0 : plane_ff(p, q, ptop, ptop[0], gup, hasup ? gtop2 : NULL, NULL);
-			fd[i] = onbot ? 0.0 : plane_ff(p, q, pbot, pbot[0], gdn, hasdn ? gbot2 : NULL, NULL);
+			fu[i] = (ontop || p->cfree) ? 0.0 : plane_ff(p, q, ptop, ptop[0], gup, hasup ? gtop2 : NULL, NULL);
+			fd[i] = (onbot || p->cfree) ? 0.0 : plane_ff(p, q, pbot, pbot[0], gdn, hasdn ? gbot2 : NULL, NULL);
 			/*
 			鏡面で折り返して見える上下面 (面の鏡像)。側壁の鏡映 (n2 = 0) は
 			z を保つ。最上段の上面は天井で 1 回だけ (n2 = +1)、最下段の下面は
@@ -907,7 +909,7 @@ void canopy_setup(ppfd_t *p)
 			面を通って群落へ戻る (それは境界の反射率 crtop / crbot が運ぶ)。
 			途中の段の面から天井・床へ向かう光は、先に隣のスラブへ入る。
 			*/
-			for (t = 0; t < nt; t++) {
+			for (t = 0; (t < nt) && !p->cfree; t++) {     /* cfree の上下面は spread_faces が配る */
 				vec3_t it[4], ib[4];
 				for (v = 0; v < 4; v++) {
 					it[v] = spec_apply(p, &tr[t], ptop[v]);
@@ -954,7 +956,7 @@ void canopy_setup(ppfd_t *p)
 				const int onwall = (side == 0) ? onwtop : onwbot;
 				const double rsw = p->mat[p->wallmat[(side == 0) ? 5 : 4]].rhos;
 				/* 同じ面へ戻るのは最上段の上面 / 最下段の下面だけ */
-				const int outer = (side == 0) ? !hasup : !hasdn;
+				const int outer = p->cfree || ((side == 0) ? !hasup : !hasdn);
 				double r = 0.0;
 				if (!outer) {
 					r = 0.0;
@@ -963,7 +965,7 @@ void canopy_setup(ppfd_t *p)
 					/* 棚板・板の鏡面は入力段で弾くので、戻るのは鏡面の床・天井だけ */
 					r = onwall ? rsw : 0.0;
 				}
-				else if (rsw > 0.0) {
+				else if ((rsw > 0.0) && !p->cfree) {
 					const vec3_t eu = v_sub(pl[1], pl[0]);
 					const vec3_t ev = v_sub(pl[3], pl[0]);
 					for (iv = 0; iv < nv; iv++) {
@@ -1148,6 +1150,54 @@ static double face_ff(const ppfd_t *p, const cface_t *cf, const patch_t *qj, con
 }
 
 /*
+段の間が棚板で仕切られていないか、ベッドと床・天井の鏡面があるとき (cfree) の、群落の上面 / 下面の小矩形。面が棚板や
+床に乗っていれば、向かい合うパッチが直接受けるので作らない (rest_frac)。上下の面と
+通路に面した側面を同じ扱い (spread_faces) にすると、通路を抜けて別の段へ入る光も、
+途中のベッドの層に預けながら配れる。f が NULL なら数だけ返す。
+*/
+static int make_planes(const ppfd_t *p, int js, double du, cface_t *f)
+{
+	const cslab_t *sl = &p->slab[js];
+	int mx = (int)ceil(((sl->x1 - sl->x0) / du) - 1e-9), my = (int)ceil(((sl->y1 - sl->y0) / du) - 1e-9);
+	int side, ix, iy, n = 0;
+
+	if (!p->cfree) return 0;
+	if (mx < 1) mx = 1;
+	if (my < 1) my = 1;
+	for (side = 0; side < 2; side++) {                 /* 0 : 上面、1 : 下面 */
+		const double z = (side == 0) ? sl->ztop : sl->zbot;
+		if ((side == 0) ? sl->resttop : sl->restbot) continue;
+		for (iy = 0; iy < my; iy++) {
+			for (ix = 0; ix < mx; ix++) {
+				if (f != NULL) {
+					const double a = sl->x0 + (((sl->x1 - sl->x0) * ix) / mx), b = sl->x0 + (((sl->x1 - sl->x0) * (ix + 1)) / mx);
+					const double c = sl->y0 + (((sl->y1 - sl->y0) * iy) / my), d = sl->y0 + (((sl->y1 - sl->y0) * (iy + 1)) / my);
+					patch_t *q = &f[n].q;
+					/* 外から見て反時計回り */
+					q->p[0] = v_make(a, c, z);
+					q->p[1] = (side == 0) ? v_make(b, c, z) : v_make(a, d, z);
+					q->p[2] = v_make(b, d, z);
+					q->p[3] = (side == 0) ? v_make(a, d, z) : v_make(b, c, z);
+					q->n = v_make(0.0, 0.0, (side == 0) ? 1.0 : -1.0);
+					q->c = v_scale(v_add(q->p[0], q->p[2]), 0.5);
+					q->area = (b - a) * (d - c);
+					q->imat = 0;
+					q->iface = -1;
+					f[n].js = js;
+					f[n].m0 = 0;
+					f[n].m1 = p->canopy.nlayer;
+					f[n].kind = side + 1;
+					f[n].open = q->area;
+					f[n].norm = 0.0;
+				}
+				n++;
+			}
+		}
+	}
+	return n;
+}
+
+/*
 通路に面したベッドの側面を小矩形に割り、開いた面積を数える。隣に接する同じ段の
 ベッドが覆う分は除く (互いにやりとりするだけなので正味 0 とみなす。対称なら
 厳密で、並べたベッド = 1 枚のスラブになる)。側面に付いた壁・板が覆う分も除く
@@ -1166,6 +1216,7 @@ static void make_faces(ppfd_t *p, double eps)
 		for (js = 0; js < p->nslab; js++) {
 			const cslab_t *sl = &p->slab[js];
 			const double h = (sl->ztop - sl->zbot) / nl;
+			n += make_planes(p, js, du, (pass == 1) ? &p->csf[n] : NULL);
 			if (sl->full) continue;
 			for (is = 0; is < 4; is++) {
 				const double a0 = (is < 2) ? sl->y0 : sl->x0, a1 = (is < 2) ? sl->y1 : sl->x1;
@@ -1215,6 +1266,7 @@ static void make_faces(ppfd_t *p, double eps)
 							f->js = js;
 							f->m0 = m0;
 							f->m1 = m1;
+							f->kind = 0;
 							f->open = open;
 							f->norm = 0.0;
 						}
@@ -1383,7 +1435,7 @@ static void canopy_sides(ppfd_t *p, const strans_t *tr, int nt)
 		}
 		for (s = 0; s < p->nsf; s++) {
 			const vec3_t fn = p->csf[s].q.n;
-			if (p->csf[s].js != js) continue;
+			if ((p->csf[s].js != js) || (p->csf[s].kind != 0)) continue;
 			area += p->csf[s].open;
 			sl->sopen[(fabs(fn.x) > 0.5) ? ((fn.x > 0.0) ? 1 : 0) : ((fn.y > 0.0) ? 3 : 2)] += p->csf[s].open;
 		}
@@ -1725,10 +1777,14 @@ void canopy_field(ppfd_t *p, int il, const double *B, double *aout, double *sout
 		stot += ((etop * (1.0 - p->crtop[js] - p->cxup[js]))
 		       + (ebot * (1.0 - p->crbot[js] - p->cxdn[js]))) * ac;
 	}
-	/* 側面の小矩形の放射発散度 = 覆う層の平均 */
+	/* 側面の小矩形の放射発散度 = 覆う層の平均。上下の面はカラムの面の流束 */
 	for (i = 0; i < p->nsf; i++) {
 		const cface_t *cf = &p->csf[i];
 		double e = 0.0;
+		if (cf->kind != 0) {
+			p->csfm[((size_t)i * p->nlam) + il] = ((cf->kind == 1) ? p->cbtop : p->cbbot)[((size_t)cf->js * p->nlam) + il];
+			continue;
+		}
 		for (m = cf->m0; m < cf->m1; m++) {
 			e += p->cside[((((size_t)cf->js * nl) + m) * p->nlam) + il];
 		}

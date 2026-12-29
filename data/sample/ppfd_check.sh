@@ -996,22 +996,18 @@ chkabs "bedscat: mirror equiv. (above)" "$(maxdiff map_m11above.csv ppfd_map_abo
 chkabs "bedscat: mirror equiv. (in)"    "$(maxdiff map_m11mid.csv ppfd_map_mid.csv)" 1e-6
 chkabs "bedscat: mirror equiv. (below)" "$(maxdiff map_m11below.csv ppfd_map_below.csv)" 1e-6
 chk "bedscat: mirror canopy abs" "$m11c" "$(awk -v a="$(logval 'absorbed by canopy')" 'BEGIN {printf "%.9g", a / 2}')" 1e-5
-# 弾く組み合わせ : 床・天井の鏡面 / 高さの違うベッドの並び /
-# 棚板なしで別の段にあるベッド (床に乗ったベッドは検証 (ad) で受け付ける)
+# 以前は弾いていた組み合わせ : 床・天井の鏡面 / 高さの違うベッドの並び /
+# 棚板なしで別の段にあるベッド。どれも解けて収支が閉じる (値は節 (bi) で確かめる)
 for v in zmir height noshelf; do
 	case $v in
-	zmir)    sed 's/^wall = zmax white/wall = zmax mirror/' "$SRC/mirror11.ppfd" > "$WORK/bedls_$v.ppfd" ;;
+	zmir)    sed 's/^wall = zmax white/wall = zmax mirror/; s/^specbounce .*/specbounce = 2/' "$SRC/mirror11.ppfd" > "$WORK/bedls_$v.ppfd" ;;
 	height)  sed 's/^canopy = 0.4 0.2 2.0 0.5 leaf  1.1 1.5 0.2 0.8/canopy = 0.45 0.25 2.0 0.5 leaf  1.1 1.5 0.2 0.8/' \
 	             "$SRC/mirror11ref.ppfd" > "$WORK/bedls_$v.ppfd" ;;
 	noshelf) sed 's/^canopy = 0.4 0.2 2.0 0.5 leaf  1.1 1.5 0.2 0.8/canopy = 0.9 0.7 2.0 0.5 leaf  1.1 1.5 0.2 0.8/' \
 	             "$SRC/mirror11ref.ppfd" > "$WORK/bedls_$v.ppfd" ;;
 	esac
-	if (cd "$WORK" && "$OPPFD" "bedls_$v.ppfd" > /dev/null 2>&1); then
-		echo "bedscat: invalid ($v) rejected -> NG (accepted)" >&2
-		status=1
-	else
-		echo "bedscat: invalid ($v) rejected -> OK"
-	fi
+	run "bedls_$v.ppfd"
+	chkabs "bedscat: $v accepted, closure" "$(logval 'closure error')" 2e-6
 done
 
 echo "== (ab) monte carlo photon tracing (general reflection, 3-D canopy scattering) =="
@@ -1377,11 +1373,18 @@ chk "range: ppf-rated source" "$(logval 'PPF (400-700nm)')" 10 1e-9
 # 単色光が PAR の端をまたぐ 2 ビンに配られると一部しか数えられないので警告する
 # (5 nm 刻みで 402.5 nm の線は 75% : PPF 2.53 umol/s、正しくは 3.3646)。ビンの中心に乗る線は警告しない
 sed -e 's/^spectrum = .*/spectrum = bb mono 402.5/' "$SRC/range.ppfd" > "$WORK/range_mono.ppfd"
-run range_mono.ppfd
+(cd "$WORK" && "$OPPFD" range_mono.ppfd > /dev/null 2> range.err) || status=1
 if grep -q 'line of spectrum "bb" is split across bins that straddle the PAR edge; PPF counts 75.0 %' "$WORK/ppfd.log"; then
 	echo "range: mono line at PAR edge warned -> OK"
 else
 	echo "range: mono line at PAR edge warned -> NG" >&2
+	status=1
+fi
+# ログだけでなく標準エラーにも出す (画面で気づけるように)。ずれない波長では黙っている
+if grep -q 'PPF / PPFD count 75.0 % of the 402.5 nm line' "$WORK/range.err"; then
+	echo "range: PAR edge line on stderr -> OK"
+else
+	echo "range: PAR edge line on stderr -> NG" >&2
 	status=1
 fi
 sed -e 's/^spectrum = .*/spectrum = bb mono 405/' "$SRC/range.ppfd" > "$WORK/range_mono2.ppfd"
@@ -2767,7 +2770,7 @@ warned "violet peak on a 1 nm grid: silent" be1f.ppfd 'edge of' 0
 warned "blue peak inside PAR: silent" be1b.ppfd 'edge of' 0
 warned "lumens on a 20 nm grid: warned" be1l.ppfd 'lx / lm' 1
 
-# leafdiv を使えない置き方では montecarlo を勧める
+# 以前は leafdiv を使えなかった置き方 (棚板の無い 2 段、鏡面の天井) : 勧めた設定がそのまま使える
 cat > "$WORK/be2.ppfd" <<EOT
 OpenPPFD 1 0
 wavelength = 550 560 10
@@ -2787,9 +2790,10 @@ end
 EOT
 sed '/^canopy = 0.3/d; s/^wall = all w/&\nwall = ceiling m/' "$WORK/be2.ppfd" > "$WORK/be3.ppfd"
 for f in be2 be3; do
-	warned "uneven canopy, no leafdiv possible: $f" $f.ppfd 'lit unevenly.*(use montecarlo)' 1
+	warned "uneven canopy, leafdiv advised: $f" $f.ppfd 'lit unevenly.*use leafdiv = 4 4' 1
 	sed 's/^leafscatter .*/&\nleafdiv = 4 4/' "$WORK/$f.ppfd" > "$WORK/${f}d.ppfd"
-	refused "leafdiv is an input error there: $f" 'or leafdiv)' ${f}d.ppfd
+	run ${f}d.ppfd
+	chkabs "leafdiv works there: $f, closure" "$(logval 'closure error')" 1e-5
 done
 
 echo "== (bf) planes on a canopy face, light above a canopy, warnings that were lost =="
@@ -3028,13 +3032,13 @@ done
 # 光子追跡にはカラムの近似の制限が要らない : 高さと葉の違うベッド、鏡面の床
 cat > "$WORK/bg5.ppfd" <<EOT
 OpenPPFD 1 0
-wavelength = 650 740 10
+wavelength = 610 780 10
 chamber = 1.2 0.8 0.8
 spectrum = q sum 660 20 1 730 20 0.5
 material = w gray 0.8
 material = m gray 0.1 specular 0.8
-material = l1 table 650:0.05:0.03 700:0.2:0.18 780:0.48:0.45
-material = l2 table 650:0.08:0.05 700:0.2:0.18 780:0.40:0.40
+material = l1 table 610:0.05:0.03 700:0.2:0.18 780:0.48:0.45
+material = l2 table 610:0.08:0.05 700:0.2:0.18 780:0.40:0.40
 wall = all w
 wall = floor m
 led = 0.6 0.4 0.75 2 q
@@ -3170,7 +3174,9 @@ chk "  same estimate" "$(sed -n 's/.*(about \([0-9.]*\) % in PPFD and \([0-9]*\)
 sed -e 's/^canopy .*/canopy = 0.45 0.05 3.5 0.5 leaf 0.1 0.55 0.1 0.7\ncanopy = 0.15 0.05 0.8 0.5 leaf 0.6 1.1 0.1 0.7/' \
 	-e 's/^target .*/target = low 0.17 4 4 0.6 1.1 0.1 0.7/' "$WORK/bh5.ppfd" > "$WORK/bh6.ppfd"
 warned "above a low bed next to a tall one: warned" bh6.ppfd 'target "low" : light scattered back' 1
-warned "  no leafscatter advice (not allowed here)" bh6.ppfd 'use leafscatter' 0
+warned "  leafscatter advised" bh6.ppfd 'use leafscatter' 1
+sed 's/^wall = all w/&\noccluder = cut 0.05 0.6 0.05 0.75 0.25 0.25 w/' "$WORK/bh6.ppfd" > "$WORK/bh6s.ppfd"
+warned "  not where it is an input error" bh6s.ppfd 'use leafscatter' 0
 # 鏡面の側壁と群落 : 細かい格子で形態係数の上限を超えるときは粗い格子で計算する
 cat > "$WORK/bh7.ppfd" <<EOT
 OpenPPFD 1 0
@@ -3197,6 +3203,131 @@ sed 's/^led .*/led = 0.6 0.4 0.75 20 q input 8/; /^canopy/d' "$WORK/bh5.ppfd" > 
 warned "more light than electrical input: warned" bh8.ppfd 'emit more light than' 1
 sed 's/input 8/input 38/' "$WORK/bh8.ppfd" > "$WORK/bh8b.ppfd"
 warned "  quiet for a real lamp" bh8b.ppfd 'emit more light than' 0
+
+echo "== (bi) leafscatter without full shelves: racks with aisles, beds of different heights, mirrors =="
+# 段の間が棚板で仕切られていないとき、群落の上下面も小矩形として途中のベッドを通しながら配る
+# 鏡面の天井 + ベッド = z で 2 倍の箱 (ベッドとその鏡像が棚板なしで 2 段に並ぶ)
+cat > "$WORK/bi.inc" <<EOT
+OpenPPFD 1 0
+wavelength = 550 560 10
+patchdiv = 5 5
+specbounce = 2
+leafscatter = on
+material = w gray 0.7
+material = b gray 0.4
+material = m gray 0 specular 1
+material = leaf gray 0.4 0.4
+spectrum = s mono 555
+led = 0.4 0.4 0.8 5 s iso
+led = 0.9 0.4 0.85 5 s beam 1
+target = up 0.72 5 5
+target = in 0.4 5 5 0.2 0.7 0.1 0.7
+target = lo 0.1 5 5
+EOT
+{ cat "$WORK/bi.inc"; cat <<EOT
+chamber = 1.2 0.9 0.9
+wall = all w
+wall = floor b
+wall = ceiling m
+canopy = 0.5 0.3 2 0.5 leaf 0.2 0.7 0.1 0.7
+end
+EOT
+} > "$WORK/bi1.ppfd"
+{ cat "$WORK/bi.inc"; cat <<EOT
+chamber = 1.2 0.9 1.8
+wall = xmin w div 5 10
+wall = xmax w div 10 5
+wall = ymin w div 10 5
+wall = ymax w div 5 10
+wall = floor b
+wall = ceiling b
+led = 0.4 0.4 1.0 5 s iso
+led = 0.9 0.4 0.95 5 s beam 1 dir 0 0 1
+canopy = 0.5 0.3 2 0.5 leaf 0.2 0.7 0.1 0.7
+canopy = 1.5 1.3 2 0.5 leaf 0.2 0.7 0.1 0.7
+end
+EOT
+} > "$WORK/bi1r.ppfd"
+run bi1.ppfd
+chkabs "no shelf: mirror ceiling closure" "$(logval 'closure error')" 2e-6
+for t in up in lo; do cp "$WORK/ppfd_map_$t.csv" "$WORK/map_bi1$t.csv"; done
+run bi1r.ppfd
+for t in up in lo; do
+	chkabs "no shelf: mirror ceiling == doubled ($t)" "$(maxdiff map_bi1$t.csv ppfd_map_$t.csv)" 1e-6
+done
+# 断面いっぱいの棚板で仕切った 2 段 (面どうしの経路) = 縁に 1 µm のすき間を空けた棚板 (小矩形の経路)
+{ cat "$WORK/bi.inc"; cat <<EOT
+chamber = 1.2 0.9 0.9
+wall = all w
+occluder = sh 0 1.2 0 0.9 0.45 0.45 b
+led = 0.5 0.4 0.4 5 s beam 1
+canopy = 0.25 0.12 2 0.5 leaf 0.2 0.7 0.1 0.7
+canopy = 0.65 0.52 2 0.5 leaf 0.2 0.7 0.1 0.7
+end
+EOT
+} > "$WORK/bi2.ppfd"
+sed 's/^occluder .*/occluder = sh 0.000001 1.2 0 0.9 0.45 0.45 b/' "$WORK/bi2.ppfd" > "$WORK/bi2g.ppfd"
+run bi2.ppfd
+cp "$WORK/ppfd_summary.csv" "$WORK/bi2.csv"
+run bi2g.ppfd
+for t in up in lo; do
+	chk "no shelf: 1 um slit == full shelf ($t)" "$(sumrow $t 5)" "$(awk -F, -v n=$t '$1 == n {print $5}' "$WORK/bi2.csv")" 2e-3
+done
+# 通路のあるラック (棚板に載せた 2 段) と、高さの違うベッドを光子追跡と比べる
+cat > "$WORK/bi3.ppfd" <<EOT
+OpenPPFD 1 0
+wavelength = 660 730 70
+chamber = 1.8 1.0 1.6
+patchdiv = 6 6
+targetsub = 2
+leafscatter = on
+material = w gray 0.8
+material = tray gray 0.5
+material = leaf table 660:0.06:0.03 730:0.45:0.42
+spectrum = s table 660:1 730:0.5
+wall = all w
+occluder = tr 0.4 1.4 0.1 0.9 0.8 0.8 tray
+canopy = 0.35 0.1 3 0.5 leaf 0.4 1.4 0.1 0.9
+canopy = 1.05 0.8 2 0.5 leaf 0.4 1.4 0.1 0.9
+array = 0.65 0.35 0.78 2 2 0.5 0.3 3 s size 0.05 0.2 2 4
+array = 0.65 0.35 1.5 2 2 0.5 0.3 3 s size 0.05 0.2 2 4
+target = top1 0.36 6 6 0.4 1.4 0.1 0.9
+target = low1 0.08 6 6 0.4 1.4 0.1 0.9
+target = top2 1.06 6 6 0.4 1.4 0.1 0.9
+sensor = aisle 0.1 0 0 0.1 0 1.6 0.1 1 0 6 6
+end
+EOT
+cat > "$WORK/bi4.ppfd" <<EOT
+OpenPPFD 1 0
+wavelength = 660 730 70
+chamber = 1.8 1.0 1.6
+patchdiv = 6 6
+targetsub = 2
+leafscatter = on
+material = w gray 0.8
+material = leaf table 660:0.06:0.03 730:0.45:0.42
+spectrum = s table 660:1 730:0.5
+wall = all w
+canopy = 0.45 0.1 3 0.5 leaf 0.2 0.8 0.1 0.9
+canopy = 0.75 0.4 2 0.5 leaf 0.8 1.6 0.1 0.9
+led = 0.9 0.5 1.5 10 s size 0.8 0.6 4 4
+target = top1 0.47 6 6 0.2 0.8 0.1 0.9
+target = low1 0.08 6 6 0.2 0.8 0.1 0.9
+target = top2 0.77 6 6 0.8 1.6 0.1 0.9
+sensor = aisle 0.1 0 0 0.1 0 1.6 0.1 1 0 6 6
+end
+EOT
+for f in bi3 bi4; do
+	run $f.ppfd
+	chkabs "no shelf: $f closure" "$(logval 'closure error')" 2e-5
+	cp "$WORK/ppfd_summary.csv" "$WORK/$f.csv"
+	sed 's/^end/montecarlo = 3000000 5\nend/' "$WORK/$f.ppfd" > "$WORK/${f}m.ppfd"
+	run ${f}m.ppfd
+	for t in top1 low1 top2 aisle; do
+		chk "no shelf: $f $t PPFD vs MC" "$(awk -F, -v n=$t '$1 == n {print $5}' "$WORK/$f.csv")" "$(sumrow $t 5)" 2e-2
+		chk "no shelf: $f $t irradiance vs MC" "$(awk -F, -v n=$t '$1 == n {print $14}' "$WORK/$f.csv")" "$(sumrow $t 14)" 2e-2
+	done
+done
 
 echo
 if [ "$status" -ne 0 ]; then

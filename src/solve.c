@@ -386,6 +386,7 @@ static double slab_face_ff(const ppfd_t *p, vec3_t x, vec3_t nz, int js, const s
 			if (x.z <= p->slab[k].ztop) return 0.0;
 		}
 	}
+	if (p->cfree) return 0.0;                /* 上下の面も小矩形 (canopy_face_point) が運ぶ */
 	if ((x.z < sl->ztop) && (x.z > sl->zbot)) return 0.0;
 	*istop = (x.z >= sl->ztop);
 	outer = *istop ? !hasup : !hasdn;
@@ -1194,28 +1195,6 @@ static void leaf_light(const ppfd_t *p, vec3_t x, int six, int refl, const stran
 	free(e);
 }
 
-/* leafdiv で割れる置き方か (入力段の制限と同じ : 床・天井が鏡面でなく、段の間を棚板が仕切る) */
-static int leafdiv_allowed(const ppfd_t *p)
-{
-	const double eps = 1e-9 * (p->Lx + p->Ly + p->Lz);
-	int j, k, io;
-
-	if ((p->mat[p->wallmat[4]].rhos > 0.0) || (p->mat[p->wallmat[5]].rhos > 0.0)) return 0;
-	for (j = 0; j < p->nslab; j++) {
-		for (k = 0; k < p->nslab; k++) {
-			int shelf = 0;
-			if (p->slab[k].tier != p->slab[j].tier + 1) continue;
-			for (io = 0; io < p->nocc; io++) {
-				const occluder_t *o = &p->occ[io];
-				if ((o->x0 <= eps) && (o->x1 >= p->Lx - eps) && (o->y0 <= eps) && (o->y1 >= p->Ly - eps)
-				 && (o->z0 >= p->slab[k].ztop - eps) && (o->z1 <= p->slab[j].zbot + eps)) shelf = 1;
-			}
-			if (!shelf) return 0;
-		}
-	}
-	return 1;
-}
-
 static void warn_leaf_uniform(ppfd_t *p, const strans_t *str, int nstr, const double *kext)
 {
 	enum {NG = 8};
@@ -1226,8 +1205,7 @@ static void warn_leaf_uniform(ppfd_t *p, const strans_t *str, int nstr, const do
 	double worst = 1.0, skew = 1.0, chg = 0.0;
 
 	if (!p->canopy.on || !p->canopy.scatter) return;
-	if (!leafdiv_allowed(p)) sprintf(adv, "use montecarlo");
-	else if (!split) sprintf(adv, "use leafdiv = 4 4 or more");
+	if (!split) sprintf(adv, "use leafdiv = 4 4 or more");
 	else if ((p->canopy.ndivx >= 16) && (p->canopy.ndivy >= 16)) sprintf(adv, "use montecarlo");
 	else {
 		const int nx = (2 * p->canopy.ndivx < 16) ? (2 * p->canopy.ndivx) : 16;
@@ -1442,7 +1420,7 @@ static void warn_leaf_shape(ppfd_t *p)
 		const double gx0 = (c->gn > 1) ? c->gx0 : c->x0, gx1 = (c->gn > 1) ? c->gx1 : c->x1;
 		const double gy0 = (c->gn > 1) ? c->gy0 : c->y0, gy1 = (c->gn > 1) ? c->gy1 : c->y1;
 		const double area = (gx1 - gx0) * (gy1 - gy0);
-		const char  *adv = (!leafdiv_allowed(p) || ((p->canopy.ndivx >= 4) && (p->canopy.ndivy >= 4))) ? "use montecarlo"
+		const char  *adv = ((p->canopy.ndivx >= 4) && (p->canopy.ndivy >= 4)) ? "use montecarlo"
 		                 : "leafdiv = 4 4 reduces it; use montecarlo";
 		double cov[2] = {0.0, 0.0};
 		int    s, shade[2] = {0, 0};
@@ -2043,7 +2021,10 @@ void solve(ppfd_t *p)
 		p->ff_rowsum_err, p->ff_recip_err, cputime() - t0);
 	if (p->canopy.on && p->canopy.scatter) {
 		canopy_setup(p);
-		if (p->nslab == 1) {
+		if ((p->nslab == 1) && p->cfree) {
+			plog(p, "canopy scatter : %d layers, buried patches = %d of %d\n", p->canopy.nlayer, p->cnburied, p->npatch);
+		}
+		else if (p->nslab == 1) {
 			plog(p, "canopy scatter : %d layers, plane closure up/down = %.4f / %.4f, "
 				"buried patches = %d of %d\n",
 				p->canopy.nlayer, p->cnorm_up[0], p->cnorm_dn[0], p->cnburied, p->npatch);
@@ -2052,7 +2033,11 @@ void solve(ppfd_t *p)
 			int js;
 			plog(p, "canopy scatter : %d slabs x %d layers, buried patches = %d of %d\n",
 				p->nslab, p->canopy.nlayer, p->cnburied, p->npatch);
-			for (js = 0; js < p->nslab; js++) {
+			if (p->cfree) {
+				plog(p, "  light leaving the top and bottom faces is traced through the other beds (no full shelves, "
+					"or a specular floor / ceiling)\n");
+			}
+			for (js = 0; (js < p->nslab) && !p->cfree; js++) {
 				plog(p, "  slab %d (z = %g..%g) : plane closure up/down = %.4f / %.4f\n",
 					js, p->slab[js].zbot, p->slab[js].ztop, p->cnorm_up[js], p->cnorm_dn[js]);
 			}
@@ -2067,8 +2052,8 @@ void solve(ppfd_t *p)
 			if ((k == 0) || (c > hi)) hi = c;
 			a += p->csf[k].open;
 		}
-		plog(p, "canopy scatter : open bed sides = %.4g m2 in %d cells, closure = %.4f .. %.4f\n",
-			a, p->nsf, lo, hi);
+		plog(p, "canopy scatter : open bed %s = %.4g m2 in %d cells, closure = %.4f .. %.4f\n",
+			p->cfree ? "faces" : "sides", a, p->nsf, lo, hi);
 	}
 	if (occ_any(p)) {
 		/* 遮蔽が部分的な対だけは標本化 (= 厳密でない) なので数を出す */
