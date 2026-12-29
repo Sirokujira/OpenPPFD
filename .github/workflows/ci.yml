@@ -63,7 +63,7 @@ jobs:
   # OpenPPFD は OpenMP 任意なのでシリアルビルドで検証する。
   build-macos:
     runs-on: macos-latest
-    timeout-minutes: 15
+    timeout-minutes: 25
     permissions:
       contents: write
     steps:
@@ -76,7 +76,8 @@ jobs:
         run: cmake --build build -j"$(sysctl -n hw.ncpu)"
 
       - name: Validation tests (analytic solutions)
-        run: sh data/sample/ppfd_check.sh "$GITHUB_WORKSPACE/bin/oppfd" /tmp/ppfd-check
+        # 1 スレッドのビルドなので、節を 3 組に分けて同時に流す (判定は省かない)
+        run: sh data/sample/ppfd_check_par.sh "$GITHUB_WORKSPACE/bin/oppfd" /tmp/ppfd-check 3
 
       - name: Upload binaries (artifact)
         uses: actions/upload-artifact@v4
@@ -99,13 +100,15 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: check-logs-macos
-          path: /tmp/ppfd-check/*.log
+          path: |
+            /tmp/ppfd-check/*.log
+            /tmp/ppfd-check/w*/*.log
           if-no-files-found: ignore
 
   # Windows (MSVC + Ninja)。検証は Git Bash で同一スクリプトを実行する。
   build-windows:
     runs-on: windows-latest
-    timeout-minutes: 20
+    timeout-minutes: 30
     permissions:
       contents: write
     steps:

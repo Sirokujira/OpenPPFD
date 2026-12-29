@@ -990,7 +990,7 @@ void setup_ff(ppfd_t *p)
 		群落が無ければ従来どおり畳み込む。
 		*/
 		if ((nt > 0) && p->canopy.on) {
-			if ((size_t)nt * (size_t)n * (size_t)n > (size_t)32 * 1024 * 1024) {
+			if ((size_t)nt * (size_t)n * (size_t)n > (size_t)MAXFFS) {
 				fprintf(stderr, "*** specular + canopy : too many transform entries "
 					"(reduce patchdiv or specbounce)\n");
 				exit(1);

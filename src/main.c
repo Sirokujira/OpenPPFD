@@ -32,7 +32,13 @@ int main(int argc, char **argv)
 
 	for (i = 1; i < argc; i++) {
 		if (!strcmp(argv[i], "-n") && (i + 1 < argc)) {
-			nthread = atoi(argv[++i]);
+			char *end;
+			const long v = strtol(argv[++i], &end, 10);
+			if ((end == argv[i]) || (*end != '\0') || (v < 1) || (v > 4096)) {
+				fprintf(stderr, "*** -n takes a number of threads : %s\n", argv[i]);
+				return 1;
+			}
+			nthread = (int)v;
 		}
 		else if (!strcmp(argv[i], "-h") || !strcmp(argv[i], "--help")) {
 			usage();
@@ -51,6 +57,11 @@ int main(int argc, char **argv)
 			return 1;
 		}
 		else {
+			if (fname != NULL) {
+				/* 以前は最後の 1 つだけを黙って計算していた */
+				fprintf(stderr, "*** give one input file at a time : %s, %s\n", fname, argv[i]);
+				return 1;
+			}
 			fname = argv[i];
 		}
 	}

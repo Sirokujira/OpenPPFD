@@ -60,6 +60,205 @@ static void target_stat(const ppfd_t *p, const target_t *t, tstat_t *st)
 	st->rfr = (fr > 0.0) ? (calc_bandppf(p, st->espec, 655.0, 665.0) / fr) : 0.0;
 }
 
+/*
+R:FR は 10 nm 幅の帯域の比なので、細い線・帯域の途中で終わる波長範囲・粗い刻みで
+大きくずれる (既定の 5 nm 刻みで 660 + 733 nm の線が +43%)。光源の合計について、ビンに
+分ける前のスペクトルの割合 (bred / bfr) とビンから数えた割合を比べ、5% を超えたら知らせる。
+*/
+/* スペクトルの光量子のうち [a, b] に入る割合 : ビンで数えた値と、細分した重みでの値 */
+static void band_share(const ppfd_t *p, const spec_t *s, double a, double b, double *bin, double *fine)
+{
+	const double hf = p->dlam / NFINE, lo = p->lam[0] - (0.5 * p->dlam);
+	double tb = 0.0, tf = 0.0;
+	int    i;
+
+	*bin = *fine = 0.0;
+	for (i = 0; i < p->nlam; i++) {
+		tb += s->w[i] * p->lam[i];
+		*bin += s->w[i] * p->lam[i] * band_weight(p, i, a, b);
+	}
+	for (i = 0; i < p->nlam * NFINE; i++) {
+		const double l0 = lo + (i * hf), l1 = l0 + hf;
+		const double w = (fmin(l1, b) - fmax(l0, a)) / hf;
+		tf += s->fine[i] * 0.5 * (l0 + l1);
+		if (w > 0.0) *fine += s->fine[i] * 0.5 * (l0 + l1) * ((w < 1.0) ? w : 1.0);
+	}
+	if (tb > 0.0) *bin /= tb;
+	if (tf > 0.0) *fine /= tf;
+}
+
+/*
+ビンの中は一様とみなすので、帯域の端のビンを細いピークが通ると、内側と外側の
+分け方がずれる (405 nm・半値全幅 10 nm の PPF が 5 nm 刻みで -3%、10 nm 刻みで -15%)。
+光源の光量子の 1% を超えて数え違えるなら知らせる。
+*/
+static void warn_band_edges(ppfd_t *p)
+{
+	const double hf = p->dlam / NFINE, lo = p->lam[0] - (0.5 * p->dlam);
+	int is, ib, i, ie;
+
+	for (is = 0; is < p->nspec; is++) {
+		const spec_t *s = &p->spec[is];
+		double vb = 0.0, vf = 0.0;
+		int    used = 0, told = 0;
+		for (ie = 0; ie < p->nemit; ie++) {
+			if ((p->emit[ie].ispec == is) && (p->emit[ie].flux > 0.0)) used = 1;
+		}
+		if (!used || (s->fine == NULL)) continue;
+		for (ib = -1; ib < p->nband; ib++) {
+			const char *name = (ib < 0) ? "PAR (400-700 nm)" : p->band[ib].name;
+			double b, f;
+			band_share(p, s, (ib < 0) ? 400.0 : p->band[ib].lam1, (ib < 0) ? 700.0 : p->band[ib].lam2, &b, &f);
+			if (fabs(b - f) <= 0.01) continue;
+			plog(p, "  * warning : spectrum \"%s\" has a narrow peak at the edge of %s : %.1f %% of its photons are counted "
+				"there (should be %.1f %%); use a finer wavelength step\n", s->name, name, 100.0 * b, 100.0 * f);
+			if (told++ > 0) continue;               /* 隣り合う帯域は同じ端で一緒にずれる */
+			fprintf(stderr, "*** warning : spectrum \"%s\" is not resolved at the edge of %s (counts %.1f %% instead of "
+				"%.1f %% of its photons; use a finer wavelength step)\n", s->name, name, 100.0 * b, 100.0 * f);
+		}
+		/* lx / lm : V(λ) はビンの中心の値 */
+		for (i = 0; i < p->nlam; i++) vb += s->w[i] * p->vlambda[i];
+		for (i = 0; i < p->nlam * NFINE; i++) vf += s->fine[i] * vlambda_at(lo + ((i + 0.5) * hf));
+		if ((vf > 0.01) && (fabs((vb / vf) - 1.0) > 0.01)) {
+			plog(p, "  * warning : lx / lm of spectrum \"%s\" are %+.1f %% off on this wavelength grid (also lamps given by "
+				"lumens); use a finer step\n", s->name, 100.0 * ((vb / vf) - 1.0));
+			fprintf(stderr, "*** warning : lx / lm of spectrum \"%s\" are about %.1f %% off (also lamps given by lumens; "
+				"use a finer wavelength step)\n", s->name, 100.0 * fabs((vb / vf) - 1.0));
+		}
+	}
+}
+
+/*
+全部の灯具の光を合わせた R:FR が合っていても、棚で仕切った段のように一部の灯具だけが
+照らす面ではずれうる。面ごとに、スペクトル別の直接光と反射光 (lamp_light) から正しい比を
+見積もって比べる。直接光だけで見ると、上向きの灯具で反射光だけが届く段の +43% を見落とす。
+*/
+static void warn_rfr_targets(ppfd_t *p)
+{
+	const int ns = p->nspec, nreal = p->nemit;
+	double  *r = (double *)xcalloc((size_t)ns * 2, sizeof(double)), *f = &r[ns];
+	double  *T;                     /* [スペクトル][測定面][nlam] 灯具のスペクトルごとの、面に届く光 */
+	ppfd_t  *q = (ppfd_t *)xmalloc(sizeof(ppfd_t));
+	int      is, it, ie, il, bad = 0;
+
+	*q = *p;
+	q->emit = (emitter_t *)xmalloc((size_t)(nreal + 1) * sizeof(emitter_t));
+	for (is = 0; is < ns; is++) {
+		for (il = 0; il < p->nlam; il++) {
+			r[is] += p->spec[is].w[il] * band_weight(p, il, 655.0, 665.0);
+			f[is] += p->spec[is].w[il] * band_weight(p, il, 725.0, 735.0);
+		}
+		/* どのスペクトルも数え違えていなければ、面ごとに見ることはない */
+		if ((fabs(r[is] - p->spec[is].bred) > 0.02 * fmax(r[is], p->spec[is].bred))
+		 || (fabs(f[is] - p->spec[is].bfr) > 0.02 * fmax(f[is], p->spec[is].bfr))) bad = 1;
+	}
+	T = (double *)xcalloc((size_t)ns * p->ntarget * p->nlam + 1, sizeof(double));
+	for (is = 0; bad && (is < ns); is++) {
+		q->nemit = 0;
+		for (ie = 0; ie < nreal; ie++) {
+			if (p->emit[ie].ispec == is) q->emit[q->nemit++] = p->emit[ie];
+		}
+		if (q->nemit > 0) lamp_light(p, q, &T[(size_t)is * p->ntarget * p->nlam]);
+	}
+	for (it = 0; bad && (it < p->ntarget); it++) {
+		const target_t *t = &p->target[it];
+		double cr = 0.0, cf = 0.0, tr = 0.0, tf = 0.0, tot = 0.0;    /* 計算の / 正しい 赤と遠赤 */
+		for (is = 0; is < ns; is++) {
+			const double *E = &T[(((size_t)is * p->ntarget) + it) * p->nlam];
+			double er = 0.0, ef = 0.0, es = 0.0;
+			for (il = 0; il < p->nlam; il++) {
+				const double w = E[il] * p->lam[il];
+				er += w * band_weight(p, il, 655.0, 665.0);
+				ef += w * band_weight(p, il, 725.0, 735.0);
+				es += w;
+			}
+			tot += es;
+			cr += er;
+			cf += ef;
+			/* 刻みで 0 になった帯域は、その光の全体に対する割合で補う */
+			tr += (r[is] > 0.0) ? (er * p->spec[is].bred / r[is]) : (es * p->spec[is].bred);
+			tf += (f[is] > 0.0) ? (ef * p->spec[is].bfr / f[is]) : (es * p->spec[is].bfr);
+		}
+		if ((tot <= 0.0) && (p->mc_n > 0)) {
+			/* 光子追跡で直接光が届かない面 : どの光源の光がどれだけ混ざるか分からない */
+			plog(p, "  * warning : target \"%s\" : a lamp spectrum is not resolved by the wavelength grid in 655-665 or 725-735 nm; "
+				"R:FR may be off (use a finer step)\n", t->name);
+			fprintf(stderr, "*** warning : target \"%s\" : R:FR may not be resolved by the wavelength grid (use a finer wavelength step)\n",
+				t->name);
+			continue;
+		}
+		if ((tot <= 0.0) || (fmax(cr, tr) < 1e-3 * tot) || (fmax(cf, tf) < 1e-3 * tot)) continue;
+		if (fabs((cr * tf) - (tr * cf)) <= 0.05 * tr * cf) continue;
+		plog(p, "  * warning : target \"%s\" : R:FR of the light that reaches it is not resolved by the wavelength grid : %.4g as "
+			"computed, %.4g for their spectra (use a finer step)\n", t->name, (cf > 0.0) ? (cr / cf) : 0.0, (tf > 0.0) ? (tr / tf) : 0.0);
+		fprintf(stderr, "*** warning : target \"%s\" : R:FR is not resolved by the wavelength grid (use a finer wavelength step)\n",
+			t->name);
+	}
+	free(q->emit);
+	free(q);
+	free(T);
+	free(r);
+}
+
+static void warn_rfr(ppfd_t *p)
+{
+	double tr = 0.0, tf = 0.0, br = 0.0, bf = 0.0, er = 0.0, ef = 0.0, sum = 0.0, e;
+	double rl = 1e300, rh = 0.0, fl = 1e300, fh = 0.0;     /* 刻みで見た / 元の、赤・遠赤それぞれの比の範囲 */
+	int    ie, il;
+
+	if (p->dlam > 10.0 + 1e-9) return;            /* 刻みの警告が別に出る */
+	for (ie = 0; ie < p->nemit - p->nimage; ie++) {
+		const emitter_t *em = &p->emit[ie];
+		const spec_t    *s = &p->spec[em->ispec];
+		double r = 0.0, f = 0.0;
+		for (il = 0; il < p->nlam; il++) {
+			r += s->w[il] * band_weight(p, il, 655.0, 665.0);
+			f += s->w[il] * band_weight(p, il, 725.0, 735.0);
+		}
+		sum += em->flux;
+		tr += em->flux * s->bred;
+		tf += em->flux * s->bfr;
+		br += em->flux * r;
+		bf += em->flux * f;
+		er += em->flux * fabs(r - s->bred);
+		ef += em->flux * fabs(f - s->bfr);
+		if ((em->flux > 0.0) && ((s->bred > 1e-6) || (r > 1e-6))) {
+			const double q = (s->bred > 0.0) ? (r / s->bred) : 1e300;
+			rl = fmin(rl, q);
+			rh = fmax(rh, q);
+		}
+		if ((em->flux > 0.0) && ((s->bfr > 1e-6) || (f > 1e-6))) {
+			const double q = (s->bfr > 0.0) ? (f / s->bfr) : 1e300;
+			fl = fmin(fl, q);
+			fh = fmax(fh, q);
+		}
+	}
+	/* 範囲が遠赤の帯域を全く含まなければ、比は「決まらない」と測定面ごとに出る */
+	if (p->lam[p->nlam - 1] + (0.5 * p->dlam) <= 725.0) return;
+	/* 遠赤か赤がほとんど無い光源では R:FR を使わないので黙っている */
+	if ((sum <= 0.0) || (((tf > bf) ? tf : bf) < 1e-3 * sum) || (((tr > br) ? tr : br) < 1e-3 * sum)) return;
+	e = (er / ((tr > br) ? tr : br)) + (ef / ((tf > bf) ? tf : bf));
+	/*
+	同じ向きの誤差は比で打ち消し合う。どの灯具の光がどう混ざっても、比のずれは
+	(赤の比の範囲) / (遠赤の比の範囲) に収まる (スペクトルが 1 種類なら厳密)。
+	*/
+	if ((rl > 0.0) && (fl > 0.0) && (rh < 1e6) && (fh < 1e6)) e = fmin(e, fmax((rh / fl) - 1.0, 1.0 - (rl / fh)));
+	if (e <= 0.05) {
+		warn_rfr_targets(p);
+		return;
+	}
+	if ((tf > 0.0) && (bf > 0.0) && (tr > 0.0)) {
+		plog(p, "  * warning : R:FR is not resolved by the wavelength grid : %.4g for the lamps as computed, %.4g for their "
+			"spectra (use a finer step, and a range that covers 655-665 and 725-735 nm)\n", br / bf, tr / tf);
+	}
+	else {
+		plog(p, "  * warning : R:FR is not resolved by the wavelength grid (use a finer step, and a range that covers "
+			"655-665 and 725-735 nm)\n");
+	}
+	fprintf(stderr, "*** warning : R:FR is not resolved by the wavelength grid (use a finer wavelength step, and a range "
+		"that covers 655-665 and 725-735 nm)\n");
+}
+
 void output_log(ppfd_t *p)
 {
 	const int nl = p->nlam;
@@ -83,6 +282,17 @@ void output_log(ppfd_t *p)
 	if (p->nimage > 0) {
 		plog(p, "specular     : %d mirror images, %d bounces, truncated %.3e W\n",
 			p->nimage, p->specbounce, p->spec_lost);
+	}
+	if (has_mirror(p) && (p->mc_n <= 0) && p->canopy.on && !p->canopy.scatter) {
+		plog(p, "light cut after the last bounce = %.3e W (%.2f %% of the flux)\n",
+			p->spec_cut, (p->flux_total > 0.0) ? (100.0 * p->spec_cut / p->flux_total) : 0.0);
+	}
+	for (ie = 0; ie < p->nemit - p->nimage; ie++) {
+		/* 傾けた面光源は w の向きを取り違えやすい */
+		const emitter_t *e = &p->emit[ie];
+		if ((e->nu * e->nv <= 1) || (fabs(e->dir.z) >= DIR_VERT)) continue;
+		plog(p, "area lamp %d  : w (%g m) runs along (%.3g %.3g %.3g), h (%g m) along (%.3g %.3g %.3g)\n", ie + 1,
+			e->wsize, e->ax.x, e->ax.y, e->ax.z, e->hsize, e->ay.x, e->ay.y, e->ay.z);
 	}
 	plog(p, "photoperiod  : %g h/day\n", p->photoperiod);
 	for (ie = 0; ie < p->nocc; ie++) {
@@ -177,6 +387,26 @@ void output_log(ppfd_t *p)
 					"the line on a bin centre\n", sc->mono, sc->name, 100.0 * cnt, 100.0 * truth);
 			}
 		}
+		/* 同じことが R:FR の帯域と band の帯域の端でも起きる (R:FR は warn_rfr が知らせる) */
+		for (is = 0; is < p->nspec; is++) {
+			const spec_t *sc = &p->spec[is];
+			int ib2, i2;
+			if (sc->mono <= 0.0) continue;
+			for (ib2 = 0; ib2 < p->nband; ib2++) {
+				const double a = p->band[ib2].lam1, b = p->band[ib2].lam2;
+				const double truth = ((fabs(sc->mono - a) < 1e-9) || (fabs(sc->mono - b) < 1e-9)) ? 0.5
+				                   : (((sc->mono > a) && (sc->mono < b)) ? 1.0 : 0.0);
+				double cnt = 0.0;
+				for (i2 = 0; i2 < p->nlam; i2++) cnt += sc->w[i2] * band_weight(p, i2, a, b);
+				if (fabs(cnt - truth) > 1e-9) {
+					plog(p, "  * warning : band \"%s\" counts %.1f %% of the %g nm line of spectrum \"%s\" "
+						"(should be %.0f %%); put the line on a bin centre\n",
+						p->band[ib2].name, 100.0 * cnt, sc->mono, sc->name, 100.0 * truth);
+				}
+			}
+		}
+		warn_rfr(p);
+		warn_band_edges(p);
 		if (p->dlam > 10.0 + 1e-9) {
 			plog(p, "  * warning : the wavelength step %g nm is coarser than the 10 nm R:FR bands "
 				"(655-665 / 725-735 nm); R:FR is not resolved\n", p->dlam);
@@ -232,20 +462,44 @@ void output_log(ppfd_t *p)
 		(awall > 0.0) ? (ewall / awall) : 0.0, awall);
 	if (p->canopy.on) {
 		plog(p, "absorbed by canopy= %12.6g W%s\n", p->absorb_canopy,
-			p->canopy.scatter ? "" : " (residual; scattering discarded)");
+			p->canopy.scatter ? "" : (has_mirror(p) ? " (residual, without the light cut by specbounce; scattering discarded)"
+				: " (residual; scattering discarded)"));
 		plog(p, "canopy PPF capture= %12.6g umol/s (%.2f %% of PPF)\n",
 			p->canopy_abs, (p->ppf_total > 0.0) ? (100.0 * p->canopy_abs / p->ppf_total) : 0.0);
 		if (p->canopy.scatter) {
 			plog(p, "canopy scattered  = %12.6g W (returned to the cavity)\n", p->cscat_out);
 			/* 群落の吸収を実計算しているので収支は独立に閉じるはず */
-			plog(p, "closure error     = %12.3e (should be 0; = form factor quadrature error)\n",
+			plog(p, "closure error     = %12.3e (should be 0; = %s)\n",
 				(p->flux_total > 0.0)
-					? (((p->absorb_wall + p->absorb_canopy) - p->flux_total) / p->flux_total) : 0.0);
+					? (((p->absorb_wall + p->absorb_canopy) - p->flux_total) / p->flux_total) : 0.0,
+				has_mirror(p) ? "form factor quadrature error + light cut by specbounce" : "form factor quadrature error");
 		}
 	}
 	else {
-		plog(p, "closure error     = %12.3e (should be 0; = form factor quadrature error)\n",
-			(p->flux_total > 0.0) ? ((p->absorb_wall - p->flux_total) / p->flux_total) : 0.0);
+		plog(p, "closure error     = %12.3e (should be 0; = %s)\n",
+			(p->flux_total > 0.0) ? ((p->absorb_wall - p->flux_total) / p->flux_total) : 0.0,
+			has_mirror(p) ? "form factor quadrature error + light cut by specbounce" : "form factor quadrature error");
+	}
+
+	{
+		/*
+		収支のずれは、鏡面の経路の打ち切り (specbounce) で消えた光を含む。既定の 2 段では
+		鏡面の側壁が並ぶ棚で PPFD が 12〜28% 低く出るのに、数字だけでは求積の誤差と読める。
+		*/
+		const double ce = (p->flux_total > 0.0)
+			? (((p->absorb_wall + (p->canopy.on ? p->absorb_canopy : 0.0)) - p->flux_total) / p->flux_total) : 0.0;
+		/* 散乱なしの群落の吸収は残差なので、上の式は打ち切りの分 (spec_cut) だけになる */
+		if (has_mirror(p) && (ce < -0.01)) {
+			const char *adv = spec_at_cap(p) ? "it cannot be raised further here; use montecarlo" : "raise specbounce, or use montecarlo";
+			plog(p, "* WARNING : %.1f %% of the light is lost because mirror reflections stop after specbounce = %d "
+				"(%s)\n", -100.0 * ce, p->specbounce, adv);
+			fprintf(stderr, "*** warning : %.1f %% of the light is lost because mirror reflections stop after "
+				"specbounce = %d (%s)\n", -100.0 * ce, p->specbounce, adv);
+		}
+		else if (fabs(ce) > 0.01) {
+			plog(p, "* WARNING : the energy balance is off by %+.1f %% (refine patchdiv, or use montecarlo)\n", 100.0 * ce);
+			fprintf(stderr, "*** warning : the energy balance is off by %+.1f %% (refine patchdiv, or use montecarlo)\n", 100.0 * ce);
+		}
 	}
 
 	/* 測定面 */

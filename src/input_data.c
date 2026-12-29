@@ -181,6 +181,43 @@ static void resample(const ppfd_t *p, const double *xl, const double *y, int n, 
 	}
 }
 
+/* 名前を写す。長い名前を黙って切ると、正しく書いた参照が「知らない名前」になる */
+static void copy_name(ppfd_t *p, char *dst, const char *src)
+{
+	if (strlen(src) > NAMELEN - 1) {
+		char msg[80];
+		sprintf(msg, "name longer than %d bytes", NAMELEN - 1);
+		input_bad(p, msg, src);
+	}
+	strncpy(dst, src, NAMELEN - 1);
+	dst[NAMELEN - 1] = '\0';
+}
+
+/*
+反射率の表が計算する波長範囲を覆っているか。外側は端の値を延ばすので、µm で書いた表は
+全波長が一定の値になり (PPFD が半分)、PAR だけの表は遠赤色も赤色と同じ反射率になる。
+*/
+static void table_cover(ppfd_t *p, const double *xl, int n, const char *name)
+{
+	/* 評価に効く 400 - 735 nm (PAR と R:FR の帯域) のうち、計算する範囲だけを見る */
+	const double glo = (p->lam0 > 400.0) ? p->lam0 : 400.0;
+	const double end = p->lam0 + ((p->nlam - 1) * p->dlam), ghi = (end < 735.0) ? end : 735.0;
+	char msg[200];
+
+	if (n < 2) return;                      /* 1 点だけの表は一定の値のつもり */
+	if (xl[n - 1] < 20.0) {
+		input_bad(p, "wavelengths must be in nm (micrometres?)", name);
+	}
+	else if ((xl[n - 1] < p->lam0) || (xl[0] > end)) {
+		input_bad(p, "the table lies outside the computed wavelength range", name);
+	}
+	else if ((xl[0] > glo + 10.0) || (xl[n - 1] < ghi - 10.0)) {
+		sprintf(msg, "material %.40s : the table covers %g - %g nm; its end values are held over the rest of %g - %g nm",
+			name, xl[0], xl[n - 1], glo, ghi);
+		input_warn(p, msg);
+	}
+}
+
 /* 波長は昇順でなければ補間できない (降順だと全波長が先頭の値になる) */
 static int table_ascending(ppfd_t *p, const double *xl, int n, const char *name)
 {
@@ -196,7 +233,7 @@ static int table_ascending(ppfd_t *p, const double *xl, int n, const char *name)
 
 /*
 表のファイルの 1 行を数値に分ける。区切りは空白・タブ・セミコロン・コンマ
-(分光器の CSV)。戻り値 = 読めた値の数 (最大 3、4 列目から先は見ない)。
+(分光器の CSV)。戻り値 = 読めた値の数 (最大 4、5 列目から先は見ない)。
 読めない文字があれば *bad にその場所を返す。
 
 コンマは小数点にも使われる (欧州の分光器の "400 0,5")。sscanf で読むと整数部
@@ -233,7 +270,7 @@ static int split_table_line(char *buf, double *v, const char **bad)
 		return 0;
 	}
 
-	for (q = strtok(buf, " \t\r\n;,"); (q != NULL) && (n < 3); q = strtok(NULL, " \t\r\n;,")) {
+	for (q = strtok(buf, " \t\r\n;,"); (q != NULL) && (n < 4); q = strtok(NULL, " \t\r\n;,")) {
 		char *end;
 		v[n] = strtod(q, &end);
 		if ((*end != '\0') || !((v[n] - v[n]) == 0.0)) {
@@ -255,13 +292,13 @@ static int read_tablefile(ppfd_t *p, const char *path, double **xl, double **y1,
 {
 	FILE   *fp = fopen(path, "r");
 	char    buf[LINELEN];
-	int     n = 0, cap = 0, line = 0, rc, extra = 0;
+	int     n = 0, cap = 0, line = 0, rc, extra = 0, has3 = 0;
 	double *a = NULL, *b = NULL, *c = NULL;
 
 	if (fp == NULL) return 0;
 
 	while ((rc = read_line(fp, buf, sizeof(buf))) != 0) {
-		double      v[3] = {0.0, 0.0, 0.0};
+		double      v[4] = {0.0, 0.0, 0.0, 0.0};
 		const char *bad;
 		int         nv;
 		line++;
@@ -287,7 +324,27 @@ static int read_tablefile(ppfd_t *p, const char *path, double **xl, double **y1,
 			free(c);
 			return 0;
 		}
+		if ((nv > maxcol) && (maxcol == 3)) {
+			/* 吸収率を挟んだ表 (λ R A T) の 3 列目を τ と読むと、葉が何倍も光を通す */
+			fprintf(stderr, "*** %s : line %d : more than 3 columns (a material file takes lambda, rho, tau)\n", path, line);
+			p->ninbad++;
+			fclose(fp);
+			free(a);
+			free(b);
+			free(c);
+			return 0;
+		}
 		if (nv > maxcol) extra = 1;
+		if ((maxcol == 3) && (n > 0) && ((nv >= 3) != has3)) {
+			fprintf(stderr, "*** %s : line %d : give tau (the third column) on every line or on none\n", path, line);
+			p->ninbad++;
+			fclose(fp);
+			free(a);
+			free(b);
+			free(c);
+			return 0;
+		}
+		has3 = (nv >= 3);
 		if (n >= cap) {
 			cap = cap ? (2 * cap) : 64;
 			a = (double *)realloc(a, (size_t)cap * sizeof(double));
@@ -382,7 +439,7 @@ static int build_material(ppfd_t *p, pmat_t *m, char **tok, int ntok, int k)
 	}
 	else if (streq_ci(tok[k], "table")) {
 		double *xl, *y1, *y2;
-		int     n = 0, j;
+		int     n = 0, j, np0 = 0;
 		const int nmax = ntok - k - 1;
 		if (nmax <= 0) return 1;
 		xl = (double *)xmalloc((size_t)nmax * sizeof(double));
@@ -390,13 +447,21 @@ static int build_material(ppfd_t *p, pmat_t *m, char **tok, int ntok, int k)
 		y2 = (double *)xmalloc((size_t)nmax * sizeof(double));
 		for (j = k + 1; j < ntok; j++) {
 			double lam = 0, v1 = 0, v2 = 0;
-			if (parse_pair(p, tok[j], &lam, &v1, &v2) == 0) continue;
+			const int np = parse_pair(p, tok[j], &lam, &v1, &v2);
+			if (np == 0) continue;
+			if ((n > 0) && (np != np0)) {
+				/* 書いていない点を τ = 0 と読むと、その波長だけ葉が光を通さなくなる */
+				input_bad(p, "give tau at every point of the table or at none", tok[j]);
+				continue;
+			}
+			np0 = np;
 			xl[n] = lam;
 			y1[n] = v1;
 			y2[n] = v2;
 			n++;
 		}
 		if ((n == 0) || !table_ascending(p, xl, n, "table")) { free(xl); free(y1); free(y2); return 1; }
+		table_cover(p, xl, n, m->name);
 		resample(p, xl, y1, n, m->rho);
 		resample(p, xl, y2, n, m->tau);
 		free(xl); free(y1); free(y2);
@@ -408,6 +473,7 @@ static int build_material(ppfd_t *p, pmat_t *m, char **tok, int ntok, int k)
 		if (k + 1 >= ntok) return 1;
 		n = read_tablefile(p, tok[k + 1], &xl, &y1, &y2, 3);
 		if (n == 0) return 1;
+		table_cover(p, xl, n, m->name);
 		resample(p, xl, y1, n, m->rho);
 		resample(p, xl, y2, n, m->tau);
 		free(xl); free(y1); free(y2);
@@ -458,10 +524,61 @@ static double table_integral(const double *x, const double *y, int n, double a, 
 	return s;
 }
 
+/* 波長 l の線が帯域に入る割合 (端の上なら半分) */
+static double line_in(double l, double a, double b)
+{
+	if ((fabs(l - a) < 1e-9) || (fabs(l - b) < 1e-9)) return 0.5;
+	return ((l > a) && (l < b)) ? 1.0 : 0.0;
+}
+
+/*
+高さ 1 のガウス形のビン i の重み (分光密度のビン平均)。半値全幅が刻みの 2 倍以上なら
+中心の値で足りる (なめらかなので和は積分に指数的に近い)。それより細いピークを中心の
+値で代表させると、ビンの中心との位置関係で何割も増減し (5 nm 幅・10 nm 刻みで
+PPFD -26%)、刻みより細い線は消えて消灯になるので、ビンの積分を erfc の閉形式で取る。
+*/
+static double gauss_bin(const ppfd_t *p, int i, double c, double fw)
+{
+	if (fw >= (2.0 * p->dlam)) {
+		const double t = (p->lam[i] - c) / fw;
+		return exp(-4.0 * log(2.0) * t * t);
+	}
+	return (0.5 * sqrt(PI / log(2.0)) * fw / p->dlam)
+	     * (1.0 - gauss_out(c, fw, p->lam[i] - (0.5 * p->dlam), p->lam[i] + (0.5 * p->dlam)));
+}
+
+/* 区分線形の表の積分 [a, b]。表の外は端の値を延ばす (interp_table と同じ) */
+static double table_held(const double *x, const double *y, int n, double a, double b)
+{
+	double s = table_integral(x, y, n, a, b);
+	if (a < x[0]) s += y[0] * (((b < x[0]) ? b : x[0]) - a);
+	if (b > x[n - 1]) s += y[n - 1] * (b - ((a > x[n - 1]) ? a : x[n - 1]));
+	return s;
+}
+
+/* 細分した重みを総和 1 にする (負の値は雑音なので 0) */
+static void fine_normalize(const ppfd_t *p, spec_t *s)
+{
+	double sum = 0.0;
+	int    j;
+	for (j = 0; j < p->nlam * NFINE; j++) {
+		if (s->fine[j] < 0.0) s->fine[j] = 0.0;
+		sum += s->fine[j];
+	}
+	if (sum <= 0.0) {
+		free(s->fine);
+		s->fine = NULL;
+		return;
+	}
+	for (j = 0; j < p->nlam * NFINE; j++) s->fine[j] /= sum;
+}
+
 static int build_spectrum(ppfd_t *p, spec_t *s, char **tok, int ntok, int k)
 {
+	const double hf = p->dlam / NFINE;
 	const double glo = p->lam0 - (0.5 * p->dlam);
 	const double ghi = p->lam[p->nlam - 1] + (0.5 * p->dlam);
+	double in;              /* 計算する範囲に入る分 */
 	int i;
 
 	s->w = (double *)xcalloc((size_t)p->nlam, sizeof(double));
@@ -477,6 +594,8 @@ static int build_spectrum(ppfd_t *p, spec_t *s, char **tok, int ntok, int k)
 		int    i0;
 		if (ntok != k + 2) return 1;
 		s->mono = numf(p, tok[k + 1]);
+		s->bred = line_in(s->mono, 655.0, 665.0);
+		s->bfr = line_in(s->mono, 725.0, 735.0);
 		f = (s->mono - p->lam0) / p->dlam;
 		if ((f < -EPS) || (f > (p->nlam - 1) + EPS)) return 2;   /* グリッド外 */
 		i0 = (int)f;
@@ -495,11 +614,18 @@ static int build_spectrum(ppfd_t *p, spec_t *s, char **tok, int ntok, int k)
 		const double fw = (k + 2 < ntok) ? numf(p, tok[k + 2]) : 0.0;
 		if ((fw <= 0.0) || (ntok != k + 3)) return 1;
 		for (i = 0; i < p->nlam; i++) {
-			const double t = (p->lam[i] - c) / fw;
-			s->w[i] = exp(-4.0 * log(2.0) * t * t);
+			s->w[i] = gauss_bin(p, i, c, fw);
 		}
 		spec_normalize(s->w, p->nlam);
+		s->fine = (double *)xmalloc((size_t)p->nlam * NFINE * sizeof(double));
+		for (i = 0; i < p->nlam * NFINE; i++) s->fine[i] = 1.0 - gauss_out(c, fw, glo + (i * hf), glo + ((i + 1) * hf));
+		fine_normalize(p, s);
 		s->fin = spec_fin(gauss_out(c, fw, glo, ghi));
+		in = 1.0 - gauss_out(c, fw, glo, ghi);
+		if (in > EPS) {
+			s->bred = (1.0 - gauss_out(c, fw, 655.0, 665.0)) / in;
+			s->bfr = (1.0 - gauss_out(c, fw, 725.0, 735.0)) / in;
+		}
 		return 0;
 	}
 	else if (streq_ci(tok[k], "sum")) {
@@ -508,23 +634,32 @@ static int build_spectrum(ppfd_t *p, spec_t *s, char **tok, int ntok, int k)
 		int npeak = 0;
 		double wsum = 0.0, wout = 0.0;
 		if (((ntok - k - 1) % 3) != 0) return 1;         /* 3 つ組になっていない */
+		s->fine = (double *)xcalloc((size_t)p->nlam * NFINE, sizeof(double));
 		for (j = k + 1; j + 2 < ntok; j += 3) {
 			const double c = numf(p, tok[j]);
 			const double fw = numf(p, tok[j + 1]);
 			const double a = numf(p, tok[j + 2]);
 			if ((fw <= 0.0) || (a < 0.0)) return 1;           /* 負の放射束は無い */
-			for (i = 0; i < p->nlam; i++) {
-				const double t = (p->lam[i] - c) / fw;
-				s->w[i] += a * exp(-4.0 * log(2.0) * t * t);
+			for (i = 0; i < p->nlam; i++) s->w[i] += a * gauss_bin(p, i, c, fw);
+			for (i = 0; i < p->nlam * NFINE; i++) {
+				s->fine[i] += a * fw * (1.0 - gauss_out(c, fw, glo + (i * hf), glo + ((i + 1) * hf)));
 			}
 			/* ピークの放射束は a × fw に比例 (ガウス形の積分) */
 			wsum += a * fw;
 			wout += a * fw * gauss_out(c, fw, glo, ghi);
+			s->bred += a * fw * (1.0 - gauss_out(c, fw, 655.0, 665.0));
+			s->bfr += a * fw * (1.0 - gauss_out(c, fw, 725.0, 735.0));
 			npeak++;
 		}
 		if (npeak == 0) return 1;
 		spec_normalize(s->w, p->nlam);
+		fine_normalize(p, s);
 		if (wsum > 0.0) s->fin = spec_fin(wout / wsum);
+		in = wsum - wout;
+		if (in > EPS * wsum) {
+			s->bred /= in;
+			s->bfr /= in;
+		}
 		return 0;
 	}
 	else if (streq_ci(tok[k], "blackbody")) {
@@ -556,6 +691,12 @@ static int build_spectrum(ppfd_t *p, spec_t *s, char **tok, int ntok, int k)
 			sum *= h / 3.0;
 			tot = pow(PI, 4.0) / (15.0 * pow(a, 4.0));
 			s->fin = spec_fin(1.0 - (sum / tot));
+			/* 帯域の割合 (なめらかなので 1 nm ごとの中点則で足りる) */
+			for (j = 0; (j < 10) && (sum > 0.0); j++) {
+				const double l1 = (655.5 + j) * 1e-9, l2 = (725.5 + j) * 1e-9;
+				if (a / l1 < 700.0) s->bred += 1e-9 / (pow(l1, 5.0) * (exp(a / l1) - 1.0)) / sum;
+				if (a / l2 < 700.0) s->bfr += 1e-9 / (pow(l2, 5.0) * (exp(a / l2) - 1.0)) / sum;
+			}
 		}
 		return 0;
 	}
@@ -591,10 +732,30 @@ static int build_spectrum(ppfd_t *p, spec_t *s, char **tok, int ntok, int k)
 		/*
 		テーブルは分光放射束密度 [W/nm 相対]。グリッド中心で標本化して
 		ビン重みにする (どのみち総和 1 へ正規化するので dλ 倍は不要)。
+		表の刻みが計算の刻みより細かければ、ビンの中の平均にする : 中心の値だけを
+		取ると、細い輝線 (蛍光体の赤など) を丸ごと落とすか何倍にも数える。
 		範囲外は interp_table が端値でクランプするため、テーブルの外側で
 		0 にしたい場合は両端に 0 の点を明示すること。
 		*/
-		resample(p, xl, y1, n, s->w);
+		{
+			int fine = 0;
+			for (i = 1; i < n; i++) {
+				if ((xl[i] - xl[i - 1] < p->dlam * (1.0 - 1e-9)) && (xl[i] > glo) && (xl[i - 1] < ghi)) fine = 1;
+			}
+			if (fine) {
+				for (i = 0; i < p->nlam; i++) {
+					s->w[i] = table_held(xl, y1, n, p->lam[i] - (0.5 * p->dlam), p->lam[i] + (0.5 * p->dlam)) / p->dlam;
+				}
+			}
+			else {
+				resample(p, xl, y1, n, s->w);
+			}
+			in = table_held(xl, y1, n, glo, ghi);
+			if (in > 0.0) {
+				s->bred = table_held(xl, y1, n, 655.0, 665.0) / in;
+				s->bfr = table_held(xl, y1, n, 725.0, 735.0) / in;
+			}
+		}
 		for (i = 0; i < p->nlam; i++) {
 			if (s->w[i] < 0.0) {
 				neg -= s->w[i];                 /* 実測の雑音なら僅か */
@@ -609,16 +770,27 @@ static int build_spectrum(ppfd_t *p, spec_t *s, char **tok, int ntok, int k)
 			return 1;
 		}
 		if (neg > 0.01 * pos) {
-			sprintf(msg, "spectrum \"%s\" : negative values (%.3g %% of the total) are taken as 0",
+			sprintf(msg, "spectrum \"%.60s\" : negative values (%.3g %% of the total) are taken as 0",
 				s->name, 100.0 * neg / pos);
 			input_warn(p, msg);
 		}
-		if (ext > 0.01 * pos) {
-			sprintf(msg, "spectrum \"%s\" : the table covers %g - %g nm; its end values are held outside, which "
+		if ((n > 1) && (xl[n - 1] < 20.0)) {
+			input_bad(p, "wavelengths must be in nm (micrometres?)", s->name);
+		}
+		else if ((xl[n - 1] < glo) || (xl[0] > ghi)) {
+			sprintf(msg, "spectrum \"%.60s\" : the table covers %g - %g nm, outside the computed range; it gives no light",
+				s->name, xl[0], xl[n - 1]);
+			input_warn(p, msg);
+		}
+		else if (ext > 0.01 * pos) {
+			sprintf(msg, "spectrum \"%.60s\" : the table covers %g - %g nm; its end values are held outside, which "
 				"is %.3g %% of the flux (add points with 0)", s->name, xl[0], xl[n - 1], 100.0 * ext / pos);
 			input_warn(p, msg);
 		}
 		spec_normalize(s->w, p->nlam);
+		s->fine = (double *)xmalloc((size_t)p->nlam * NFINE * sizeof(double));
+		for (i = 0; i < p->nlam * NFINE; i++) s->fine[i] = table_held(xl, y1, n, glo + (i * hf), glo + ((i + 1) * hf));
+		fine_normalize(p, s);
 		/* 表の範囲のうち計算する波長範囲に入る割合 (表は区分線形、表の外は数えない) */
 		{
 			const double tot = table_integral(xl, y1, n, -1e300, 1e300);
@@ -672,7 +844,8 @@ static void make_frame(emitter_t *e)
 	vec3_t t;
 	double s;
 
-	if (fabs(v_dot(e->dir, up)) > 0.9) up = v_make(1, 0, 0);
+	/* 真上・真下だけ w を y 方向にする (傾けた器具では w は水平) */
+	if (fabs(e->dir.z) >= DIR_VERT) up = v_make(1, 0, 0);
 	e->ax = v_unit(v_cross(up, e->dir));
 	e->ay = v_unit(v_cross(e->dir, e->ax));
 
@@ -713,8 +886,17 @@ static double flux_from_lm(const ppfd_t *p, int is, double lm)
 static int emitter_options(ppfd_t *p, emitter_t *e, char **tok, int ntok, int k)
 {
 	int bycat = 0;          /* ppf / lumens で与えた (範囲内の放射束がそのまま出る) */
+	int nshape = 0;         /* 配光を決めるオプションの数 */
 
 	while (k < ntok) {
+		if (streq_ci(tok[k], "beam") || streq_ci(tok[k], "iso") || streq_ci(tok[k], "ies") || streq_ci(tok[k], "ldt")) {
+			if (nshape++ == 1) {
+				input_warn(p, "a lamp has more than one of beam / iso / ies / ldt; ies / ldt wins, otherwise the last one");
+			}
+		}
+		if ((streq_ci(tok[k], "ppf") || streq_ci(tok[k], "lumens")) && bycat) {
+			input_warn(p, "a lamp has more than one of ppf / lumens; only the last one is used");
+		}
 		if (streq_ci(tok[k], "beam") && (k + 1 < ntok)) {
 			e->mexp = numf(p, tok[k + 1]);
 			if (e->mexp < 0.0) return 1;        /* 負は等方の印に使っている (等方は iso) */
@@ -763,7 +945,7 @@ static int emitter_options(ppfd_t *p, emitter_t *e, char **tok, int ntok, int k)
 			/* 放射束をカタログの PPF [µmol/s] で与える (W 欄は無視される) */
 			const double q = numf(p, tok[k + 1]);
 			e->flux = flux_from_ppf(p, e->ispec, q);
-			if ((q > 0.0) && (e->flux <= 0.0)) {
+			if ((q > 0.0) && ((e->flux <= 0.0) || (p->spec[e->ispec].fin < 1e-9))) {
 				/* 遠赤だけの光源など。以前は放射束 0 (消灯) として計算していた */
 				input_bad(p, "ppf given for a spectrum that emits no light in 400-700 nm", p->spec[e->ispec].name);
 			}
@@ -773,7 +955,7 @@ static int emitter_options(ppfd_t *p, emitter_t *e, char **tok, int ntok, int k)
 		else if (streq_ci(tok[k], "lumens") && (k + 1 < ntok)) {
 			const double q = numf(p, tok[k + 1]);
 			e->flux = flux_from_lm(p, e->ispec, q);
-			if ((q > 0.0) && (e->flux <= 0.0)) {
+			if ((q > 0.0) && ((e->flux <= 0.0) || (p->spec[e->ispec].fin < 1e-9))) {
 				/* 遠赤だけの光源など。以前は放射束 0 (消灯) として計算していた */
 				input_bad(p, "lumens given for a spectrum that emits no visible light", p->spec[e->ispec].name);
 			}
@@ -856,18 +1038,7 @@ static double emit_frac_back(const ppfd_t *p, const emitter_t *e, vec3_t ns)
 		for (ip = 0; ip < np; ip++) {
 			const double ph = (ip + 0.5) * (2.0 * PI / np);
 			const vec3_t d = v_add(v_scale(w, ct), v_add(v_scale(t1, st * cos(ph)), v_scale(t2, st * sin(ph))));
-			double I;
-			if (e->idist >= 0) {
-				I = photdist_dir(p, e, d);
-			}
-			else if (e->mexp < 0.0) {
-				I = 1.0 / (4.0 * PI);
-			}
-			else {
-				const double cs = v_dot(e->dir, d);
-				I = (cs <= 0.0) ? 0.0 : ((e->mexp + 1.0) / (2.0 * PI) * pow(cs, e->mexp));
-			}
-			f += I * dom;
+			f += emit_intensity(p, e, d) * dom;
 		}
 	}
 	return f;
@@ -883,12 +1054,24 @@ static double emit_frac_back(const ppfd_t *p, const emitter_t *e, vec3_t ns)
 static int check_emitter_surfaces(const ppfd_t *p)
 {
 	const double tol = 1e-9 * (p->Lx + p->Ly + p->Lz);
+	const double ctol = 1e-5 * (p->Lx + p->Ly + p->Lz);   /* 角の座標は計算に使わない。6 桁で書いた位置を許す */
 	const double L[3] = {p->Lx, p->Ly, p->Lz};
 	static const char *wname[6] = {"xmin", "xmax", "ymin", "ymax", "floor", "ceiling"};
 	int ie, iu, iv, a, io;
 
 	for (ie = 0; ie < p->nemit; ie++) {
 		const emitter_t *e = &p->emit[ie];
+		/* 面光源の角 : 分割した点だけを見ると、はみ出した器具が分割の細かさしだいで通る */
+		for (iu = 0; (iu < 4) && (e->nu * e->nv > 1); iu++) {
+			const vec3_t q = v_add(e->pos, v_add(v_scale(e->ax, ((iu % 2) ? 0.5 : -0.5) * e->wsize),
+			                                     v_scale(e->ay, ((iu / 2) ? 0.5 : -0.5) * e->hsize)));
+			if ((q.x < -ctol) || (q.y < -ctol) || (q.z < -ctol)
+			 || (q.x > p->Lx + ctol) || (q.y > p->Ly + ctol) || (q.z > p->Lz + ctol)) {
+				fprintf(stderr, "*** light source %d : its corner (%g, %g, %g) is outside the chamber "
+					"(size <w> <h> : w runs along (%.3g, %.3g, %.3g))\n", ie + 1, q.x, q.y, q.z, e->ax.x + 0.0, e->ax.y + 0.0, e->ax.z + 0.0);
+				return 1;
+			}
+		}
 		for (iv = 0; iv < e->nv; iv++) {
 			for (iu = 0; iu < e->nu; iu++) {
 				vec3_t sp = e->pos;
@@ -1131,6 +1314,172 @@ static void warn_unknown_key(ppfd_t *p, const char *key, int line)
 	input_warn(p, msg);
 }
 
+/*
+leafscatter = on で計算できる置き方か (できなければ理由を書いて 1)。quiet は、警告が
+leafscatter を勧めてよいかを確かめるときに使う (leafscatter_allowed)。
+*/
+static int leafscatter_check(ppfd_t *p, int quiet)
+{
+	int j, k;
+
+	/*
+	散乱モデルではスラブごとに 1 本のカラム (水平範囲 = 床面積) を解く。
+	段ごとに断面全体のスラブなら、隣り合う段と向かい合う面どうしで
+	拡散光をやりとりする (canopy_setup の cxup / cxdn)。栽培ベッドの段
+	(範囲を限ったスラブ、または同じ高さに並ぶ複数のスラブ) は :
+	  - 上下の面と、通路に面した側面から散乱光が出る (canopy.c の
+	    spread_faces)
+	  - 隣の段との間に断面いっぱいの棚板を要求する (ベッドの面から出た
+	    光が通路を抜けて別の段のベッドを通る経路を運べないため)
+	  - 床・天井の鏡面とは併用させない (面の鏡像が別のベッドの面へ戻る
+	    経路を持たない)。床・天井・トレイに乗るのは可 (上の resttop / restbot)
+	*/
+	const int zmir = (p->mat[p->wallmat[4]].rhos > 0.0) || (p->mat[p->wallmat[5]].rhos > 0.0);
+	/*
+	群落の中を通る遮蔽物・斜めの板は弾く。散乱場はスラブごとに 1 本の鉛直
+	カラムで、カラムの中に遮るものを持たないので、群落を横切る棚板があると
+	散乱光がカラムの中を通って棚板の向こうへ出る (光源が棚板の下だけでも
+	上の測定面に 0.11 umol/m2/s)。棚板の高さで群落を 2 枚に割れば段として
+	正しく扱える (面が棚板に乗る : 検証 (ad))。光子追跡 (montecarlo) は
+	群落を 3 次元で追うのでこの制限は無い。
+	*/
+	{
+		const double tol = 1e-9 * (p->Lx + p->Ly + p->Lz);
+		int io;
+		for (j = 0; j < p->nslab; j++) {
+			const cslab_t *c = &p->slab[j];
+			const double slo[3] = {c->x0, c->y0, c->zbot}, shi[3] = {c->x1, c->y1, c->ztop};
+			for (io = 0; io < p->nocc; io++) {
+				const occluder_t *o = &p->occ[io];
+				const double lo[3] = {o->x0, o->y0, o->z0}, hi[3] = {o->x1, o->y1, o->z1};
+				int ax, in = 1;
+				for (ax = 0; ax < 3; ax++) {
+					if (hi[ax] - lo[ax] <= 1e-12) {
+						/* 厚さ 0 の向き : 板の平面が群落の内側を通るか */
+						if (!((lo[ax] > slo[ax] + tol) && (lo[ax] < shi[ax] - tol))) in = 0;
+					}
+					else {
+						const double w = ((hi[ax] < shi[ax]) ? hi[ax] : shi[ax]) - ((lo[ax] > slo[ax]) ? lo[ax] : slo[ax]);
+						if (w <= tol) in = 0;
+					}
+				}
+				if (in) {
+					if (!quiet) fprintf(stderr, "*** leafscatter : occluder \"%s\" passes through the canopy z = %g..%g\n",
+						o->name, c->zbot, c->ztop);
+					if (!quiet) fprintf(stderr, "    (split the canopy at the occluder into separate canopy lines, "
+						"or use montecarlo)\n");
+					return 1;
+				}
+			}
+			for (io = 0; io < p->npanel; io++) {
+				double ilo[3], ihi[3];
+				int ax;
+				for (ax = 0; ax < 3; ax++) {
+					ilo[ax] = slo[ax] + tol;
+					ihi[ax] = shi[ax] - tol;
+				}
+				if (panel_box_area(&p->panel[io], ilo, ihi) > tol * tol) {
+					if (!quiet) fprintf(stderr, "*** leafscatter : panel \"%s\" passes through the canopy z = %g..%g\n",
+						p->panel[io].name, c->zbot, c->ztop);
+					if (!quiet) fprintf(stderr, "    (split the canopy at the panel, move the panel out, or use montecarlo)\n");
+					return 1;
+				}
+			}
+		}
+	}
+	/*
+	面が何かに乗っているか。同一平面で向かい合う面 (床・棚板の上面など)
+	が面を全部覆えば、面から出る散乱光はそのパッチがそのまま受け、面は
+	ほかのどこからも見えない (canopy_setup / gather_target)。一部だけ
+	覆うなら、覆われていない部分だけを他へ配る経路を持たないので弾く
+	(以前は覆われた部分の光が棚板を素通りして下の段へ漏れていた)。
+	*/
+	for (j = 0; j < p->nslab; j++) {
+		cslab_t *c = &p->slab[j];
+		const double ac = (c->x1 - c->x0) * (c->y1 - c->y0);
+		int side;
+		for (side = 0; side < 2; side++) {
+			const double cov = face_cover(p, c, side);
+			if (cov > ac * (1.0 + 1e-9)) {
+				if (!quiet) fprintf(stderr, "*** leafscatter : surfaces under/over the canopy face z = %g overlap\n",
+					side ? c->ztop : c->zbot);
+				return 1;
+			}
+			if (cov >= ac * (1.0 - 1e-9)) {
+				if (side) c->resttop = 1;
+				else      c->restbot = 1;
+			}
+			else if (cov > ac * 1e-9) {
+				if (!quiet) fprintf(stderr, "*** leafscatter : the canopy %s face z = %g rests only partly on a surface "
+					"(%.4g of %.4g m2)\n", side ? "top" : "bottom", side ? c->ztop : c->zbot, cov, ac);
+				if (!quiet) fprintf(stderr, "    (make the shelf/tray cover the canopy footprint, or leave a gap)\n");
+				return 1;
+			}
+		}
+	}
+	for (j = 0; j < p->nslab; j++) {
+		int bedtier = !p->slab[j].full;
+		for (k = 0; k < p->nslab; k++) {
+			if ((k != j) && (p->slab[k].tier == p->slab[j].tier)) bedtier = 1;
+		}
+		/* 段どうしの高さ範囲は重ならない (並んだベッドは同じ範囲) */
+		for (k = 0; k < p->nslab; k++) {
+			if ((p->slab[k].tier != p->slab[j].tier)
+			 && (p->slab[k].zbot < p->slab[j].ztop - EPS) && (p->slab[j].zbot < p->slab[k].ztop - EPS)) {
+				if (!quiet) fprintf(stderr, "*** leafscatter : canopy beds side by side must share one height range "
+					"(z = %g..%g and %g..%g)\n", p->slab[j].zbot, p->slab[j].ztop,
+					p->slab[k].zbot, p->slab[k].ztop);
+				return 1;
+			}
+		}
+		if (!bedtier) continue;
+		if (zmir) {
+			if (!quiet) fprintf(stderr, "*** leafscatter : canopy beds (or leafdiv) cannot be combined with a specular floor/ceiling\n");
+			return 1;
+		}
+		/* 隣の段との間の棚板 */
+		for (k = 0; k < p->nslab; k++) {
+			double zlo, zhi;
+			int    io, shelf = 0;
+			if ((p->slab[k].tier != p->slab[j].tier + 1) && (p->slab[k].tier != p->slab[j].tier - 1)) continue;
+			zlo = (p->slab[k].tier > p->slab[j].tier) ? p->slab[k].ztop : p->slab[j].ztop;
+			zhi = (p->slab[k].tier > p->slab[j].tier) ? p->slab[j].zbot : p->slab[k].zbot;
+			for (io = 0; io < p->nocc; io++) {
+				const occluder_t *o = &p->occ[io];
+				if ((o->x0 <= EPS) && (o->x1 >= p->Lx - EPS) && (o->y0 <= EPS) && (o->y1 >= p->Ly - EPS)
+				 && (o->z0 >= zlo - EPS) && (o->z1 <= zhi + EPS)) {
+					shelf = 1;
+					break;
+				}
+			}
+			if (!shelf) {
+				if (!quiet) fprintf(stderr, "*** leafscatter with canopy beds (or leafdiv) needs a shelf (occluder) covering the "
+					"whole cross-section between z = %g and %g\n", zlo, zhi);
+				return 1;
+			}
+		}
+	}
+	return 0;
+}
+
+int leafscatter_allowed(ppfd_t *p)
+{
+	int *r = (int *)xmalloc(((size_t)p->nslab * 2 + 1) * sizeof(int));
+	int j, ok;
+
+	for (j = 0; j < p->nslab; j++) {
+		r[2 * j] = p->slab[j].resttop;
+		r[(2 * j) + 1] = p->slab[j].restbot;
+	}
+	ok = !leafscatter_check(p, 1);
+	for (j = 0; j < p->nslab; j++) {
+		p->slab[j].resttop = r[2 * j];
+		p->slab[j].restbot = r[(2 * j) + 1];
+	}
+	free(r);
+	return ok;
+}
+
 /* 1 度しか書けないキー (2 度書くと後の値だけが効く) */
 #define NSINGLE 15
 static const char *single_key[NSINGLE] = {
@@ -1141,6 +1490,7 @@ static const char *single_key[NSINGLE] = {
 int input_data(FILE *fp, ppfd_t *p)
 {
 	int    nline = 0, ierr = 0, lineno = 0, ended = 0;
+	int    wallset[6] = {0, 0, 0, 0, 0, 0};     /* 名前で指定した面 */
 	int    seen[NSINGLE];
 	char   strline[LINELEN], strsave[LINELEN];
 	char  *token[MAXTOKEN];
@@ -1206,6 +1556,9 @@ int input_data(FILE *fp, ppfd_t *p)
 				fprintf(stderr, "*** cannot read actionspectrum file : %s\n", token[3]);
 				ierr = 1;
 			}
+		}
+		else if (!strcmp(token[0], "actionspectrum") && (ntok >= 4)) {
+			input_bad(p, "expected actionspectrum = file <path>", token[2]);
 		}
 	}
 	if (ierr || (p->ninbad > 0)) return 1;
@@ -1315,7 +1668,7 @@ int input_data(FILE *fp, ppfd_t *p)
 		else if (!strcmp(token[0], "material")) {
 			pmat_t m;
 			memset(&m, 0, sizeof(m));
-			strncpy(m.name, token[2], NAMELEN - 1);
+			copy_name(p, m.name, token[2]);
 			if (find_mat(p, m.name) >= 1) {
 				/* 先に書いた方だけが使われるので、2 つ目は黙って無視されていた */
 				input_bad(p, "material defined twice", m.name);
@@ -1333,7 +1686,7 @@ int input_data(FILE *fp, ppfd_t *p)
 			spec_t s;
 			int    rc;
 			memset(&s, 0, sizeof(s));
-			strncpy(s.name, token[2], NAMELEN - 1);
+			copy_name(p, s.name, token[2]);
 			if (find_spec(p, s.name) >= 0) {
 				/* 先に書いた方だけが使われるので、2 つ目は黙って無視されていた */
 				input_bad(p, "spectrum defined twice", s.name);
@@ -1377,6 +1730,24 @@ int input_data(FILE *fp, ppfd_t *p)
 				fprintf(stderr, "*** unknown material : %s\n", token[3]);
 				ierr = 1;
 				continue;
+			}
+			{
+				/* 名前で指定した面を後の行が置き換えたら知らせる (all / side の後の個別指定はふつうの書き方) */
+				const int f1 = faceid(token[2]);
+				const int nf = streq_ci(token[2], "all") ? 6 : (streq_ci(token[2], "side") ? 4 : 0);
+				int nover = 0;
+				for (f = 0; f < 6; f++) {
+					if ((f < nf) || (f == f1)) nover += wallset[f];
+				}
+				if (nover > 0) {
+					char msg[160];
+					sprintf(msg, "line %d : wall = %.20s replaces a wall given by name on an earlier line", lineno, token[2]);
+					input_warn(p, msg);
+				}
+				for (f = 0; f < 6; f++) {
+					if (f < nf) wallset[f] = 0;
+					else if (f == f1) wallset[f] = 1;
+				}
 			}
 			if (streq_ci(token[2], "all")) {
 				for (f = 0; f < 6; f++) {
@@ -1473,7 +1844,7 @@ int input_data(FILE *fp, ppfd_t *p)
 			target_t t;
 			if (ntok < 6) { fprintf(stderr, "*** invalid target data\n"); ierr = 1; continue; }
 			memset(&t, 0, sizeof(t));
-			strncpy(t.name, token[2], NAMELEN - 1);
+			copy_name(p, t.name, token[2]);
 			t.z = numf(p, token[3]);
 			t.nx = numi(p, token[4]);
 			t.ny = numi(p, token[5]);
@@ -1483,6 +1854,13 @@ int input_data(FILE *fp, ppfd_t *p)
 				t.x1 = numf(p, token[7]);
 				t.y0 = numf(p, token[8]);
 				t.y1 = numf(p, token[9]);
+				if ((t.x1 <= t.x0) || (t.y1 <= t.y0)) {
+					/* x1 < x0 は「範囲の指定なし」の印なので、ここで弾かないと全面になる */
+					fprintf(stderr, "*** target \"%s\" : extent x %g..%g, y %g..%g is empty or reversed\n",
+						t.name, t.x0, t.x1, t.y0, t.y1);
+					ierr = 1;
+					continue;
+				}
 			}
 			else {
 				t.x0 = 0.0;
@@ -1505,7 +1883,7 @@ int input_data(FILE *fp, ppfd_t *p)
 			double   an;
 			if (ntok < 14) { fprintf(stderr, "*** invalid sensor data\n"); ierr = 1; continue; }
 			memset(&t, 0, sizeof(t));
-			strncpy(t.name, token[2], NAMELEN - 1);
+			copy_name(p, t.name, token[2]);
 			t.sensor = 1;
 			t.org = v_make(numf(p, token[3]), numf(p, token[4]), numf(p, token[5]));
 			t.eu  = v_sub(v_make(numf(p, token[6]), numf(p, token[7]), numf(p, token[8])), t.org);
@@ -1531,7 +1909,7 @@ int input_data(FILE *fp, ppfd_t *p)
 			int im;
 			if (ntok < 10) { fprintf(stderr, "*** invalid occluder data\n"); ierr = 1; continue; }
 			memset(&o, 0, sizeof(o));
-			strncpy(o.name, token[2], NAMELEN - 1);
+			copy_name(p, o.name, token[2]);
 			o.x0 = numf(p, token[3]);  o.x1 = numf(p, token[4]);
 			o.y0 = numf(p, token[5]);  o.y1 = numf(p, token[6]);
 			o.z0 = numf(p, token[7]);  o.z1 = numf(p, token[8]);
@@ -1583,7 +1961,7 @@ int input_data(FILE *fp, ppfd_t *p)
 			int     im;
 			if (ntok < 13) { fprintf(stderr, "*** invalid panel data\n"); ierr = 1; continue; }
 			memset(&pn, 0, sizeof(pn));
-			strncpy(pn.name, token[2], NAMELEN - 1);
+			copy_name(p, pn.name, token[2]);
 			pn.org = v_make(numf(p, token[3]), numf(p, token[4]), numf(p, token[5]));
 			pn.eu  = v_sub(v_make(numf(p, token[6]), numf(p, token[7]), numf(p, token[8])), pn.org);
 			pn.ev  = v_sub(v_make(numf(p, token[9]), numf(p, token[10]), numf(p, token[11])), pn.org);
@@ -1629,7 +2007,7 @@ int input_data(FILE *fp, ppfd_t *p)
 			int    nseg, im, k, nu = 0, nv = 1, it;
 			if (ntok < 12) { fprintf(stderr, "*** invalid cylinder data\n"); ierr = 1; continue; }
 			memset(&cy, 0, sizeof(cy));
-			strncpy(cy.name, token[2], NAMELEN - 1);
+			copy_name(p, cy.name, token[2]);
 			a0 = v_make(numf(p, token[3]), numf(p, token[4]), numf(p, token[5]));
 			a1 = v_make(numf(p, token[6]), numf(p, token[7]), numf(p, token[8]));
 			r = numf(p, token[9]);
@@ -1681,7 +2059,7 @@ int input_data(FILE *fp, ppfd_t *p)
 				panel_t pn;
 				vec3_t  c;
 				memset(&pn, 0, sizeof(pn));
-				snprintf(pn.name, NAMELEN, "%s.%d", cy.name, k);
+				snprintf(pn.name, NAMELEN, "%.100s.%d", cy.name, k);
 				pn.org = v_add(a0, va);
 				pn.eu  = v_sub(a1, a0);
 				pn.ev  = v_sub(vb, va);
@@ -1754,7 +2132,7 @@ int input_data(FILE *fp, ppfd_t *p)
 			band_t b;
 			if (ntok < 5) { fprintf(stderr, "*** invalid band data\n"); ierr = 1; continue; }
 			memset(&b, 0, sizeof(b));
-			strncpy(b.name, token[2], NAMELEN - 1);
+			copy_name(p, b.name, token[2]);
 			b.lam1 = numf(p, token[3]);
 			b.lam2 = numf(p, token[4]);
 			if (b.lam2 <= b.lam1) input_bad(p, "band with lambda2 <= lambda1", b.name);
@@ -1812,9 +2190,9 @@ int input_data(FILE *fp, ppfd_t *p)
 			/* 上限は変換の数で決める (spec_fit_order が下げたらログに出す) */
 			p->specbounce = numi(p, token[2]);
 			if (p->specbounce < 0) input_bad(p, "negative specbounce", token[2]);
-			if (p->specbounce > 64) {
-				fprintf(stderr, "*** warning : specbounce %d -> 64\n", p->specbounce);
-				p->specbounce = 64;
+			if (p->specbounce > MAXBOUNCE) {
+				fprintf(stderr, "*** warning : specbounce %d -> %d\n", p->specbounce, MAXBOUNCE);
+				p->specbounce = MAXBOUNCE;
 			}
 		}
 		else if (!strcmp(token[0], "targetsub")) {
@@ -2018,6 +2396,15 @@ int input_data(FILE *fp, ppfd_t *p)
 	運ばれずに消える (収支が黙って破れる : 実測 -1.4%)。入力段で弾く。
 	*/
 	for (i = 0; i < p->nocc; i++) {
+		/* はみ出した面のパッチも相互反射に加わり、光を作る (収支 +15%) */
+		const occluder_t *o = &p->occ[i];
+		const double tol = 1e-9 * (p->Lx + p->Ly + p->Lz);
+		if ((o->x0 < -tol) || (o->x1 > p->Lx + tol) || (o->y0 < -tol) || (o->y1 > p->Ly + tol)
+		 || (o->z0 < -tol) || (o->z1 > p->Lz + tol)) {
+			fprintf(stderr, "*** occluder \"%s\" is outside the chamber : x %g..%g, y %g..%g, z %g..%g\n",
+				o->name, o->x0, o->x1, o->y0, o->y1, o->z0, o->z1);
+			return 1;
+		}
 		if ((p->mat[p->occ[i].imat].rhos > 0.0) && (p->mc_n <= 0)) {
 			fprintf(stderr, "*** occluder \"%s\" : specular material \"%s\" is not supported\n",
 				p->occ[i].name, p->mat[p->occ[i].imat].name);
@@ -2031,6 +2418,30 @@ int input_data(FILE *fp, ppfd_t *p)
 				p->panel[i].name, p->mat[p->panel[i].imat].name);
 			fprintf(stderr, "    (specular reflection is modelled on chamber walls only)\n");
 			return 1;
+		}
+	}
+
+	if ((p->nslab == 0) && p->canopy.scatter) {
+		/* 層の作業領域は群落の層の数で取るので、群落が無いまま散乱を解くとはみ出して書く */
+		input_warn(p, "leafscatter = on has no effect without a canopy");
+		p->canopy.scatter = 0;
+	}
+	if (p->canopy.scatter && (p->mc_n <= 0)) {
+		/*
+		層の中の湧き出しは一様とみなすので、1 層の光学深さが大きいと光が層の下側まで
+		届いたことになる (LAI 12・G 0.9 を 8 層で解くと群落の下が 2.2 倍)。
+		*/
+		double tmax = 0.0;
+		for (i = 0; i < p->nslab; i++) {
+			const double t = p->slab[i].k0 * p->slab[i].lai;
+			if (t > tmax) tmax = t;
+		}
+		if (tmax > 0.4 * p->canopy.nlayer) {
+			const int need = (int)ceil(tmax / 0.2);
+			char msg[200];
+			sprintf(msg, "leaflayers = %d is too coarse for G x LAI = %.3g (light below and inside the canopy may be "
+				"too high by 5 %% or more); use leaflayers = %d", p->canopy.nlayer, tmax, (need < 256) ? need : 256);
+			input_warn(p, msg);
 		}
 	}
 
@@ -2153,10 +2564,10 @@ int input_data(FILE *fp, ppfd_t *p)
 		波長ごとの重みが段ごとに変わり、パッチ対の経路長を 1 個のスカラに
 		まとめられなくなる。leafscatter = on ではビームを素の遮断 k = G a
 		(波長によらない) で運び、ω は段ごとのカラムにしか現れないので、
-		段ごとに違う葉材料 (段ごとに違う作物) を置ける。
+		段ごとに違う葉材料 (段ごとに違う作物) を置ける。光子追跡も段ごとの葉で追う。
 		*/
 		for (j = 1; j < p->nslab; j++) {
-			if ((p->slab[j].imat != p->slab[0].imat) && !p->canopy.scatter) {
+			if ((p->slab[j].imat != p->slab[0].imat) && !p->canopy.scatter && (p->mc_n <= 0)) {
 				fprintf(stderr, "*** canopy slabs with different leaf materials (\"%s\" != \"%s\") "
 					"need leafscatter = on\n", p->mat[p->slab[j].imat].name, p->mat[p->slab[0].imat].name);
 				fprintf(stderr, "    (without scattering the extinction G a sqrt(1-omega) depends on the "
@@ -2191,8 +2602,11 @@ int input_data(FILE *fp, ppfd_t *p)
 				c->y0 = 0.0;
 				c->y1 = p->Ly;
 			}
-			/* 範囲を限った群落は鏡像の複製へ写すので、チャンバの中に収める */
-			if (!c->full && ((c->zbot < -EPS) || (c->ztop > p->Lz + EPS))) {
+			/*
+			範囲を限った群落は鏡像の複製へ写すので、チャンバの中に収める。断面全体でも、
+			はみ出した分の葉は光に当たらず、LAI の一部だけが効く (群落の下が 1.7 倍)。
+			*/
+			if ((c->zbot < -EPS) || (c->ztop > p->Lz + EPS)) {
 				fprintf(stderr, "*** canopy outside chamber : z = %g..%g\n", c->zbot, c->ztop);
 				return 1;
 			}
@@ -2281,145 +2695,7 @@ int input_data(FILE *fp, ppfd_t *p)
 				}
 			}
 		}
-		if (p->canopy.scatter) {
-			/*
-			散乱モデルではスラブごとに 1 本のカラム (水平範囲 = 床面積) を解く。
-			段ごとに断面全体のスラブなら、隣り合う段と向かい合う面どうしで
-			拡散光をやりとりする (canopy_setup の cxup / cxdn)。栽培ベッドの段
-			(範囲を限ったスラブ、または同じ高さに並ぶ複数のスラブ) は :
-			  - 上下の面と、通路に面した側面から散乱光が出る (canopy.c の
-			    spread_faces)
-			  - 隣の段との間に断面いっぱいの棚板を要求する (ベッドの面から出た
-			    光が通路を抜けて別の段のベッドを通る経路を運べないため)
-			  - 床・天井の鏡面とは併用させない (面の鏡像が別のベッドの面へ戻る
-			    経路を持たない)。床・天井・トレイに乗るのは可 (上の resttop / restbot)
-			*/
-			const int zmir = (p->mat[p->wallmat[4]].rhos > 0.0) || (p->mat[p->wallmat[5]].rhos > 0.0);
-			/*
-			群落の中を通る遮蔽物・斜めの板は弾く。散乱場はスラブごとに 1 本の鉛直
-			カラムで、カラムの中に遮るものを持たないので、群落を横切る棚板があると
-			散乱光がカラムの中を通って棚板の向こうへ出る (光源が棚板の下だけでも
-			上の測定面に 0.11 umol/m2/s)。棚板の高さで群落を 2 枚に割れば段として
-			正しく扱える (面が棚板に乗る : 検証 (ad))。光子追跡 (montecarlo) は
-			群落を 3 次元で追うのでこの制限は無い。
-			*/
-			if (p->mc_n <= 0) {
-				const double tol = 1e-9 * (p->Lx + p->Ly + p->Lz);
-				int io;
-				for (j = 0; j < p->nslab; j++) {
-					const cslab_t *c = &p->slab[j];
-					const double slo[3] = {c->x0, c->y0, c->zbot}, shi[3] = {c->x1, c->y1, c->ztop};
-					for (io = 0; io < p->nocc; io++) {
-						const occluder_t *o = &p->occ[io];
-						const double lo[3] = {o->x0, o->y0, o->z0}, hi[3] = {o->x1, o->y1, o->z1};
-						int ax, in = 1;
-						for (ax = 0; ax < 3; ax++) {
-							if (hi[ax] - lo[ax] <= 1e-12) {
-								/* 厚さ 0 の向き : 板の平面が群落の内側を通るか */
-								if (!((lo[ax] > slo[ax] + tol) && (lo[ax] < shi[ax] - tol))) in = 0;
-							}
-							else {
-								const double w = ((hi[ax] < shi[ax]) ? hi[ax] : shi[ax]) - ((lo[ax] > slo[ax]) ? lo[ax] : slo[ax]);
-								if (w <= tol) in = 0;
-							}
-						}
-						if (in) {
-							fprintf(stderr, "*** leafscatter : occluder \"%s\" passes through the canopy z = %g..%g\n",
-								o->name, c->zbot, c->ztop);
-							fprintf(stderr, "    (split the canopy at the occluder into separate canopy lines, "
-								"or use montecarlo)\n");
-							return 1;
-						}
-					}
-					for (io = 0; io < p->npanel; io++) {
-						double ilo[3], ihi[3];
-						int ax;
-						for (ax = 0; ax < 3; ax++) {
-							ilo[ax] = slo[ax] + tol;
-							ihi[ax] = shi[ax] - tol;
-						}
-						if (panel_box_area(&p->panel[io], ilo, ihi) > tol * tol) {
-							fprintf(stderr, "*** leafscatter : panel \"%s\" passes through the canopy z = %g..%g\n",
-								p->panel[io].name, c->zbot, c->ztop);
-							fprintf(stderr, "    (split the canopy at the panel, move the panel out, or use montecarlo)\n");
-							return 1;
-						}
-					}
-				}
-			}
-			/*
-			面が何かに乗っているか。同一平面で向かい合う面 (床・棚板の上面など)
-			が面を全部覆えば、面から出る散乱光はそのパッチがそのまま受け、面は
-			ほかのどこからも見えない (canopy_setup / gather_target)。一部だけ
-			覆うなら、覆われていない部分だけを他へ配る経路を持たないので弾く
-			(以前は覆われた部分の光が棚板を素通りして下の段へ漏れていた)。
-			*/
-			for (j = 0; j < p->nslab; j++) {
-				cslab_t *c = &p->slab[j];
-				const double ac = (c->x1 - c->x0) * (c->y1 - c->y0);
-				int side;
-				for (side = 0; side < 2; side++) {
-					const double cov = face_cover(p, c, side);
-					if (cov > ac * (1.0 + 1e-9)) {
-						fprintf(stderr, "*** leafscatter : surfaces under/over the canopy face z = %g overlap\n",
-							side ? c->ztop : c->zbot);
-						return 1;
-					}
-					if (cov >= ac * (1.0 - 1e-9)) {
-						if (side) c->resttop = 1;
-						else      c->restbot = 1;
-					}
-					else if (cov > ac * 1e-9) {
-						fprintf(stderr, "*** leafscatter : the canopy %s face z = %g rests only partly on a surface "
-							"(%.4g of %.4g m2)\n", side ? "top" : "bottom", side ? c->ztop : c->zbot, cov, ac);
-						fprintf(stderr, "    (make the shelf/tray cover the canopy footprint, or leave a gap)\n");
-						return 1;
-					}
-				}
-			}
-			for (j = 0; j < p->nslab; j++) {
-				int bedtier = !p->slab[j].full;
-				for (k = 0; k < p->nslab; k++) {
-					if ((k != j) && (p->slab[k].tier == p->slab[j].tier)) bedtier = 1;
-				}
-				/* 段どうしの高さ範囲は重ならない (並んだベッドは同じ範囲) */
-				for (k = 0; k < p->nslab; k++) {
-					if ((p->slab[k].tier != p->slab[j].tier)
-					 && (p->slab[k].zbot < p->slab[j].ztop - EPS) && (p->slab[j].zbot < p->slab[k].ztop - EPS)) {
-						fprintf(stderr, "*** leafscatter : canopy beds side by side must share one height range "
-							"(z = %g..%g and %g..%g)\n", p->slab[j].zbot, p->slab[j].ztop,
-							p->slab[k].zbot, p->slab[k].ztop);
-						return 1;
-					}
-				}
-				if (!bedtier) continue;
-				if (zmir) {
-					fprintf(stderr, "*** leafscatter : canopy beds (or leafdiv) cannot be combined with a specular floor/ceiling\n");
-					return 1;
-				}
-				/* 隣の段との間の棚板 */
-				for (k = 0; k < p->nslab; k++) {
-					double zlo, zhi;
-					int    io, shelf = 0;
-					if ((p->slab[k].tier != p->slab[j].tier + 1) && (p->slab[k].tier != p->slab[j].tier - 1)) continue;
-					zlo = (p->slab[k].tier > p->slab[j].tier) ? p->slab[k].ztop : p->slab[j].ztop;
-					zhi = (p->slab[k].tier > p->slab[j].tier) ? p->slab[j].zbot : p->slab[k].zbot;
-					for (io = 0; io < p->nocc; io++) {
-						const occluder_t *o = &p->occ[io];
-						if ((o->x0 <= EPS) && (o->x1 >= p->Lx - EPS) && (o->y0 <= EPS) && (o->y1 >= p->Ly - EPS)
-						 && (o->z0 >= zlo - EPS) && (o->z1 <= zhi + EPS)) {
-							shelf = 1;
-							break;
-						}
-					}
-					if (!shelf) {
-						fprintf(stderr, "*** leafscatter with canopy beds (or leafdiv) needs a shelf (occluder) covering the "
-							"whole cross-section between z = %g and %g\n", zlo, zhi);
-						return 1;
-					}
-				}
-			}
-		}
+		if (p->canopy.scatter && (p->mc_n <= 0) && leafscatter_check(p, 0)) return 1;
 	}
 
 	/*

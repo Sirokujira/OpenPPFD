@@ -296,12 +296,16 @@ static void face_contacts(const ppfd_t *p, int owner, vec3_t org, vec3_t ue, vec
 候補に、群落の上面・下面と、その間を光学厚さ CANOPY_CUTTAU 以下に割る線を足す。
 群落の中では光が深さとともに指数的に減るので、上面をまたぐパッチは上の明るい
 部分の光を群落の中まで配ってしまう (白い壁・LAI 4.7 の既定の 6 x 6 分割で、
-群落の下が +10%、群落の上へ返る光が -14%)。c は [0, 1] の候補、戻り値は個数。
+群落の下が +10%、群落の上へ返る光が -14%)。すぐ外側も、暗い群落のとなりで明るさが
+急に変わるので、面からパッチ (分割数 nd) の高さの 1/4 の所に 1 本足す。fine = 0 は、
+パッチの数が上限を超えるときの粗い分け方 (光学厚さ 1 ごと、外側の線なし)。
+c は [0, 1] の候補、戻り値は個数。
 */
-static int canopy_cuts(const ppfd_t *p, vec3_t org, vec3_t e, vec3_t o, double *c, int nc)
+static int canopy_cuts(const ppfd_t *p, vec3_t org, vec3_t e, vec3_t o, int nd, int fine, double *c, int nc)
 {
 	const double tol = 1e-9 * (p->Lx + p->Ly + p->Lz);
 	const int ax = (fabs(o.x) > fabs(o.y)) ? 0 : 1;       /* 面内の水平な軸 */
+	const double dtau = fine ? CANOPY_CUTTAU : 1.0;
 	int js, i, k;
 
 	if (!p->canopy.on || (fabs(e.z) <= tol) || (fabs(e.x) + fabs(e.y) > tol) || (fabs(o.z) > tol)) return nc;
@@ -315,12 +319,27 @@ static int canopy_cuts(const ppfd_t *p, vec3_t org, vec3_t e, vec3_t o, double *
 		int n;
 		if ((fabs(w - s0) > tol) && (fabs(w - s1) > tol)) continue;
 		if ((((b0 > b1) ? b0 : b1) <= t0 + tol) || (((b0 < b1) ? b0 : b1) >= t1 - tol)) continue;
-		n = (tau >= CANOPY_CUTTAU * CANOPY_CUTMAX) ? CANOPY_CUTMAX : (int)ceil((tau / CANOPY_CUTTAU) - 1e-9);
+		n = (tau >= dtau * CANOPY_CUTMAX) ? CANOPY_CUTMAX : (int)ceil((tau / dtau) - 1e-9);
 		if (n < 1) n = 1;
-		for (k = 0; k <= n; k++) {
-			const double z = (k == n) ? sl->ztop : (sl->zbot + (((sl->ztop - sl->zbot) * k) / n));
+		for (k = 0; k <= n + (fine ? 2 : 0); k++) {
+			/* k = n + 1, n + 2 は上面のすぐ上と下面のすぐ下 */
+			const double z = (k == n) ? sl->ztop : ((k == n + 1) ? (sl->ztop + (0.25 * fabs(e.z) / nd))
+			               : ((k == n + 2) ? (sl->zbot - (0.25 * fabs(e.z) / nd))
+			               : (sl->zbot + (((sl->ztop - sl->zbot) * k) / n))));
 			const double u = (z - org.z) / e.z;
 			int on = 0;
+			if (k > n) {
+				/* 面が棚や床に乗っているか、線との間に棚があれば、別の段の格子を変えない */
+				if ((k == n + 1) ? sl->resttop : sl->restbot) on = 1;
+				for (i = 0; i < p->nocc; i++) {
+					const double zf = (k == n + 1) ? sl->ztop : sl->zbot;
+					if ((p->occ[i].z1 >= fmin(z, zf) - tol) && (p->occ[i].z0 <= fmax(z, zf) + tol)) on = 1;
+				}
+				/* 接して重なる群落の中には足さない (割った群落 = 1 枚) */
+				for (i = 0; i < p->nslab; i++) {
+					if ((z >= p->slab[i].zbot - tol) && (z <= p->slab[i].ztop + tol)) on = 1;
+				}
+			}
 			if ((u <= 1e-9) || (u >= 1.0 - 1e-9)) continue;
 			for (i = 0; i < nc; i++) {
 				if (fabs(c[i] - u) <= 1e-9) on = 1;
@@ -404,14 +423,107 @@ static int snap_cuts(double *cut, int n, const double *c, int nc, double tol, in
 	return m - 1;
 }
 
+/*
+板 pn の面と四角形 c[4] (ほかの板・遮蔽物の面) の交わりを、板の辺の座標 (u, v) で
+求めて分割点に足す。交わりをまたぐパッチは、明るい側で受けた光を暗い側からも出す
+(閉じた段の間に光が漏れる : 棚板と交わる仕切り板で下の段が -6%)。辺に平行でない
+交わりはそろえられないので数える (*ndiag)。
+*/
+static void panel_quad_cut(const panel_t *pn, const vec3_t *c, double tol, double *cu, int *ncu, double *cv, int *ncv, int *ndiag)
+{
+	const vec3_t N = v_cross(pn->eu, pn->ev);
+	const double nn = v_dot(N, N);
+	const double tu = tol / v_norm(pn->eu), tv = tol / v_norm(pn->ev);
+	double sd[4], u[8], v[8], t0 = 0.0, t1 = 1.0;
+	int    k, nx = 0, ia = 0, ib = 0;
+
+	for (k = 0; k < 4; k++) sd[k] = v_dot(v_sub(c[k], pn->org), pn->n);
+	for (k = 0; k < 4; k++) {
+		const int k2 = (k + 1) % 4;
+		vec3_t x, w;
+		if (fabs(sd[k]) <= tol) x = c[k];
+		else if ((fabs(sd[k2]) > tol) && ((sd[k] > 0.0) != (sd[k2] > 0.0))) {
+			x = v_add(c[k], v_scale(v_sub(c[k2], c[k]), sd[k] / (sd[k] - sd[k2])));
+		}
+		else continue;
+		w = v_sub(x, pn->org);
+		u[nx] = v_dot(v_cross(w, pn->ev), N) / nn;
+		v[nx] = v_dot(v_cross(pn->eu, w), N) / nn;
+		nx++;
+	}
+	if ((nx < 2) || (nx > 2)) return;             /* 触れるだけ、または同一平面 */
+	ib = 1;
+	{
+		/* 線分を板の範囲 [0,1] x [0,1] で切る (中を通らなければ関係ない) */
+		const double du = u[ib] - u[ia], dv = v[ib] - v[ia];
+		const double pp[4] = {-du, du, -dv, dv}, qq[4] = {u[ia], 1.0 - u[ia], v[ia], 1.0 - v[ia]};
+		const int constu = fabs(du) <= tu, constv = fabs(dv) <= tv;
+		if (constu && constv) return;
+		if (constu && ((u[ia] <= tu) || (u[ia] >= 1.0 - tu))) return;     /* 板の縁に沿う */
+		if (constv && ((v[ia] <= tv) || (v[ia] >= 1.0 - tv))) return;
+		for (k = 0; k < 4; k++) {
+			if (fabs(pp[k]) <= ((k < 2) ? tu : tv)) {
+				if (qq[k] < 0.0) return;
+			}
+			else if (pp[k] < 0.0) { if (qq[k] / pp[k] > t0) t0 = qq[k] / pp[k]; }
+			else                  { if (qq[k] / pp[k] < t1) t1 = qq[k] / pp[k]; }
+		}
+		if ((t1 - t0) * v_norm(v_add(v_scale(pn->eu, du), v_scale(pn->ev, dv))) <= tol) return;
+		if (!constu && !constv) {
+			(*ndiag)++;
+			return;
+		}
+		for (k = 0; k < 2; k++) {
+			const double t = (k == 0) ? t0 : t1;
+			const double uu = u[ia] + (t * du), vv = v[ia] + (t * dv);
+			if ((uu > tu) && (uu < 1.0 - tu)) cu[(*ncu)++] = uu;
+			if ((vv > tv) && (vv < 1.0 - tv)) cv[(*ncv)++] = vv;
+		}
+	}
+}
+
+static void panel_contacts(const ppfd_t *p, int ip, double *cu, int *ncu, double *cv, int *ncv, int *ndiag)
+{
+	const double tol = 1e-9 * (p->Lx + p->Ly + p->Lz);
+	const panel_t *pn = &p->panel[ip];
+	vec3_t c[4];
+	int    io, f;
+
+	for (io = 0; io < p->npanel; io++) {
+		const panel_t *q = &p->panel[io];
+		if (io == ip) continue;
+		c[0] = q->org;
+		c[1] = v_add(q->org, q->eu);
+		c[2] = v_add(c[1], q->ev);
+		c[3] = v_add(q->org, q->ev);
+		panel_quad_cut(pn, c, tol, cu, ncu, cv, ncv, ndiag);
+	}
+	for (io = 0; io < p->nocc; io++) {
+		for (f = 0; f < 6; f++) {
+			vec3_t fo, fu, fv, fn;
+			if (!occ_face_used(&p->occ[io], f)) continue;
+			occ_face(&p->occ[io], f, &fo, &fu, &fv, &fn);
+			c[0] = fo;
+			c[1] = v_add(fo, fu);
+			c[2] = v_add(c[1], fv);
+			c[3] = v_add(fo, fv);
+			panel_quad_cut(pn, c, tol, cu, ncu, cv, ncv, ndiag);
+		}
+	}
+}
+
 void setup_patch(ppfd_t *p)
 {
 	/* 面 : 原点 org と 2 辺 ue, ve。ue × ve が内向き法線を向くよう並べる */
 	vec3_t org[6], ue[6], ve[6], nrm[6];
-	int    f, k, io, n, g, nface, cap, near;
-	const int ncl = (4 * (p->nocc + p->npanel)) + 1 + (p->canopy.on ? (p->nslab * (CANOPY_CUTMAX + 1)) : 0);
+	int    f, k, io, g, nface, cap, near;
+	double n;                               /* パッチの数 (int で掛けると桁あふれする) */
+	const int ncl = (4 * (p->nocc + p->npanel)) + 1 + (p->canopy.on ? (p->nslab * (CANOPY_CUTMAX + 3)) : 0);
 	double *cuts, *cl;
 	int    *nfu, *nfv;
+	double *pcut, *pcl;         /* 斜めの板の分割点 */
+	int    *npu, *npv, pcap = 1;
+	const int npcl = (2 * (p->npanel + (6 * p->nocc))) + 1;
 
 	occ_bounds(p);
 	org[0] = v_make(0,     0,     0);      ue[0] = v_make(0, p->Ly, 0); ve[0] = v_make(0, 0, p->Lz); nrm[0] = v_make( 1, 0, 0);
@@ -437,6 +549,26 @@ void setup_patch(ppfd_t *p)
 	面ごとの分割点 (壁 6 面 + 遮蔽物 6 面ずつ)。接触線にそろえる (snap_cuts)。
 	面 g の分割点は cuts[g] の先頭 (nfu[g] + 1 個) と cuts[g] + cap の先頭。
 	*/
+	{
+		/* 大きすぎる分割は、数を掛けて桁あふれする前に弾く */
+		int dmax = 1;
+		for (f = 0; f < 6; f++) {
+			if (p->wdivu[f] > dmax) dmax = p->wdivu[f];
+			if (p->wdivv[f] > dmax) dmax = p->wdivv[f];
+		}
+		for (io = 0; io < p->nocc; io++) {
+			if (p->occ[io].ndivu > dmax) dmax = p->occ[io].ndivu;
+			if (p->occ[io].ndivv > dmax) dmax = p->occ[io].ndivv;
+		}
+		for (io = 0; io < p->npanel; io++) {
+			if (p->panel[io].ndivu > dmax) dmax = p->panel[io].ndivu;
+			if (p->panel[io].ndivv > dmax) dmax = p->panel[io].ndivv;
+		}
+		if (dmax > MAXPATCH) {
+			fprintf(stderr, "*** too many patches : %d divisions on one side (limit : %d patches in total)\n", dmax, MAXPATCH);
+			exit(1);
+		}
+	}
 	nface = 6 + (6 * p->nocc);
 	cap = ncl;
 	for (f = 0; f < 6; f++) {
@@ -452,7 +584,19 @@ void setup_patch(ppfd_t *p)
 	nfu = (int *)xcalloc((size_t)nface, sizeof(int));
 	nfv = (int *)xcalloc((size_t)nface, sizeof(int));
 	cl  = (double *)xmalloc((size_t)(2 * ncl) * sizeof(double));
-	/* 狭いすき間の線は、足してパッチの数が上限を超えるなら使わない (接触線だけにする) */
+	for (io = 0; io < p->npanel; io++) {
+		panel_t *pn = &p->panel[io];
+		if (pn->ndivu < 1) pn->ndivu = p->ndivu;
+		if (pn->ndivv < 1) pn->ndivv = p->ndivv;
+		if (pn->ndivu + 1 > pcap) pcap = pn->ndivu + 1;
+		if (pn->ndivv + 1 > pcap) pcap = pn->ndivv + 1;
+	}
+	pcap += npcl;
+	pcut = (double *)xmalloc((((size_t)p->npanel * 2 * (size_t)pcap) + 1) * sizeof(double));
+	pcl = (double *)xmalloc((size_t)(2 * npcl) * sizeof(double));
+	npu = (int *)xcalloc((size_t)p->npanel + 1, sizeof(int));
+	npv = (int *)xcalloc((size_t)p->npanel + 1, sizeof(int));
+	/* 狭いすき間の線と群落のまわりの細かい線は、足してパッチの数が上限を超えるなら使わない */
 	p->nsnap_skip = 0;
 	for (near = 1; near >= 0; near--) {
 		n = 0;
@@ -481,30 +625,35 @@ void setup_patch(ppfd_t *p)
 			}
 			face_contacts(p, owner, fo, fu, fv, clu, &ncu, clv, &ncv, &p->nsnap_diag);
 			if (near) face_near(p, owner, fo, fu, fv, clu, &ncu, clv, &ncv, du, dv);
-			ncu = canopy_cuts(p, fo, fu, fv, clu, ncu);
-			ncv = canopy_cuts(p, fo, fv, fu, clv, ncv);
+			ncu = canopy_cuts(p, fo, fu, fv, du, near, clu, ncu);
+			ncv = canopy_cuts(p, fo, fv, fu, dv, near, clv, ncv);
 			nfu[g] = snap_cuts(cu, du, clu, ncu, tol, &p->nsnap_moved, &p->nsnap_ins);
 			nfv[g] = snap_cuts(cv, dv, clv, ncv, tol, &p->nsnap_moved, &p->nsnap_ins);
-			n += nfu[g] * nfv[g];
+			n += (double)nfu[g] * nfv[g];
 		}
 
 		for (io = 0; io < p->npanel; io++) {
-			panel_t *pn = &p->panel[io];
-			if (pn->ndivu < 1) pn->ndivu = p->ndivu;
-			if (pn->ndivv < 1) pn->ndivv = p->ndivv;
-			n += 2 * pn->ndivu * pn->ndivv;        /* 表と裏 */
+			const panel_t *pn = &p->panel[io];
+			double *pu = &pcut[(size_t)io * 2 * pcap];
+			int     ncu = 0, ncv = 0;
+			panel_contacts(p, io, pcl, &ncu, pcl + npcl, &ncv, &p->nsnap_diag);
+			npu[io] = snap_cuts(pu, pn->ndivu, pcl, ncu, 1e-9, &p->nsnap_moved, &p->nsnap_ins);
+			npv[io] = snap_cuts(pu + pcap, pn->ndivv, pcl + npcl, ncv, 1e-9, &p->nsnap_moved, &p->nsnap_ins);
+			n += 2.0 * npu[io] * npv[io];            /* 表と裏 */
 		}
-		if ((n <= MAXPATCH) || (near == 0)) break;
-		p->nsnap_skip = 1;
+		if (near == 0) break;
+		if (n > MAXPATCH) p->nsnap_skip = 1;
+		else if (!spec_canopy_fits(p, n, p->specbounce)) p->nsnap_skip = 2;   /* 鏡面 + 群落の形態係数が多すぎる */
+		else break;
 	}
 	free(cl);
 
-	p->npatch = n;
-	if (p->npatch > MAXPATCH) {
-		fprintf(stderr, "*** too many patches : %d > %d (reduce patchdiv / occluder div)\n",
-			p->npatch, MAXPATCH);
+	if (n > MAXPATCH) {
+		fprintf(stderr, "*** too many patches : %.0f > %d (reduce patchdiv / occluder div)\n",
+			n, MAXPATCH);
 		exit(1);
 	}
+	p->npatch = (int)n;
 	p->patch = (patch_t *)xcalloc((size_t)p->npatch, sizeof(patch_t));
 
 	k = 0;
@@ -529,22 +678,20 @@ void setup_patch(ppfd_t *p)
 	for (io = 0; io < p->npanel; io++) {
 		const panel_t *pn = &p->panel[io];
 		const int base = 6 + (6 * p->nocc) + (2 * io);
-		double *pu = (double *)xmalloc((size_t)(pn->ndivu + 1) * sizeof(double));
-		double *pv = (double *)xmalloc((size_t)(pn->ndivv + 1) * sizeof(double));
-		int     j;
-		for (j = 0; j <= pn->ndivu; j++) pu[j] = (double)j / pn->ndivu;
-		for (j = 0; j <= pn->ndivv; j++) pv[j] = (double)j / pn->ndivv;
+		const double *pu = &pcut[(size_t)io * 2 * pcap], *pv = pu + pcap;
 		/* 表 : eu x ev = n。裏は 2 辺を入れ替えて ev x eu = -n (格子は表と同じ) */
 		k = add_face(p->patch, k, pn->org, pn->eu, pn->ev, pn->n,
-			pn->ndivu, pn->ndivv, pu, pv, pn->imat, base);
+			npu[io], npv[io], pu, pv, pn->imat, base);
 		k = add_face(p->patch, k, pn->org, pn->ev, pn->eu, v_scale(pn->n, -1.0),
-			pn->ndivv, pn->ndivu, pv, pu, pn->imat, base + 1);
-		free(pu);
-		free(pv);
+			npv[io], npu[io], pv, pu, pn->imat, base + 1);
 	}
 	free(cuts);
 	free(nfu);
 	free(nfv);
+	free(pcut);
+	free(pcl);
+	free(npu);
+	free(npv);
 
 	/*
 	覆われたパッチ : 同一平面で向かい合う面 (壁・遮蔽物の面) の矩形の中に

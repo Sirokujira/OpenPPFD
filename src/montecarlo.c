@@ -16,7 +16,9 @@ montecarlo.c
 全光子を同じ重み w = Φ_total / N にする (光源は放射束の比で、波長ビンは
 スペクトルの重みで確率的に選ぶ)。すると集計は「光子の数」(整数) になり、
 足す順序によらず厳密に同じ値になるので、スレッド数によらず出力がビット
-一致する。光子 i の乱数は (seed, i) から作る (splitmix64)。
+一致する。光子 i の乱数は (seed, i) をかき混ぜた値から作る (splitmix64。
+混ぜずに i の一次式から始めると、seed = 0 で隣の光子が 1 つずれた同じ乱数列を使い、白い
+キャビティで PPFD が -8% になる)。
 
 ■ 集計
   - 測定面 : 光子の自由行程が受光面を表側から横切ったら、そのセルに 1 個
@@ -31,7 +33,8 @@ montecarlo.c
   - 群落は常に散乱を含む (leafscatter の有無によらない)。散乱なしの
     決定論の √(1-ω) は、この過程の近似。
   - 鏡面は実際に反射させる (鏡像も specbounce の打ち切りも無い)。
-  - 統計誤差 : セルの相対誤差 ~ 1/√(個数)。ログに測定面ごとの個数を出す。
+  - 統計誤差 : セルの相対誤差 ~ 1/√(400-700 nm の個数)。測定面の平均と R:FR の誤差は、
+    光子を MC_NB 組に分けた値のばらつきから求めてログに出す。
 */
 
 #include "ppfd.h"
@@ -42,7 +45,12 @@ montecarlo.c
 
 #define MC_MAXEV 100000             /* 1 光子あたりの相互作用の上限 (超えたら打ち切りに数える) */
 
+#define MC_NSEG 8                   /* 群落 1 枚あたりの区間の上限 (光子の飛行は折り返さないので 1 で足りる) */
+#define MC_NB 16                    /* 統計誤差を見積もる光子の組の数 */
+
 typedef unsigned long long u64;
+
+typedef struct {double t0, t1; int j;} mcseg_t;     /* 光線が群落 j の中にある区間 */
 
 static u64 sm64(u64 *s)
 {
@@ -87,18 +95,105 @@ static vec3_t sphere(u64 *s)
 	return around(v_make(0.0, 0.0, 1.0), (2.0 * urand(s)) - 1.0, s);
 }
 
-/* 光源 e の配光にしたがう放射の向き。dmax = 実測配光の最大値 (棄却法) */
-static vec3_t emit_dir(const ppfd_t *p, const emitter_t *e, double dmax, u64 *s)
+/*
+実測配光の表の区画 (ig, ic) の、立体角と光度の上限 (双線形なので 4 隅の最大)。
+区画を「上限 × 立体角」の比で選び、区画の中で受理・棄却する。全球から選ぶと、
+細い配光では受理される割合が立体角の比まで落ちて終わらない (半値角 1 度で 1000 倍)。
+型 C は (γ, C)、型 A は (V, H)、型 B は (V, H) の表。
+*/
+static int cell_nc(const photdist_t *d)
+{
+	return (d->nc <= 1) ? 1 : (d->nc - 1);
+}
+
+static double cell_max(const photdist_t *d, int ig, int ic)
+{
+	const double *a = &d->I[(size_t)ic * d->ng];
+	double m = fmax(a[ig], a[ig + 1]);
+	if (d->nc > 1) m = fmax(m, fmax(a[d->ng + ig], a[d->ng + ig + 1]));
+	return m;
+}
+
+static void cell_range(const photdist_t *d, int ig, int ic, double *g0, double *g1, double *c0, double *c1)
+{
+	const double deg = PI / 180.0;
+	const int hv = (d->ptype == 2) || (d->ptype == 3);
+	*g0 = d->gam[ig] * deg;
+	*g1 = d->gam[ig + 1] * deg;
+	*c0 = (d->nc > 1) ? (d->cpl[ic] * deg) : (hv ? (-0.5 * PI) : 0.0);
+	*c1 = (d->nc > 1) ? (d->cpl[ic + 1] * deg) : (hv ? (0.5 * PI) : (2.0 * PI));
+}
+
+/* 区画の「上限 × 立体角」の累積 [cell_nc * (ng - 1)] */
+static double *cell_cdf(const photdist_t *d)
+{
+	const int ng = d->ng - 1, nc = cell_nc(d);
+	double *cdf = (double *)xcalloc((size_t)ng * nc + 1, sizeof(double)), sum = 0.0;
+	int ig, ic;
+
+	for (ic = 0; ic < nc; ic++) {
+		for (ig = 0; ig < ng; ig++) {
+			double g0, g1, c0, c1, om;
+			cell_range(d, ig, ic, &g0, &g1, &c0, &c1);
+			if (d->ptype == 3)      om = (sin(g1) - sin(g0)) * (c1 - c0);
+			else if (d->ptype == 2) om = (g1 - g0) * (sin(c1) - sin(c0));
+			else                    om = (cos(g0) - cos(g1)) * (c1 - c0);
+			sum += cell_max(d, ig, ic) * fmax(om, 0.0);
+			cdf[((size_t)ic * ng) + ig] = sum;
+		}
+	}
+	return cdf;
+}
+
+static vec3_t emit_dir(const ppfd_t *p, const emitter_t *e, const double *cdf, u64 *s)
 {
 	if (e->idist >= 0) {
-		/* 実測配光 : 一様な球面の向きを Î / Î_max で受理する (∫Î dΩ = 1 に正規化済み) */
-		int k;
-		for (k = 0; k < 100000; k++) {
-			const vec3_t u = sphere(s);
-			const double iv = photdist_dir(p, e, u);
-			if (urand(s) * dmax < iv) return u;
+		const photdist_t *d = &p->dist[e->idist];
+		const int ng = d->ng - 1, ncell = ng * cell_nc(d);
+		for (;;) {
+			const double q = urand(s) * cdf[ncell - 1];
+			double g0, g1, c0, c1, a, b, u1, u2;
+			vec3_t u;
+			int lo = 0, hi = ncell - 1;
+			while (lo < hi) {
+				const int mid = (lo + hi) / 2;
+				if (cdf[mid] > q) hi = mid;
+				else lo = mid + 1;
+			}
+			cell_range(d, lo % ng, lo / ng, &g0, &g1, &c0, &c1);
+			u1 = urand(s);
+			u2 = urand(s);
+			/* 区画の中で立体角について一様な向き */
+			if ((d->ptype == 2) || (d->ptype == 3)) {
+				double x, y, z;
+				if (d->ptype == 3) {
+					z = sin(g0) + (u1 * (sin(g1) - sin(g0)));
+					b = c0 + (u2 * (c1 - c0));
+					a = sqrt(fmax(0.0, 1.0 - (z * z)));
+					x = a * cos(b);
+					y = a * sin(b);
+				}
+				else {
+					y = sin(c0) + (u2 * (sin(c1) - sin(c0)));
+					a = g0 + (u1 * (g1 - g0));
+					b = sqrt(fmax(0.0, 1.0 - (y * y)));
+					x = b * cos(a);
+					z = b * sin(a);
+				}
+				u = photdist_unmap(e, x, y, z);
+			}
+			else {
+				/* 1 - cos γ で引く (軸の近くの細い区画で桁落ちしない) */
+				const double h0 = sin(0.5 * g0), h1 = sin(0.5 * g1);
+				const double h2 = (h0 * h0) + (u1 * ((h1 * h1) - (h0 * h0)));
+				const double sg = 2.0 * sqrt(fmax(0.0, h2 * (1.0 - h2)));
+				b = c0 + (u2 * (c1 - c0)) + (e->crot * (PI / 180.0));
+				u = v_add(v_scale(e->dir, 1.0 - (2.0 * h2)),
+				          v_add(v_scale(e->cx, sg * cos(b)), v_scale(e->cy, sg * sin(b))));
+			}
+			/* 丸めで隣の区画に入っても値は連続。上限にわずかな余裕を付ける */
+			if (urand(s) * cell_max(d, lo % ng, lo / ng) * (1.0 + 1e-9) < photdist_dir(p, e, u)) return u;
 		}
-		return e->dir;
 	}
 	if (e->mexp < 0.0) return sphere(s);
 	/* I ∝ cos^m θ (半球) : cos θ = u^{1/(m+1)} */
@@ -237,49 +332,35 @@ static void hit_panels(const ppfd_t *p, vec3_t o, vec3_t d, double teps, hit_t *
 (*js = スラブ)。止められなければ -1。光学深さ τ = -ln u を、光線が
 スラブ (ベッド) の箱の中にある区間に沿って k_j = G_j a_j で消費する。
 */
-static double canopy_collide(const ppfd_t *p, vec3_t o, vec3_t d, double tmax, u64 *s, int *js)
+static double canopy_collide(const ppfd_t *p, vec3_t o, vec3_t d, double tmax, u64 *s, int *js, mcseg_t *g)
 {
 	double tau = -log(1.0 - urand(s));
-	double t0[64], t1[64];
-	int    jj[64], n = 0, j, k, i;
+	int    n = 0, j, k, i;
 	const vec3_t b = v_add(o, v_scale(d, tmax));
 
 	if (!p->canopy.on || (tmax <= 0.0)) return -1.0;
 	for (j = 0; j < p->nslab; j++) {
 		const cslab_t *sl = &p->slab[j];
-		double u0[8], u1[8];
+		double u0[MC_NSEG], u1[MC_NSEG];
 		const int ni = canopy_box_intervals(p, sl->x0, sl->x1, sl->y0, sl->y1, sl->zbot, sl->ztop,
-		                                    o, b, u0, u1, 8);
-		for (k = 0; (k < ni) && (n < 64); k++) {
-			t0[n] = u0[k];
-			t1[n] = u1[k];
-			jj[n] = j;
+		                                    o, b, u0, u1, MC_NSEG);
+		for (k = 0; k < ni; k++) {
+			/* 光線に沿った順に入れる */
+			for (i = n - 1; (i >= 0) && (g[i].t0 > u0[k]); i--) g[i + 1] = g[i];
+			g[i + 1].t0 = u0[k];
+			g[i + 1].t1 = u1[k];
+			g[i + 1].j = j;
 			n++;
 		}
 	}
-	/* 光線に沿った順 */
-	for (i = 1; i < n; i++) {
-		const double a0 = t0[i], a1 = t1[i];
-		const int    aj = jj[i];
-		k = i - 1;
-		while ((k >= 0) && (t0[k] > a0)) {
-			t0[k + 1] = t0[k];
-			t1[k + 1] = t1[k];
-			jj[k + 1] = jj[k];
-			k--;
-		}
-		t0[k + 1] = a0;
-		t1[k + 1] = a1;
-		jj[k + 1] = aj;
-	}
 	for (i = 0; i < n; i++) {
-		const cslab_t *sl = &p->slab[jj[i]];
+		const cslab_t *sl = &p->slab[g[i].j];
 		const double kk = sl->k0 * sl->a;
-		const double len = (t1[i] - t0[i]) * tmax;
+		const double len = (g[i].t1 - g[i].t0) * tmax;
 		if (kk <= 0.0) continue;
 		if (tau <= kk * len) {
-			*js = jj[i];
-			return (t0[i] * tmax) + (tau / kk);
+			*js = g[i].j;
+			return (g[i].t0 * tmax) + (tau / kk);
 		}
 		tau -= kk * len;
 	}
@@ -287,8 +368,14 @@ static double canopy_collide(const ppfd_t *p, vec3_t o, vec3_t d, double tmax, u
 }
 
 /* 測定面のセルを横切った光子を数える (表側から入るもの) */
-static void tally_targets(const ppfd_t *p, vec3_t o, vec3_t e, int il, long long *cnt, const int *off)
+static void tally_targets(const ppfd_t *p, vec3_t o, vec3_t e, int il, long long *cnt, const int *off, long long *bat)
 {
+	/*
+	床・棚板の面に乗った測定面では、光子の当たった点が丸めで面のわずかに手前に残る。
+	0 と比べると横切らなかったことになる (z = 0 の測定面で最大 -20%) ので、面から teps
+	以内は面に着いたとみなす。次の飛行はそこから始まるので、2 度は数えない。
+	*/
+	const double teps = 1e-10 * (p->Lx + p->Ly + p->Lz);
 	int it;
 
 	for (it = 0; it < p->ntarget; it++) {
@@ -298,7 +385,7 @@ static void tally_targets(const ppfd_t *p, vec3_t o, vec3_t e, int il, long long
 		vec3_t x, w, a, b;
 		double u, v;
 		int    ix, iy;
-		if (!((s0 > 0.0) && (s1 <= 0.0))) continue;
+		if (!((s0 > teps) && (s1 <= teps))) continue;
 		x = v_add(o, v_scale(v_sub(e, o), s0 / (s0 - s1)));
 		w = v_sub(x, t->org);
 		/* w = u eu + v ev (eu と ev は直交とは限らない) */
@@ -312,6 +399,53 @@ static void tally_targets(const ppfd_t *p, vec3_t o, vec3_t e, int il, long long
 		if (ix > t->nx - 1) ix = t->nx - 1;
 		if (iy > t->ny - 1) iy = t->ny - 1;
 		cnt[(size_t)off[it] + ((((size_t)iy * t->nx) + ix) * p->nlam) + il]++;
+		bat[((size_t)it * p->nlam) + il]++;
+	}
+}
+
+/*
+測定面の平均 PPFD と R:FR の統計誤差を、光子の組ごとの値のばらつきから求める (同じ光子が
+くり返し横切る分も入る。個数の平方根だけでは白い壁で 1.6 倍小さく見える)。b は 0 番の
+スレッド・0 番の組の、この測定面の先頭。整数の個数なのでスレッド数によらない。
+*/
+static void mc_noise(ppfd_t *p, const target_t *t, const long long *b, int nth, size_t nbat, size_t step)
+{
+	const int nl = p->nlam;
+	double v[3][MC_NB], sum[3] = {0.0, 0.0, 0.0}, sg[3] = {0.0, 0.0, 0.0}, all = 0.0, rf;
+	int    ib, il, th, k;
+
+	for (ib = 0; ib < MC_NB; ib++) {
+		for (k = 0; k < 3; k++) v[k][ib] = 0.0;
+		for (il = 0; il < nl; il++) {
+			long long c = 0;
+			double q;
+			for (th = 0; th < nth; th++) c += b[((size_t)th * nbat) + ((size_t)ib * step) + il];
+			q = (double)c * p->lam[il];
+			all += q;
+			v[0][ib] += q * band_weight(p, il, 400.0, 700.0);
+			v[1][ib] += q * band_weight(p, il, 655.0, 665.0);
+			v[2][ib] += q * band_weight(p, il, 725.0, 735.0);
+		}
+		for (k = 0; k < 3; k++) sum[k] += v[k][ib];
+	}
+	for (k = 0; k < 3; k++) {
+		const double m = sum[k] / MC_NB;
+		if (m <= 0.0) continue;
+		for (ib = 0; ib < MC_NB; ib++) sg[k] += (v[k][ib] - m) * (v[k][ib] - m);
+		sg[k] = 100.0 * sqrt(sg[k] / (MC_NB * (MC_NB - 1.0))) / m;       /* 平均の相対誤差 [%] */
+	}
+	rf = sqrt((sg[1] * sg[1]) + (sg[2] * sg[2]));
+	if (sum[0] <= 0.0) return;
+	plog(p, "  plane average 1-sigma : PPFD %.2g %%", sg[0]);
+	if ((sum[1] > 0.0) && (sum[2] > 0.0)) plog(p, ", R:FR %.2g %%", rf);
+	plog(p, "\n");
+	/* 赤か遠赤がほとんど無い光では R:FR を使わないので黙っている */
+	if ((sum[1] < 1e-3 * all) || (sum[2] < 1e-3 * all)) rf = 0.0;
+	if ((sg[0] > 1.0) || (rf > 5.0)) {
+		plog(p, "  * warning : target \"%s\" : too few photons (1-sigma : PPFD %.2g %%, R:FR %.2g %%); raise montecarlo = <N>\n",
+			t->name, sg[0], rf);
+		fprintf(stderr, "*** warning : target \"%s\" : too few photons for this accuracy (1-sigma : PPFD %.2g %%, R:FR %.2g %%); "
+			"raise montecarlo = <N>\n", t->name, sg[0], rf);
 	}
 }
 
@@ -322,24 +456,22 @@ void mc_solve(ppfd_t *p)
 	const int N = p->mc_n;
 	const double teps = 1e-10 * (p->Lx + p->Ly + p->Lz);
 	double *ecdf = (double *)xcalloc((size_t)nreal, sizeof(double));
-	double *dmax = (double *)xcalloc((size_t)nreal, sizeof(double));
+	double **dcdf = (double **)xcalloc((size_t)p->ndist + 1, sizeof(double *));
 	double *scdf = (double *)xcalloc((size_t)p->nspec * nl, sizeof(double));
 	int    *off = (int *)xcalloc((size_t)p->ntarget + 1, sizeof(int));
 	double  ftot = 0.0, w;
 	int     nth = 1, ie, il, it, i, th;
 	size_t  ncnt;
-	long long *cnt, *wab, *cab, *lst;
+	long long *cnt, *wab, *cab, *lst, *bat;
+	const size_t nbat = (size_t)MC_NB * p->ntarget * nl;     /* 光子の組ごとの、測定面全体の個数 */
+	mcseg_t *seg;
 
 	/* 光源の選択 (放射束の比)、実測配光の最大値、スペクトルの累積 */
 	for (ie = 0; ie < nreal; ie++) {
 		ftot += p->emit[ie].flux;
 		ecdf[ie] = ftot;
-		if (p->emit[ie].idist >= 0) {
-			const photdist_t *d = &p->dist[p->emit[ie].idist];
-			int k;
-			for (k = 0; k < d->ng * d->nc; k++) {
-				if (d->I[k] > dmax[ie]) dmax[ie] = d->I[k];
-			}
+		if ((p->emit[ie].idist >= 0) && (dcdf[p->emit[ie].idist] == NULL)) {
+			dcdf[p->emit[ie].idist] = cell_cdf(&p->dist[p->emit[ie].idist]);
 		}
 	}
 	for (i = 0; i < p->nspec; i++) {
@@ -363,12 +495,16 @@ void mc_solve(ppfd_t *p)
 	wab = (long long *)xcalloc((size_t)nth * nl, sizeof(long long));
 	cab = (long long *)xcalloc((size_t)nth * nl, sizeof(long long));
 	lst = (long long *)xcalloc((size_t)nth * nl, sizeof(long long));
+	bat = (long long *)xcalloc(((size_t)nth * nbat) + 1, sizeof(long long));
+	seg = (mcseg_t *)xmalloc(((size_t)nth * ((size_t)p->nslab * MC_NSEG + 1)) * sizeof(mcseg_t));
 
 #ifdef _OPENMP
 #pragma omp parallel for schedule(dynamic, 4096) private(th)
 #endif
 	for (i = 0; i < N; i++) {
-		u64 s = (p->mc_seed * 0xD1B54A32D192ED03ULL) ^ ((u64)i * 0x9E3779B97F4A7C15ULL);
+		u64 s = p->mc_seed;
+		long long *tb;
+		mcseg_t *sg;
 		const emitter_t *e;
 		vec3_t o, d;
 		double r;
@@ -378,7 +514,11 @@ void mc_solve(ppfd_t *p)
 #else
 		th = 0;
 #endif
-		sm64(&s);
+		/* seed をかき混ぜ、光子の番号を入れてもう一度かき混ぜる */
+		s = sm64(&s) ^ (u64)i;
+		s = sm64(&s);
+		tb = &bat[((size_t)th * nbat) + ((size_t)(((long long)i * MC_NB) / N) * p->ntarget * nl)];
+		sg = &seg[(size_t)th * ((size_t)p->nslab * MC_NSEG + 1)];
 		/* 光源 */
 		r = urand(&s) * ftot;
 		while (lo < hi) {
@@ -407,7 +547,7 @@ void mc_solve(ppfd_t *p)
 			}
 			lb = a;
 		}
-		d = emit_dir(p, e, dmax[lo], &s);
+		d = emit_dir(p, e, (e->idist >= 0) ? dcdf[e->idist] : NULL, &s);
 
 		for (ev = 0; ev < MC_MAXEV; ev++) {
 			hit_t h;
@@ -419,12 +559,12 @@ void mc_solve(ppfd_t *p)
 			hit_walls(p, o, d, &h);
 			hit_occluders(p, o, d, teps, &h);
 			hit_panels(p, o, d, teps, &h);
-			tc = canopy_collide(p, o, d, h.t, &s, &js);
+			tc = canopy_collide(p, o, d, h.t, &s, &js, sg);
 			if (tc >= 0.0) {
 				/* 葉に止められた : ω の確率で等方に散乱、残りは吸収 */
 				const pmat_t *lm = &p->mat[p->slab[js].imat];
 				const vec3_t x = v_add(o, v_scale(d, tc));
-				tally_targets(p, o, x, lb, &cnt[(size_t)th * ncnt], off);
+				tally_targets(p, o, x, lb, &cnt[(size_t)th * ncnt], off, tb);
 				o = x;
 				if (urand(&s) < (lm->rho[lb] + lm->tau[lb])) {
 					d = sphere(&s);
@@ -437,7 +577,7 @@ void mc_solve(ppfd_t *p)
 				const vec3_t x = v_add(o, v_scale(d, h.t));
 				const pmat_t *m = &p->mat[h.imat];
 				const double u = urand(&s);
-				tally_targets(p, o, x, lb, &cnt[(size_t)th * ncnt], off);
+				tally_targets(p, o, x, lb, &cnt[(size_t)th * ncnt], off, tb);
 				o = x;
 				if (u < m->rho[lb]) {
 					d = around(h.n, sqrt(urand(&s)), &s);            /* Lambert */
@@ -468,7 +608,7 @@ void mc_solve(ppfd_t *p)
 		target_t *t = &p->target[it];
 		const double acell = v_norm(v_cross(t->eu, t->ev)) / (t->nx * t->ny);
 		const int    nc = t->nx * t->ny;
-		long long    tot = 0;
+		long long    tot = 0, par = 0;
 		int          ic;
 		for (ic = 0; ic < nc; ic++) {
 			for (il = 0; il < nl; il++) {
@@ -477,11 +617,13 @@ void mc_solve(ppfd_t *p)
 					c += cnt[((size_t)th * ncnt) + (size_t)off[it] + ((size_t)ic * nl) + il];
 				}
 				tot += c;
+				if ((p->lam[il] >= 400.0) && (p->lam[il] <= 700.0)) par += c;
 				t->E[((size_t)ic * nl) + il] = ((double)c * w) / acell;
 			}
 		}
-		plog(p, "monte carlo : target \"%s\" %lld photons (%.1f per cell, cell 1-sigma ~ %.2g)\n",
-			t->name, tot, (double)tot / nc, (tot > 0) ? (1.0 / sqrt((double)tot / nc)) : 0.0);
+		plog(p, "monte carlo : target \"%s\" %lld photons (%.1f per cell in 400-700 nm, cell 1-sigma ~ %.2g)\n",
+			t->name, tot, (double)par / nc, (par > 0) ? (1.0 / sqrt((double)par / nc)) : 0.0);
+		mc_noise(p, t, &bat[(size_t)it * nl], nth, nbat, (size_t)p->ntarget * nl);
 	}
 	{
 		long long a = 0, c = 0, l = 0;
@@ -509,7 +651,10 @@ void mc_solve(ppfd_t *p)
 	}
 
 	free(ecdf);
-	free(dmax);
+	for (i = 0; i < p->ndist; i++) free(dcdf[i]);
+	free(dcdf);
+	free(bat);
+	free(seg);
 	free(scdf);
 	free(off);
 	free(cnt);

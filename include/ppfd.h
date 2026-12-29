@@ -43,7 +43,9 @@ h, c, N_A はいずれも SI 定義値なので、この係数は厳密量。
 */
 #define PHOTON_K(lam) ((lam) * 1e-3 / (H_PLANCK * C0 * N_AVOG))
 
-#define NAMELEN 32
+#define NAMELEN 128
+#define NFINE 20                    /* spec_t.fine : 1 ビンの細分の数 */
+#define DIR_VERT (1.0 - 1e-9)       /* |dir.z| がこれ以上なら真上・真下とみなす */
 /*
 1 行の長さの上限。BUFSIZ は使わない : glibc 8192、macOS 1024、MSVC 512 と
 処理系で違い、実測スペクトルの表 (81 点で 900 文字) が Windows だけ途中で
@@ -73,12 +75,16 @@ typedef struct {
 	int     i0, i1;                 /* w != 0 のビン範囲 (両端含む)。内側ループの短縮用 */
 	double  fin;                    /* 放射束のうち計算する波長範囲に入る割合 (外れが 1e-4 未満なら 1) */
 	double  mono;                   /* 単色光の波長 [nm] (単色光でなければ 0) */
+	double *fine;                   /* [nlam * NFINE] ビンを NFINE 等分した重み (総和 1)。帯域の端で分けた割合の
+	                                   確かめに使う。単色光では NULL */
+	double  bred, bfr;              /* 655-665 / 725-735 nm の割合 (ビンに分ける前の値。範囲内の放射束に対する比) */
 } spec_t;
 
 /* ---- 実測配光 (IESNA LM-63 / EULUMDAT) ----------------------------- */
 typedef struct {
 	char    path[256];              /* ファイルパス (重複読み込みの判定にも使う) */
 	int     isldt;                  /* 0 = IES, 1 = EULUMDAT */
+	char    why[128];               /* 読めなかった理由 (表示用) */
 	int     ptype;                  /* IES の光度分布型 (1 = type C) */
 	int     ng, nc;                 /* 鉛直角 γ の数 / 水平角 C の数 (1 = 回転対称) */
 	double *gam;                    /* [ng] γ [deg] 昇順、0 = 配光軸方向 */
@@ -104,11 +110,13 @@ zmax→xmax は同じ点)。鏡映群は軸ごとの無限二面体群の直積�
 #define PLEN_N         3
 #define CANOPY_MAXSAMP 256
 #define CANOPY_XMIN 0.05            /* 横の拡散の光学的な間隔 3 k Δ の下限 (canopy_exchange) */
-#define CANOPY_CUTTAU 1.0           /* 群落の横の壁のパッチの、縦の光学厚さの上限 (canopy_cuts) */
+#define CANOPY_CUTTAU 0.25          /* 群落の横の壁のパッチの、縦の光学厚さの上限 (canopy_cuts) */
 #define CANOPY_CUTMAX 16            /* 群落 1 枚あたりの縦の分割数の上限 */
 #define CANOPY_NQ 2                 /* 群落の拡散光の向きの数 (片側の半球。canopy_column) */
 
+#define MAXFFS (32 * 1024 * 1024)    /* 鏡面 + 群落の形態係数の数 (変換の数 x パッチの数の 2 乗) の上限 */
 #define MAXSPECT 512                /* 変換数の上限 (超えたらログに出して打ち切る) */
+#define MAXBOUNCE 64                /* specbounce の入力の上限 */
 typedef struct {
 	int     n[3];                   /* 軸ごとの展開指数 */
 	int     nmir;                   /* 折り返し回数 = |n0| + |n1| + |n2| */
@@ -341,7 +349,7 @@ typedef struct {
 	double    carea;                /* 群落の水平断面積 [m²] */
 	double   *cnorm_up, *cnorm_dn;  /* [nslab] 正規化前の Σ A_i F_i / A_c (1 が理想) */
 	int       cnl;                  /* 層の通し数 = nslab * nlayer (散乱モデルのとき) */
-	double   *cgedge;               /* [cnl] 層ごとの、側面の近くの直接光 / 平均 (canopy_edge。NULL なら 1) */
+	double   *cgedge;               /* [cnl] 層ごとの、側面の近くの光 / 平均 (canopy_edge。NULL なら 1) */
 	double   *cqtop, *cqbot;        /* [nslab*nlam*CANOPY_NQ] cbtop / cbbot の向きごとの内訳 */
 	double   *crtop, *crbot;        /* [nslab] 面から出た放射が鏡面の天井 / 床で同じ面へ戻る割合 */
 	double   *cxup, *cxdn;          /* [nslab] 上面 / 下面から出た放射が隣のスラブの面へ届く割合 */
@@ -364,6 +372,8 @@ typedef struct {
 	int       nwatt;                /* 消費電力を書いた光源の数 */
 	double    absorb_wall;          /* 壁が吸収した放射束 [W] */
 	double    absorb_canopy;        /* 群落が吸収した放射束 [W] = 収支の残り */
+	double    spec_cut;             /* specbounce 段の先へ運ばれず消えた放射束 [W] (spec_cut_flux) */
+	double    ppf_cut;              /* 同、PPF [µmol/s] */
 	double    ppf_wall;             /* 壁が吸収した PPF [µmol/s] */
 	double    canopy_abs;           /* 群落が吸収した PPF [µmol/s] */
 
@@ -437,6 +447,7 @@ void    spectrum_builtin(ppfd_t *);
 double  interp_table(const double *, const double *, int, double);
 void    spec_normalize(double *, int);
 double  band_weight(const ppfd_t *, int, double, double);
+double  vlambda_at(double);
 double  calc_ppfd(const ppfd_t *, const double *);
 double  calc_ypfd(const ppfd_t *, const double *);
 double  calc_epar(const ppfd_t *, const double *);
@@ -448,6 +459,8 @@ double  calc_irradiance(const ppfd_t *, const double *);
 int     photdist_load(ppfd_t *, const char *, int);
 double  photdist_value(const photdist_t *, double, double);
 double  photdist_dir(const ppfd_t *, const emitter_t *, vec3_t);
+vec3_t  photdist_unmap(const emitter_t *, double, double, double);
+double  emit_intensity(const ppfd_t *, const emitter_t *, vec3_t);
 
 /* input_data.c */
 int     input_data(FILE *, ppfd_t *);
@@ -466,8 +479,16 @@ double  canopy_interior(const ppfd_t *, int, int, double, double);
 double  canopy_deposit(const ppfd_t *, vec3_t, vec3_t, double, double *, double *);
 double  plen_trans(const float *, double);
 double  canopy_face_point(const ppfd_t *, int, vec3_t, vec3_t, const strans_t *, int);
+/* 壁・遮蔽物から反射して届く光を任意の点で集めるための組 (gather_mean の引数) */
+typedef struct {
+	const double   *e;              /* [npatch*nlam] パッチの放射照度 */
+	const strans_t *str;
+	int             nstr;
+	const double   *kext;           /* [nlam] */
+} walllight_t;
 double  canopy_plane_ff_point(const ppfd_t *, vec3_t, vec3_t, const vec3_t *, const int *);
-void    canopy_edge(ppfd_t *);
+void    canopy_edge(ppfd_t *, const walllight_t *);
+void    gather_mean(const ppfd_t *, const double *, vec3_t, vec3_t, const strans_t *, int, const double *, double *);
 void    canopy_column(const ppfd_t *, int, double, const double *, const double *, const double *,
                       double *, double *, double *, double *, double *, double *);
 
@@ -522,6 +543,11 @@ void    setup_ff(ppfd_t *);
 void    direct_patch(ppfd_t *);
 void    setup_images(ppfd_t *);
 void    spec_fit_order(ppfd_t *);
+int     has_mirror(const ppfd_t *);
+int     spec_at_cap(const ppfd_t *);
+int     spec_canopy_fits(const ppfd_t *, double, int);
+int     leafscatter_allowed(ppfd_t *);
+void    lamp_light(const ppfd_t *, const ppfd_t *, double *);
 int     spec_transforms(const ppfd_t *, strans_t *, int);
 vec3_t  spec_apply(const ppfd_t *, const strans_t *, vec3_t);
 vec3_t  spec_apply_dir(const strans_t *, vec3_t);
@@ -533,6 +559,7 @@ static inline double spec_axis_map(double c, double L, int n)
 	return ((n % 2) == 0) ? (c + ((double)n * L)) : (((double)(n + 1) * L) - c);
 }
 void    direct_point(const ppfd_t *, vec3_t, vec3_t, double *);
+void    direct_average(const ppfd_t *, const patch_t *, double *);
 void    direct_point_ex(const ppfd_t *, vec3_t, vec3_t, double *, double *, double *, unsigned char *);
 
 /* montecarlo.c */

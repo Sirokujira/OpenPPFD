@@ -105,6 +105,12 @@ void spectrum_grid(ppfd_t *p)
 }
 
 /* 組み込み曲線をグリッドへ再標本化 (actionspectrum = file で上書き可) */
+/* 標準比視感度 V(λ) (5 nm の表の線形補間) */
+double vlambda_at(double lam)
+{
+	return interp_uniform(vlam_tbl, NVLAM, vlam_lam0, vlam_dlam, lam);
+}
+
 void spectrum_builtin(ppfd_t *p)
 {
 	int i;
