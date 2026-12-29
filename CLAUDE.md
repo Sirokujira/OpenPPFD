@@ -20,7 +20,7 @@ V(λ) ではなく McCree 作用曲線、lm ではなく µmol/m²/s。この 2 
 cmake -B build -DCMAKE_BUILD_TYPE=Release
 cmake --build build -j"$(nproc)"
 
-# 検証 : 解析解・SI 定義値との比較 (全 510 判定)
+# 検証 : 解析解・SI 定義値との比較 (全 521 判定)
 sh data/sample/ppfd_check.sh bin/oppfd /tmp/ppfd-check
 # 節を 3 組に分けて同時に流す (判定は同じ。macOS の CI はこちら)
 sh data/sample/ppfd_check_par.sh bin/oppfd /tmp/ppfd-check 3
@@ -384,8 +384,10 @@ sh data/sample/ppfd_check_par.sh bin/oppfd /tmp/ppfd-check 3
   明示的に判定し (`face_cover`)、向かい合うパッチへ `poly_rect_area` の重なりの
   割合で配り、面は他のパッチ・測定面・隣のスラブ (`cxup` / `cxdn`) から見え
   ないものにする。パッチがベッドの範囲に丸ごと入るなら割合は厳密に 1.0 (断面
-  全体のスラブが床に乗る従来の場合とビット一致)。一部だけ覆う配置は、覆われない
-  部分だけを配る経路を持たないので入力段で弾く。`rest.ppfd` (床に乗ったベッド
+  全体のスラブが床に乗る従来の場合とビット一致)。一部だけ覆う配置
+  (棚から葉がはみ出した群落、`parttop` / `partbot`) は `cfree` を立て、覆われた分は棚のパッチが面積の比で
+  受け、残りは棚の縁で割った小矩形 (`plane_lines` / `make_planes`) で配る。「1 µm 持ち上げた群落と同じ」で
+  縛る (判定 (bi))。`rest.ppfd` (床に乗ったベッド
   + 棚板に乗った群落 = 段ごとの単独計算、ビット一致) が縛る。
 - **接する遮蔽物は「格子を接触線にそろえ、覆われたパッチを外す」**
   (`snap_cuts` / `face_contacts` / `pcov`)。パッチの放射発散度は一様なので、

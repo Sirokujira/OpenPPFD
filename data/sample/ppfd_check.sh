@@ -1165,19 +1165,15 @@ run restmr.ppfd
 chkabs "rest: mirror equiv. (above)" "$(maxdiff map_rmabove.csv ppfd_map_above.csv)" 1e-6
 chkabs "rest: mirror equiv. (in)"    "$(maxdiff map_rmmid.csv ppfd_map_mid.csv)" 1e-6
 chk "rest: mirror canopy abs" "$rmc" "$(awk -v a="$(logval 'absorbed by canopy')" 'BEGIN {printf "%.9g", a / 2}')" 1e-5
-# 弾く組み合わせ : 面の一部だけが乗る (覆われない部分だけを配る経路を持たない)
+# 以前は弾いていた組み合わせ : 面の一部だけが乗る (値は節 (bi) で確かめる)
 for v in shelf tray; do
 	case $v in
 	shelf) sed 's/^occluder = shelf 0 1 0 1/occluder = shelf 0 1 0 0.9/' "$SRC/rest.ppfd" > "$WORK/restbad_$v.ppfd" ;;
 	tray)  sed -e 's/^occluder = shelf.*/&\noccluder = tray 0.3 0.6 0.3 0.6 0.0 0.1 tray/' \
 	           -e 's/^canopy = 0.20 0.0 2.0/canopy = 0.30 0.1 2.0/' "$SRC/rest.ppfd" > "$WORK/restbad_$v.ppfd" ;;
 	esac
-	if (cd "$WORK" && "$OPPFD" "restbad_$v.ppfd" > /dev/null 2>&1); then
-		echo "rest: partly resting ($v) rejected -> NG (accepted)" >&2
-		status=1
-	else
-		echo "rest: partly resting ($v) rejected -> OK"
-	fi
+	run "restbad_$v.ppfd"
+	chkabs "rest: partly resting ($v) accepted, closure" "$(logval 'closure error')" 1e-3
 done
 
 echo "== (ae) occluders in contact (grid aligned to contact lines, covered patches excluded) =="
@@ -3327,6 +3323,43 @@ for f in bi3 bi4; do
 		chk "no shelf: $f $t PPFD vs MC" "$(awk -F, -v n=$t '$1 == n {print $5}' "$WORK/$f.csv")" "$(sumrow $t 5)" 2e-2
 		chk "no shelf: $f $t irradiance vs MC" "$(awk -F, -v n=$t '$1 == n {print $14}' "$WORK/$f.csv")" "$(sumrow $t 14)" 2e-2
 	done
+done
+
+# 棚から葉がはみ出した群落 (面の一部だけが棚・斜めに置いた板に乗る) = 1 um 持ち上げた群落、光子追跡
+cat > "$WORK/bi5.inc" <<EOT
+OpenPPFD 1 0
+wavelength = 660 730 70
+chamber = 1.6 1.0 1.4
+patchdiv = 6 6
+targetsub = 2
+leafscatter = on
+material = w gray 0.8
+material = t gray 0.5
+material = leaf table 660:0.06:0.03 730:0.45:0.42
+spectrum = s table 660:1 730:0.5
+wall = all w
+led = 0.8 0.5 1.3 10 s size 0.8 0.6 4 4
+target = top 0.92 6 6 0.3 1.3 0.2 0.8
+target = low 0.45 6 6 0.3 1.3 0.2 0.8
+target = flr 0.05 8 5
+canopy = 0.9 0.6 3 0.5 leaf 0.3 1.3 0.2 0.8
+EOT
+{ cat "$WORK/bi5.inc"; echo "occluder = tr 0.2 0.83 0.1 0.9 0.57 0.6 t"; echo end; } > "$WORK/bi5a.ppfd"
+{ cat "$WORK/bi5.inc"; echo "panel = tr 0.65 0.25 0.6 1.12 0.42 0.6 0.55 0.53 0.6 t"; echo end; } > "$WORK/bi5b.ppfd"
+for f in bi5a bi5b; do
+	run $f.ppfd
+	chkabs "overhanging canopy: $f closure" "$(logval 'closure error')" 1e-3
+	cp "$WORK/ppfd_summary.csv" "$WORK/$f.csv"
+	sed 's/^canopy = 0.9 0.6 /canopy = 0.900001 0.600001 /' "$WORK/$f.ppfd" > "$WORK/${f}g.ppfd"
+	run ${f}g.ppfd
+	for t in top low flr; do
+		chk "overhanging canopy: $f $t == 1 um gap" "$(awk -F, -v n=$t '$1 == n {print $5}' "$WORK/$f.csv")" "$(sumrow $t 5)" 1e-3
+	done
+done
+sed 's/^end/montecarlo = 2000000 5\nend/' "$WORK/bi5a.ppfd" > "$WORK/bi5m.ppfd"
+run bi5m.ppfd
+for t in top low flr; do
+	chk "overhanging canopy: $t PPFD vs MC" "$(awk -F, -v n=$t '$1 == n {print $5}' "$WORK/bi5a.csv")" "$(sumrow $t 5)" 2e-2
 done
 
 echo

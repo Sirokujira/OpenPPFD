@@ -923,8 +923,8 @@ void canopy_setup(ppfd_t *p)
 				}
 			}
 			/* 面が乗っている面のパッチは、重なる部分で面の放射をそのまま受ける */
-			if (ontop) fu[i] = rest_frac(q, sl, 1, tol);
-			if (onbot) fd[i] = rest_frac(q, sl, 0, tol);
+			if (ontop || sl->parttop) fu[i] = rest_frac(q, sl, 1, tol);
+			if (onbot || sl->partbot) fd[i] = rest_frac(q, sl, 0, tol);
 			/* 接して覆われたパッチ (床に寝かせた板の下の床など) は面を見ない */
 			if (p->pcov[i]) {
 				fu[i] = 0.0;
@@ -1013,12 +1013,13 @@ void canopy_setup(ppfd_t *p)
 		if (hasdn) sdn += ac * p->cxdn[js];
 		p->cnorm_up[js] = (ac > 0.0) ? (sup / ac) : 0.0;
 		p->cnorm_dn[js] = (ac > 0.0) ? (sdn / ac) : 0.0;
-		if (sup > EPS) {
+		/* 一部だけ乗った面の割合は面積の比そのもの (残りは make_planes の小矩形が配る) */
+		if ((sup > EPS) && !sl->parttop) {
 			for (i = 0; i < n; i++) fu[i] *= ac / sup;
 			rtop *= ac / sup;
 			if (hasup) p->cxup[js] *= ac / sup;
 		}
-		if (sdn > EPS) {
+		if ((sdn > EPS) && !sl->partbot) {
 			for (i = 0; i < n; i++) fd[i] *= ac / sdn;
 			rbot *= ac / sdn;
 			if (hasdn) p->cxdn[js] *= ac / sdn;
@@ -1150,6 +1151,47 @@ static double face_ff(const ppfd_t *p, const cface_t *cf, const patch_t *qj, con
 }
 
 /*
+[x0, x1] を m 等分した線。一部だけ棚に乗った面 (side : 0 上、1 下) では、棚の縁の線も足す
+(小矩形が棚の縁をまたがないようにする)。返り値は線の数。
+*/
+static int plane_lines(const ppfd_t *p, const cslab_t *sl, int side, int ax, double x0, double x1, int m, double *c)
+{
+	const double tol = 1e-9 * (p->Lx + p->Ly + p->Lz);
+	const double z = (side == 0) ? sl->ztop : sl->zbot;
+	int i, k, v, n = m + 1;
+
+	for (i = 0; i <= m; i++) c[i] = x0 + (((x1 - x0) * i) / m);
+	if (!((side == 0) ? sl->parttop : sl->partbot)) return n;
+	for (i = 0; i < p->nocc + p->npanel; i++) {
+		double e[2];
+		if (i < p->nocc) {
+			const occluder_t *o = &p->occ[i];
+			if (fabs(((side == 0) ? o->z0 : o->z1) - z) > tol) continue;
+			e[0] = (ax == 0) ? o->x0 : o->y0;
+			e[1] = (ax == 0) ? o->x1 : o->y1;
+		}
+		else {
+			const panel_t *q = &p->panel[i - p->nocc];
+			const double o = (ax == 0) ? q->org.x : q->org.y;
+			const double u = (ax == 0) ? q->eu.x : q->eu.y, w = (ax == 0) ? q->ev.x : q->ev.y;
+			if ((fabs(fabs(q->n.z) - 1.0) > 1e-9) || (fabs(q->org.z - z) > tol)) continue;
+			e[0] = o + fmin(u, 0.0) + fmin(w, 0.0);
+			e[1] = o + fmax(u, 0.0) + fmax(w, 0.0);
+		}
+		for (v = 0; v < 2; v++) {
+			int at = 0;
+			if ((e[v] <= x0 + tol) || (e[v] >= x1 - tol)) continue;
+			while (c[at] < e[v] - tol) at++;
+			if (fabs(c[at] - e[v]) <= tol) continue;
+			for (k = n; k > at; k--) c[k] = c[k - 1];
+			c[at] = e[v];
+			n++;
+		}
+	}
+	return n;
+}
+
+/*
 段の間が棚板で仕切られていないか、ベッドと床・天井の鏡面があるとき (cfree) の、群落の上面 / 下面の小矩形。面が棚板や
 床に乗っていれば、向かい合うパッチが直接受けるので作らない (rest_frac)。上下の面と
 通路に面した側面を同じ扱い (spread_faces) にすると、通路を抜けて別の段へ入る光も、
@@ -1159,19 +1201,34 @@ static int make_planes(const ppfd_t *p, int js, double du, cface_t *f)
 {
 	const cslab_t *sl = &p->slab[js];
 	int mx = (int)ceil(((sl->x1 - sl->x0) / du) - 1e-9), my = (int)ceil(((sl->y1 - sl->y0) / du) - 1e-9);
-	int side, ix, iy, n = 0;
+	int side, ix, iy, i, n = 0;
+	double *cx, *cy;
 
 	if (!p->cfree) return 0;
 	if (mx < 1) mx = 1;
 	if (my < 1) my = 1;
+	cx = (double *)xmalloc(((size_t)mx + 1 + ((size_t)2 * (p->nocc + p->npanel))) * sizeof(double));
+	cy = (double *)xmalloc(((size_t)my + 1 + ((size_t)2 * (p->nocc + p->npanel))) * sizeof(double));
 	for (side = 0; side < 2; side++) {                 /* 0 : 上面、1 : 下面 */
 		const double z = (side == 0) ? sl->ztop : sl->zbot;
+		const int part = (side == 0) ? sl->parttop : sl->partbot;
+		const int nx = plane_lines(p, sl, side, 0, sl->x0, sl->x1, mx, cx) - 1;
+		const int ny = plane_lines(p, sl, side, 1, sl->y0, sl->y1, my, cy) - 1;
 		if ((side == 0) ? sl->resttop : sl->restbot) continue;
-		for (iy = 0; iy < my; iy++) {
-			for (ix = 0; ix < mx; ix++) {
+		for (iy = 0; iy < ny; iy++) {
+			for (ix = 0; ix < nx; ix++) {
+				const double a = cx[ix], b = cx[ix + 1], c = cy[iy], d = cy[iy + 1];
+				const double area = (b - a) * (d - c);
+				double open = area;
+				/* 棚・トレイが覆う分は、そのパッチが直接受ける (rest_frac) */
+				for (i = 0; part && (i < p->npatch); i++) {
+					const patch_t *q = &p->patch[i];
+					if (p->pcov[i] || (fabs(q->n.z - ((side == 0) ? -1.0 : 1.0)) > 1e-9)
+					 || (fabs(q->c.z - z) > 1e-9 * p->Lz)) continue;
+					open -= poly_rect_area(q->p, 4, a, b, c, d);
+				}
+				if (open <= 1e-6 * area) continue;
 				if (f != NULL) {
-					const double a = sl->x0 + (((sl->x1 - sl->x0) * ix) / mx), b = sl->x0 + (((sl->x1 - sl->x0) * (ix + 1)) / mx);
-					const double c = sl->y0 + (((sl->y1 - sl->y0) * iy) / my), d = sl->y0 + (((sl->y1 - sl->y0) * (iy + 1)) / my);
 					patch_t *q = &f[n].q;
 					/* 外から見て反時計回り */
 					q->p[0] = v_make(a, c, z);
@@ -1180,20 +1237,22 @@ static int make_planes(const ppfd_t *p, int js, double du, cface_t *f)
 					q->p[3] = (side == 0) ? v_make(a, d, z) : v_make(b, c, z);
 					q->n = v_make(0.0, 0.0, (side == 0) ? 1.0 : -1.0);
 					q->c = v_scale(v_add(q->p[0], q->p[2]), 0.5);
-					q->area = (b - a) * (d - c);
+					q->area = area;
 					q->imat = 0;
 					q->iface = -1;
 					f[n].js = js;
 					f[n].m0 = 0;
 					f[n].m1 = p->canopy.nlayer;
 					f[n].kind = side + 1;
-					f[n].open = q->area;
+					f[n].open = open;
 					f[n].norm = 0.0;
 				}
 				n++;
 			}
 		}
 	}
+	free(cx);
+	free(cy);
 	return n;
 }
 

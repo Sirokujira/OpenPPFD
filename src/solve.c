@@ -737,8 +737,8 @@ static int canopy_feeds(const ppfd_t *p, int ip)
 	for (js = 0; js < p->nslab; js++) {
 		const cslab_t *c = &p->slab[js];
 		if ((q->c.x < c->x0) || (q->c.x > c->x1) || (q->c.y < c->y0) || (q->c.y > c->y1)) continue;
-		if (c->resttop && (q->n.z < -0.5) && (fabs(q->c.z - c->ztop) <= tol)) return 1;
-		if (c->restbot && (q->n.z > 0.5) && (fabs(q->c.z - c->zbot) <= tol)) return 1;
+		if ((c->resttop || c->parttop) && (q->n.z < -0.5) && (fabs(q->c.z - c->ztop) <= tol)) return 1;
+		if ((c->restbot || c->partbot) && (q->n.z > 0.5) && (fabs(q->c.z - c->zbot) <= tol)) return 1;
 	}
 	return 0;
 }

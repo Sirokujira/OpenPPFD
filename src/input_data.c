@@ -1392,8 +1392,8 @@ static int leafscatter_check(ppfd_t *p, int quiet)
 	面が何かに乗っているか。同一平面で向かい合う面 (床・棚板の上面など)
 	が面を全部覆えば、面から出る散乱光はそのパッチがそのまま受け、面は
 	ほかのどこからも見えない (canopy_setup / gather_target)。一部だけ
-	覆うなら、覆われていない部分だけを他へ配る経路を持たないので弾く
-	(以前は覆われた部分の光が棚板を素通りして下の段へ漏れていた)。
+	覆うなら cfree を立て、覆われた分はそのパッチが受け、残りは小矩形
+	(make_planes) で配る。
 	*/
 	for (j = 0; j < p->nslab; j++) {
 		cslab_t *c = &p->slab[j];
@@ -1411,10 +1411,9 @@ static int leafscatter_check(ppfd_t *p, int quiet)
 				else      c->restbot = 1;
 			}
 			else if (cov > ac * 1e-9) {
-				if (!quiet) fprintf(stderr, "*** leafscatter : the canopy %s face z = %g rests only partly on a surface "
-					"(%.4g of %.4g m2)\n", side ? "top" : "bottom", side ? c->ztop : c->zbot, cov, ac);
-				if (!quiet) fprintf(stderr, "    (make the shelf/tray cover the canopy footprint, or leave a gap)\n");
-				return 1;
+				if (side) c->parttop = 1;
+				else      c->partbot = 1;
+				p->cfree = 1;
 			}
 		}
 	}
@@ -1454,18 +1453,22 @@ static int leafscatter_check(ppfd_t *p, int quiet)
 
 int leafscatter_allowed(ppfd_t *p)
 {
-	int *r = (int *)xmalloc(((size_t)p->nslab * 2 + 1) * sizeof(int));
+	int *r = (int *)xmalloc(((size_t)p->nslab * 4 + 1) * sizeof(int));
 	const int fr = p->cfree;
 	int j, ok;
 
 	for (j = 0; j < p->nslab; j++) {
-		r[2 * j] = p->slab[j].resttop;
-		r[(2 * j) + 1] = p->slab[j].restbot;
+		r[4 * j] = p->slab[j].resttop;
+		r[(4 * j) + 1] = p->slab[j].restbot;
+		r[(4 * j) + 2] = p->slab[j].parttop;
+		r[(4 * j) + 3] = p->slab[j].partbot;
 	}
 	ok = !leafscatter_check(p, 1);
 	for (j = 0; j < p->nslab; j++) {
-		p->slab[j].resttop = r[2 * j];
-		p->slab[j].restbot = r[(2 * j) + 1];
+		p->slab[j].resttop = r[4 * j];
+		p->slab[j].restbot = r[(4 * j) + 1];
+		p->slab[j].parttop = r[(4 * j) + 2];
+		p->slab[j].partbot = r[(4 * j) + 3];
 	}
 	p->cfree = fr;
 	free(r);
