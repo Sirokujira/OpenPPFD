@@ -340,6 +340,8 @@ typedef struct {
 	double   *csfr;                 /* [npatch*cnl] 側壁パッチの面積のうち層 g の側面に接する割合 */
 	double   *cside;                /* [cnl*nlam] 層 g が側壁へ当てる拡散放射照度 [W/m²] */
 	int       cfree;                /* 1 : 段の間が棚板で仕切られていないか、ベッド + 床・天井の鏡面 (群落の上下面も小矩形として配る) */
+	int       ncut;                 /* 群落の中を通る棚・箱・仕切りで割った群落の数 (割る前の枚数。0 : 割っていない) */
+	int       npiece;               /* 割ったあとの数 (leafdiv で割る前) */
 	int       nsf;                  /* 通路に面したベッドの側面 (cfree なら上下面も) の小矩形の数 */
 	cface_t  *csf;                  /* [nsf] */
 	double   *csfp;                 /* [npatch*nsf] 側面の放射発散度 1 あたりのパッチの放射照度 */

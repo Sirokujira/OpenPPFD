@@ -1392,7 +1392,7 @@ static int tray_shades(const ppfd_t *p, double x0, double x1, double y0, double 
 */
 static void warn_leaf_shape(ppfd_t *p)
 {
-	int it, j, io;
+	int it, j, io, told = 0;
 
 	if (!p->canopy.on || !p->canopy.scatter) return;
 	for (it = 0; it < p->ntarget; it++) {
@@ -1457,8 +1457,9 @@ static void warn_leaf_shape(ppfd_t *p)
 			plog(p, "* WARNING : leafscatter : a shelf or tray close %s the canopy covers %.0f %% of it; light %s it may be "
 				"too high by 10 %% or more (%s)\n",
 				(s == 0) ? "below" : "above", 100.0 * cov[s] / area, (s == 0) ? "under" : "over", adv);
-			fprintf(stderr, "*** warning : leafscatter : light beyond a shelf or tray close to the canopy may be off by 10 %% "
+			if (!told) fprintf(stderr, "*** warning : leafscatter : light beyond a shelf or tray close to the canopy may be off by 10 %% "
 				"or more (%s)\n", adv);
+			told = 1;
 		}
 	}
 }
@@ -2033,6 +2034,10 @@ void solve(ppfd_t *p)
 			int js;
 			plog(p, "canopy scatter : %d slabs x %d layers, buried patches = %d of %d\n",
 				p->nslab, p->canopy.nlayer, p->cnburied, p->npatch);
+			if (p->ncut > 0) {
+				plog(p, "  %d canopy slabs were split into %d pieces at the shelves, boxes and partitions passing "
+					"through them (leaves inside a box are left out)\n", p->ncut, p->npiece);
+			}
 			if (p->cfree) {
 				plog(p, "  light leaving the top and bottom faces is traced through the other beds (no full shelves, "
 					"or a specular floor / ceiling)\n");

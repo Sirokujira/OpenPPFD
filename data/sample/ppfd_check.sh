@@ -1306,41 +1306,45 @@ for v in iso tilt shelf box out; do
 	fi
 done
 
-echo "== (ag) leafscatter canopy crossed by an occluder (rejected; split the canopy instead) =="
+echo "== (ag) leafscatter canopy crossed by an occluder (split there automatically) =="
 # 散乱場はスラブごとに 1 本の鉛直カラムなので、群落を横切る棚板があると散乱光が
 # カラムの中を通って棚板の向こうへ出ていた (光源が棚板の下だけでも上の測定面に
-# 0.11 umol/m2/s)。棚板の高さで群落を 2 枚に割れば段として扱え、上は厳密に 0
+# 0.11 umol/m2/s)。いまは棚板の高さで自動で 2 枚に割って段として扱い、上は厳密に 0
 sed -e 's/^canopy = 0.75 0.55 1.5 0.5 leaf/canopy = 0.75 0.55 1.5 0.5 leaf/' \
     -e '/^led = 0.6 0.4 0.95/d' -e 's/^canopy = 0.25 0.05 2.0 0.5 leaf/canopy = 0.50 0.05 2.0 0.5 leaf\ncanopy = 0.75 0.50 1.5 0.5 leaf/' \
     -e '/^canopy = 0.75 0.55/d' "$SRC/rack3.ppfd" > "$WORK/crossbad.ppfd"
 sed -e '/^canopy = 0.75 0.50/d' -e 's/^canopy = 0.50 0.05 2.0 0.5 leaf/canopy = 0.75 0.05 2.0 0.5 leaf/' \
 	"$WORK/crossbad.ppfd" > "$WORK/crossbad1.ppfd"
-if (cd "$WORK" && "$OPPFD" crossbad1.ppfd > /dev/null 2>&1); then
-	echo "cross: shelf through canopy rejected -> NG (accepted)" >&2
-	status=1
-else
-	echo "cross: shelf through canopy rejected -> OK"
-fi
 run crossbad.ppfd
 chkabs "cross: split canopy, none above shelf" "$(sumrow b_top 5)" 0
 chkabs "cross: split canopy closure" "$(logval 'closure error')" 1e-6
+sed 's/^canopy = 0.75 0.05 2.0 0.5 leaf/canopy = 0.75 0.05 3.111111111111111 0.5 leaf/; s/^canopy = 0.75 0.50 .*//' "$WORK/crossbad1.ppfd" > "$WORK/crossauto.ppfd"
+sed 's/^canopy = 0.75 0.50 1.5 /canopy = 0.75 0.50 1.111111111111111 /' "$WORK/crossbad.ppfd" > "$WORK/crosshand.ppfd"
+run crosshand.ppfd
+for t in $(awk -F, 'NR > 1 {print $1}' "$WORK/ppfd_summary.csv"); do cp "$WORK/ppfd_map_$t.csv" "$WORK/map_cr$t.csv"; done
+run crossauto.ppfd
+if grep -q '1 canopy slabs were split into 2 pieces' "$WORK/ppfd.log"; then echo "cross: automatic split logged -> OK"
+else echo "cross: automatic split logged -> NG" >&2; status=1; fi
+chkabs "cross: automatic split, none above" "$(sumrow b_top 5)" 0
+chkabs "cross: automatic == split by hand" "$(for t in $(awk -F, 'NR > 1 {print $1}' "$WORK/ppfd_summary.csv"); do maxdiff map_cr$t.csv ppfd_map_$t.csv; done | sort -g | tail -1)" 1e-9
 # 光子追跡は群落を 3 次元で追うので受け付ける (棚板の上は厳密に 0)
 sed 's/^photoperiod/montecarlo = 200000 1\nphotoperiod/' "$WORK/crossbad1.ppfd" > "$WORK/crossmc.ppfd"
 run crossmc.ppfd
 chkabs "cross: monte carlo, none above shelf" "$(sumrow b_top 5)" 0
-# 箱・鉛直な仕切り・斜めの板が群落の中を通る置き方も弾く
-for v in box divider panel; do
+# 箱・鉛直な仕切り・水平な板は割って解く (値は節 (bj) で確かめる)。斜めの板は弾く
+for v in box divider panel tilted; do
 	case $v in
 	box)     o='occluder = box 0.3 0.6 0.3 0.6 0.10 0.20 white' ;;
 	divider) o='occluder = wall2 0.7 0.7 0 1 0 0.5 white' ;;
 	panel)   o='panel = p 0.2 0.2 0.15  0.8 0.2 0.15  0.2 0.8 0.15 white' ;;
+	tilted)  o='panel = p 0.2 0.2 0.12  0.8 0.2 0.18  0.2 0.8 0.12 white' ;;
 	esac
 	sed "s/^occluder = shelf .*/&\n$o/" "$SRC/rack3.ppfd" > "$WORK/crossbad_$v.ppfd"
-	if (cd "$WORK" && "$OPPFD" "crossbad_$v.ppfd" > /dev/null 2>&1); then
-		echo "cross: $v through canopy rejected -> NG (accepted)" >&2
-		status=1
+	if [ $v = tilted ]; then
+		refused "cross: tilted panel through canopy rejected" 'passes through the canopy' crossbad_$v.ppfd
 	else
-		echo "cross: $v through canopy rejected -> OK"
+		run "crossbad_$v.ppfd"
+		chkabs "cross: $v through canopy, closure" "$(logval 'closure error')" 2e-3
 	fi
 done
 
@@ -3171,7 +3175,7 @@ sed -e 's/^canopy .*/canopy = 0.45 0.05 3.5 0.5 leaf 0.1 0.55 0.1 0.7\ncanopy = 
 	-e 's/^target .*/target = low 0.17 4 4 0.6 1.1 0.1 0.7/' "$WORK/bh5.ppfd" > "$WORK/bh6.ppfd"
 warned "above a low bed next to a tall one: warned" bh6.ppfd 'target "low" : light scattered back' 1
 warned "  leafscatter advised" bh6.ppfd 'use leafscatter' 1
-sed 's/^wall = all w/&\noccluder = cut 0.05 0.6 0.05 0.75 0.25 0.25 w/' "$WORK/bh6.ppfd" > "$WORK/bh6s.ppfd"
+sed 's/^wall = all w/&\npanel = cut 0.05 0.05 0.2 0.6 0.05 0.3 0.05 0.75 0.2 w/' "$WORK/bh6.ppfd" > "$WORK/bh6s.ppfd"
 warned "  not where it is an input error" bh6s.ppfd 'use leafscatter' 0
 # 鏡面の側壁と群落 : 細かい格子で形態係数の上限を超えるときは粗い格子で計算する
 cat > "$WORK/bh7.ppfd" <<EOT
@@ -3360,6 +3364,42 @@ sed 's/^end/montecarlo = 2000000 5\nend/' "$WORK/bi5a.ppfd" > "$WORK/bi5m.ppfd"
 run bi5m.ppfd
 for t in top low flr; do
 	chk "overhanging canopy: $t PPFD vs MC" "$(awk -F, -v n=$t '$1 == n {print $5}' "$WORK/bi5a.csv")" "$(sumrow $t 5)" 2e-2
+done
+
+echo "== (bj) boxes, partitions and lamps inside a leafscatter canopy (split automatically) vs photon tracing =="
+# 群落の中の棚・灯具を付けた箱・鉛直な仕切り : 面で割ったベッドとして解く。光子追跡は割らずに 3 次元で追う
+cat > "$WORK/bj.ppfd" <<EOT
+OpenPPFD 1 0
+wavelength = 660 730 70
+chamber = 1.6 1.0 1.4
+patchdiv = 6 6
+targetsub = 2
+leafscatter = on
+material = w gray 0.8
+material = t gray 0.5
+material = leaf table 660:0.06:0.03 730:0.45:0.42
+spectrum = s table 660:1 730:0.5
+wall = all w
+occluder = bar 0.3 1.3 0.46 0.54 0.7 0.74 t
+occluder = part 0.8 0.8 0.2 0.46 0.5 0.8 t
+led = 0.8 0.5 1.3 10 s size 0.8 0.6 4 4
+led = 0.8 0.5 0.69 2 s beam 1 size 0.04 0.8 1 8
+canopy = 0.9 0.5 3 0.5 leaf 0.3 1.3 0.2 0.8
+target = top 0.92 6 6 0.3 1.3 0.2 0.8
+target = up 0.82 6 6 0.3 1.3 0.2 0.8
+target = dn 0.6 6 6 0.3 1.3 0.2 0.8
+target = low 0.45 6 6 0.3 1.3 0.2 0.8
+sensor = aisle 0.1 0 0 0.1 0 1.4 0.1 1 0 6 6
+end
+EOT
+run bj.ppfd
+chkabs "inside: closure" "$(logval 'closure error')" 1e-3
+cp "$WORK/ppfd_summary.csv" "$WORK/bj.csv"
+sed 's/^end/montecarlo = 3000000 5\nend/' "$WORK/bj.ppfd" > "$WORK/bjm.ppfd"
+run bjm.ppfd
+for t in top up dn low aisle; do
+	chk "inside: $t PPFD vs MC" "$(awk -F, -v n=$t '$1 == n {print $5}' "$WORK/bj.csv")" "$(sumrow $t 5)" 2.5e-2
+	chk "inside: $t irradiance vs MC" "$(awk -F, -v n=$t '$1 == n {print $14}' "$WORK/bj.csv")" "$(sumrow $t 14)" 2.5e-2
 done
 
 echo

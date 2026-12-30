@@ -33,7 +33,7 @@ jobs:
           cmake --build build-warn -j"$(nproc)"
 
       - name: Validation tests (analytic solutions)
-        run: sh data/sample/ppfd_check.sh "$GITHUB_WORKSPACE/bin/oppfd" /tmp/ppfd-check
+        run: sh data/sample/ppfd_check_par.sh "$GITHUB_WORKSPACE/bin/oppfd" /tmp/ppfd-check 3
 
       - name: Upload binaries (artifact)
         uses: actions/upload-artifact@v4

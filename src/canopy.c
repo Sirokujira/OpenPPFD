@@ -424,7 +424,8 @@ static double deposit_beds(const ppfd_t *p, vec3_t a, vec3_t b, double w, double
 	int    n = 0, j, m, i, k;
 	const double pad = 1e-9 * (p->Lx + p->Ly + p->Lz);
 	/* 床・天井が鏡面なら、展開した z は実際の高さと違うので層を先に除かない */
-	const int zmir = (p->mat[p->wallmat[4]].rhos > 0.0) || (p->mat[p->wallmat[5]].rhos > 0.0);
+	const int zmir = ((p->mat[p->wallmat[4]].rhos > 0.0) || (p->mat[p->wallmat[5]].rhos > 0.0))
+		&& !((a.z >= 0.0) && (a.z < p->Lz) && (b.z >= 0.0) && (b.z < p->Lz));
 
 	for (j = 0; j < p->nslab; j++) {
 		const cslab_t *sl = &p->slab[j];
