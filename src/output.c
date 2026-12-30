@@ -87,6 +87,16 @@ static void band_share(const ppfd_t *p, const spec_t *s, double a, double b, dou
 	if (tf > 0.0) *fine /= tf;
 }
 
+/* 光を出す灯具が使っているスペクトルか */
+static int spec_used(const ppfd_t *p, int is)
+{
+	int ie;
+	for (ie = 0; ie < p->nemit; ie++) {
+		if ((p->emit[ie].ispec == is) && (p->emit[ie].flux > 0.0)) return 1;
+	}
+	return 0;
+}
+
 /*
 ビンの中は一様とみなすので、帯域の端のビンを細いピークが通ると、内側と外側の
 分け方がずれる (405 nm・半値全幅 10 nm の PPF が 5 nm 刻みで -3%、10 nm 刻みで -15%)。
@@ -95,16 +105,13 @@ static void band_share(const ppfd_t *p, const spec_t *s, double a, double b, dou
 static void warn_band_edges(ppfd_t *p)
 {
 	const double hf = p->dlam / NFINE, lo = p->lam[0] - (0.5 * p->dlam);
-	int is, ib, i, ie;
+	int is, ib, i;
 
 	for (is = 0; is < p->nspec; is++) {
 		const spec_t *s = &p->spec[is];
 		double vb = 0.0, vf = 0.0;
-		int    used = 0, told = 0;
-		for (ie = 0; ie < p->nemit; ie++) {
-			if ((p->emit[ie].ispec == is) && (p->emit[ie].flux > 0.0)) used = 1;
-		}
-		if (!used || (s->fine == NULL)) continue;
+		int    told = 0;
+		if (!spec_used(p, is) || (s->fine == NULL)) continue;
 		for (ib = -1; ib < p->nband; ib++) {
 			const char *name = (ib < 0) ? "PAR (400-700 nm)" : p->band[ib].name;
 			double b, f;
@@ -385,6 +392,12 @@ void output_log(ppfd_t *p)
 				plog(p, "  * warning : the %g nm line of spectrum \"%s\" is split across bins that straddle "
 					"the PAR edge; PPF counts %.1f %% of it (should be %.0f %%). Use a wavelength step that puts "
 					"the line on a bin centre\n", sc->mono, sc->name, 100.0 * cnt, 100.0 * truth);
+				/* PPFD がその割合だけずれるので、ログだけにせず知らせる */
+				if (spec_used(p, is) && (fabs(cnt - truth) > 0.01)) {
+					fprintf(stderr, "*** warning : PPF / PPFD count %.1f %% of the %g nm line of spectrum \"%s\" (should be "
+						"%.0f %%); use a wavelength step that puts the line on a bin centre\n",
+						100.0 * cnt, sc->mono, sc->name, 100.0 * truth);
+				}
 			}
 		}
 		/* 同じことが R:FR の帯域と band の帯域の端でも起きる (R:FR は warn_rfr が知らせる) */
@@ -414,6 +427,13 @@ void output_log(ppfd_t *p)
 		if ((p->lam0 - (0.5 * p->dlam) > 400.0 + 1e-9) || (p->lam[p->nlam - 1] + (0.5 * p->dlam) < 700.0 - 1e-9)) {
 			plog(p, "  * warning : the wavelength range does not cover 400 - 700 nm; PPF / PPFD count only "
 				"the computed part of PAR\n");
+			/* 範囲の外へ出る光が 1% を超える灯具があるときだけ、標準エラーにも出す */
+			for (is = 0; is < p->nspec; is++) {
+				if (!spec_used(p, is) || (p->spec[is].fin >= 0.99)) continue;
+				fprintf(stderr, "*** warning : the wavelength range does not cover 400 - 700 nm and cuts %.0f %% of the "
+					"light of spectrum \"%s\"; PPF / PPFD count only the computed part\n",
+					100.0 * (1.0 - p->spec[is].fin), p->spec[is].name);
+			}
 		}
 	}
 	plog(p, "radiant flux      = %12.6g W\n", p->flux_total);
