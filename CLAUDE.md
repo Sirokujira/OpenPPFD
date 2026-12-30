@@ -22,8 +22,8 @@ cmake --build build -j"$(nproc)"
 
 # 検証 : 解析解・SI 定義値との比較 (全 557 判定)
 sh data/sample/ppfd_check.sh bin/oppfd /tmp/ppfd-check
-# 節を 3 組に分けて同時に流す (判定は同じ。Linux と macOS の CI はこちら)
-sh data/sample/ppfd_check_par.sh bin/oppfd /tmp/ppfd-check 3
+# 節を 4 個ずつ同時に流す (判定は同じ。3 OS の CI はこちら)
+sh data/sample/ppfd_check_par.sh bin/oppfd /tmp/ppfd-check 4
 ```
 
 ## 移植性の絶対規則 (OpenFDTD の Windows CI で実際に踏んだもの)
