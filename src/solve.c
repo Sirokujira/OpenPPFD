@@ -18,6 +18,9 @@ solve.c
 
 #include "ppfd.h"
 
+#define AUTODIV    4       /* むらが大きいときに自動で割る数 (1 辺) */
+#define MAXAUTODIV 64      /* 自動で割ったときの片の数の上限 */
+
 /* 測定面の各セルで直接光 + 壁からの間接光を合成する */
 /*
 マスの中の点の置き方。k 番目の行 (列) を横 (縦) に frac((k + 1) φ) だけずらす
@@ -1201,7 +1204,7 @@ static void leaf_light(const ppfd_t *p, vec3_t x, int six, int refl, const stran
 	free(e);
 }
 
-static int warn_leaf_band(ppfd_t *p, const strans_t *str, int nstr, const double *kext, int band)
+static int warn_leaf_band(ppfd_t *p, const strans_t *str, int nstr, const double *kext, int band, int ask)
 {
 	enum {NG = 8};
 	const int split = (p->canopy.ndivx * p->canopy.ndivy) > 1;
@@ -1379,6 +1382,7 @@ static int warn_leaf_band(ppfd_t *p, const strans_t *str, int nstr, const double
 		return 1;
 	}
 	free(res);
+	if (ask) return sees && ((worst < 0.7) || (worst > 1.4) || (skew > 1.4));
 	if ((worst >= 0.7) && (worst <= 1.4)) {
 		if (skew <= 1.4) return 0;
 		plog(p, "* WARNING : leafscatter : one canopy edge gets %.2f x the light%s of the opposite edge, but the "
@@ -1411,15 +1415,16 @@ static int warn_leaf_band(ppfd_t *p, const strans_t *str, int nstr, const double
 /*
 灯具ごとにスペクトルが違うと、PPFD は一様でも赤や遠赤が片寄り、葉の返す光の R:FR が
 ずれる (左右で灯具が違う部屋で -16%)。PPFD で黙っているときは赤と遠赤でも見る。
+ask = 1 なら何も書かず、測定面に影響するむらがあれば 1 を返す (leaf_uneven)。
 */
-static void warn_leaf_uniform(ppfd_t *p, const strans_t *str, int nstr, const double *kext)
+static int warn_leaf_uniform(ppfd_t *p, const strans_t *str, int nstr, const double *kext, int ask)
 {
 	int i, mixed = 0;
 
-	if (warn_leaf_band(p, str, nstr, kext, 0)) return;
+	if (warn_leaf_band(p, str, nstr, kext, 0, ask)) return 1;
 	for (i = 1; i < p->nemit; i++) mixed |= (p->emit[i].ispec != p->emit[0].ispec);
-	if (!mixed) return;
-	if (!warn_leaf_band(p, str, nstr, kext, 1)) warn_leaf_band(p, str, nstr, kext, 2);
+	if (!mixed) return 0;
+	return warn_leaf_band(p, str, nstr, kext, 1, ask) || warn_leaf_band(p, str, nstr, kext, 2, ask);
 }
 
 /*
@@ -1619,7 +1624,10 @@ static void gather_target(ppfd_t *p)
 	}
 
 	warn_leaf_off(p, str, nstr, kext);
-	warn_leaf_uniform(p, str, nstr, kext);
+	if (warn_leaf_uniform(p, str, nstr, kext, 0) && (p->canopy.divmany > 0)) {
+		plog(p, "  the canopy was NOT split automatically : leafdiv = %d %d makes too many pieces (%d), which takes long\n",
+			AUTODIV, AUTODIV, p->canopy.divmany);
+	}
 	warn_leaf_shape(p);
 
 	free(str);
@@ -1805,7 +1813,7 @@ static void warn_watt(ppfd_t *p)
 	if (n == 0) return;
 	plog(p, "* WARNING : %d lamp(s) emit more than their electrical input (%.4g W of light from %.4g W); photon efficacy is "
 		"not real (input is per lamp, also in an array)\n", n, p->emit[worst].flux, p->emit[worst].watt);
-	fprintf(stderr, "*** warning : %d lamp(s) emit more light than their electrical input (%.4g W from %.4g W); check "
+	if (!p->canopy.redo) fprintf(stderr, "*** warning : %d lamp(s) emit more light than their electrical input (%.4g W from %.4g W); check "
 		"input <W> (per lamp, also in an array)\n", n, p->emit[worst].flux, p->emit[worst].watt);
 }
 
@@ -1880,7 +1888,7 @@ static void warn_close_lamps(ppfd_t *p)
 			plog(p, "* WARNING : target \"%s\" : a lamp is %.3g m from the plane but the cells are %.3g m wide; "
 				"average / max / uniformity are not resolved (use about %d x %d cells)\n",
 				t->name, dmin, h, (nx > t->nx) ? nx : t->nx, (ny > t->ny) ? ny : t->ny);
-			fprintf(stderr, "*** warning : target \"%s\" : cells are wider than the distance to the nearest lamp; "
+			if (!p->canopy.redo) fprintf(stderr, "*** warning : target \"%s\" : cells are wider than the distance to the nearest lamp; "
 				"average / max / uniformity are not resolved\n", t->name);
 		}
 	}
@@ -1934,7 +1942,7 @@ static void warn_coarse_lamps(ppfd_t *p)
 		if (nu > 0) {
 			plog(p, "* WARNING : target \"%s\" : an area lamp %.3g m from the plane is modelled as points %.3g m apart; "
 				"max / uniformity / average are not resolved (use size <w> <h> %d %d)\n", t->name, wd, ws, nu, nv);
-			fprintf(stderr, "*** warning : target \"%s\" : an area lamp is split too coarsely for its distance to the plane "
+			if (!p->canopy.redo) fprintf(stderr, "*** warning : target \"%s\" : an area lamp is split too coarsely for its distance to the plane "
 				"(try size <w> <h> %d %d)\n", t->name, nu, nv);
 		}
 	}
@@ -2016,7 +2024,29 @@ static int edge_again(ppfd_t *p)
 	return 1;
 }
 
-void solve(ppfd_t *p)
+/*
+leafdiv を書いていない群落で、光のむらが大きく、それが測定面に効くか。1 本のカラムは横に
+一様とみなすので、暗い側も平均の明るさで光る (面を 4 分割して比べると最大で PPFD 28%、
+R:FR 52% ずれる)。割れば光子追跡と 5% 以内になるので、4 x 4 に割って解き直す。
+*/
+static int leaf_uneven(ppfd_t *p)
+{
+	double *kext;
+	strans_t *str;
+	int i, r;
+
+	if (!p->canopy.on || !p->canopy.scatter || p->canopy.divkey || p->canopy.redo || (p->canopy.divmany > 0)) return 0;
+	kext = (double *)xcalloc((size_t)p->nlam, sizeof(double));
+	str = (strans_t *)xmalloc((size_t)MAXSPECT * sizeof(strans_t));
+	for (i = 0; i < p->nlam; i++) kext[i] = canopy_kext(p, i);
+	r = warn_leaf_uniform(p, str, spec_transforms(p, str, MAXSPECT), kext, 1);
+	free(kext);
+	free(str);
+	return r;
+}
+
+/* 1 回分の計算。群落のむらが大きくて割って解き直すべきなら、測定面へ集める前に 1 を返す */
+static int solve_pass(ppfd_t *p)
 {
 	double t0;
 
@@ -2032,7 +2062,7 @@ void solve(ppfd_t *p)
 		mc_solve(p);
 		plog(p, "monte carlo done  (%.2f s)\n", cputime() - t0);
 		source_totals(p);
-		return;
+		return 0;
 	}
 
 	t0 = cputime();
@@ -2084,6 +2114,10 @@ void solve(ppfd_t *p)
 		p->ff_rowsum_err, p->ff_recip_err, cputime() - t0);
 	if (p->canopy.on && p->canopy.scatter) {
 		canopy_setup(p);
+		if (p->canopy.redo) {
+			plog(p, "canopy scatter : leafdiv = %d %d chosen automatically because the canopy is lit unevenly "
+				"(write leafdiv = 1 1 to keep one column)\n", p->canopy.ndivx, p->canopy.ndivy);
+		}
 		if (p->traymany) {
 			plog(p, "canopy scatter : the canopy was NOT split at the edges of the nearby shelves and trays (too many pieces)\n");
 		}
@@ -2152,6 +2186,7 @@ void solve(ppfd_t *p)
 	t0 = cputime();
 	solve_radiosity(p);
 	if (edge_again(p)) solve_radiosity(p);
+	if (leaf_uneven(p)) return 1;
 	plog(p, "radiosity : %d iterations, residual = %.3e  (%.2f s)\n",
 		p->niter, p->resid, cputime() - t0);
 	if (p->nonconv > 0) {
@@ -2168,4 +2203,62 @@ void solve(ppfd_t *p)
 	plog(p, "target planes done  (%.2f s)\n", cputime() - t0);
 
 	energy_balance(p);
+	return 0;
+}
+
+/* 計算で確保した配列を捨てて、入力を読んだ直後の状態 (q) へ戻す */
+static void rewind_solve(ppfd_t *p, const ppfd_t *q)
+{
+	emitter_t *emit = p->emit;      /* 鏡像は後ろに足してあるだけなので、数を戻せば元の並び */
+	void *a[] = {p->patch, p->pcov, p->ff, p->plen, p->ffs, p->plens, p->Ed, p->esub, p->emean, p->B, p->Einc,
+	             p->cdep, p->cdepw, p->cffup, p->cffdn, p->cfdn, p->cfup, p->cbtop, p->cbbot, p->csfr, p->cside,
+	             p->csf, p->csfp, p->csfd, p->csfm, p->csfo, p->cxs, p->cxq, p->cabs, p->cnorm_up, p->cnorm_dn,
+	             p->cgedge, p->cqtop, p->cqbot, p->crtop, p->crbot, p->cxup, p->cxdn, p->cnup, p->cndn};
+	int i;
+
+	for (i = 0; i < (int)(sizeof(a) / sizeof(a[0])); i++) free(a[i]);
+	for (i = 0; i < p->ntarget; i++) {
+		free(p->target[i].E);
+		p->target[i].E = NULL;
+	}
+	*p = *q;
+	p->emit = emit;
+}
+
+void solve(ppfd_t *p)
+{
+	ppfd_t q;
+	const int    n0 = p->nslab;
+	const size_t ns = (size_t)((n0 > 0) ? n0 : 1) * sizeof(cslab_t);
+	cslab_t *slab = (cslab_t *)xmalloc(ns);          /* 割る前の群落 */
+
+	if (n0 > 0) memcpy(slab, p->slab, ns);
+	if (p->canopy.on && p->canopy.scatter && (p->mc_n <= 0) && !p->canopy.divkey) {
+		/* 自動で割れるかを先に試す。片が多いと時間がかかりすぎるので割らない (警告は出る) */
+		int bad;
+		q = *p;
+		p->canopy.ndivx = p->canopy.ndivy = AUTODIV;
+		bad = leaf_divide(p, 1);
+		q.canopy.divmany = (bad || (p->nslab > MAXAUTODIV)) ? p->nslab : 0;
+		free(p->slab);
+		*p = q;
+		p->slab = (cslab_t *)xmalloc(ns);
+		memcpy(p->slab, slab, ns);
+	}
+	q = *p;
+	if (solve_pass(p)) {
+		plog(p, "canopy scatter : uneven light, solving again with leafdiv = %d %d\n\n", AUTODIV, AUTODIV);
+		rewind_solve(p, &q);
+		p->fplog = freopen(FN_LOG, "w", p->fplog);      /* 割る前の計算のログは残さない */
+		if (p->fplog == NULL) {
+			fprintf(stderr, "*** cannot open : %s\n", FN_LOG);
+			exit(1);
+		}
+		memcpy(p->slab, slab, ns);
+		p->canopy.ndivx = p->canopy.ndivy = AUTODIV;
+		p->canopy.redo = 1;
+		if (leaf_divide(p, 0)) exit(1);                 /* 上で試してあるので起きない */
+		solve_pass(p);
+	}
+	free(slab);
 }

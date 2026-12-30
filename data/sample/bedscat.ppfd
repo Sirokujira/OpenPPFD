@@ -32,6 +32,7 @@ spectrum = white4000 sum 450 20 1.0 580 110 2.4 660 20 0.8 730 25 0.3
 led = 0.5 0.5 0.85 1.0 white4000 iso
 canopy = 0.4 0.2 2.0 0.5 leaf
 leafscatter = on
+leafdiv     = 1 1          # 1 本のカラムのまま比べる (書かないと、むらが大きいとき自動で 4 x 4 に割る)
 target = above 0.6 8 8
 target = mid   0.3 8 8
 target = below 0.1 8 8

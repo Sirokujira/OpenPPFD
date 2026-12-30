@@ -1657,6 +1657,92 @@ static const char *single_key[NSINGLE] = {
 	"targetsub", "patchsub", "specbounce", "montecarlo", "leafscatter", "leaflayers", "leafdiv", "title"
 };
 
+/*
+群落を leafdiv の数に割り、減衰重み・段の番号・面に乗っているかを決める (できない置き方なら 1)。
+むらが大きくて自動で割るとき (solve) は、割っていない群落からもう一度呼ぶ。
+*/
+int leaf_divide(ppfd_t *p, int quiet)
+{
+	int j;
+
+	/*
+	leafdiv : 散乱場を横に分けて解く。各スラブを同じ諸元の接するベッドに
+	割るだけで、間の拡散は canopy_exchange が運ぶ。光子追跡は 3 次元で
+	追うので割らない。
+	*/
+	for (j = 0; j < p->nslab; j++) p->slab[j].gn = 1;
+	if (p->canopy.scatter && (p->mc_n <= 0) && ((p->canopy.ndivx * p->canopy.ndivy) > 1)) {
+		const int n0 = p->nslab;
+		cslab_t *q = (cslab_t *)xmalloc((size_t)n0 * p->canopy.ndivx * p->canopy.ndivy * sizeof(cslab_t));
+		int ix, iy, n = 0;
+		for (j = 0; j < n0; j++) {
+			const cslab_t c = p->slab[j];
+			/* 棚・箱で割った片は、割る前の群落を割るのと同じ細かさにする */
+			const int nx = cut_div(p, c.x1 - c.x0, c.gx1 - c.gx0, p->canopy.ndivx);
+			const int ny = cut_div(p, c.y1 - c.y0, c.gy1 - c.gy0, p->canopy.ndivy);
+			for (iy = 0; iy < ny; iy++) {
+				for (ix = 0; ix < nx; ix++) {
+					cslab_t d = c;
+					d.full = 0;
+					d.gn = ((ix == 0) && (iy == 0)) ? (nx * ny) : 0;
+					d.gx0 = c.x0; d.gx1 = c.x1;
+					d.gy0 = c.y0; d.gy1 = c.y1;
+					if (ix > 0)      d.x0 = c.x0 + (((c.x1 - c.x0) * ix) / nx);
+					if (ix < nx - 1) d.x1 = c.x0 + (((c.x1 - c.x0) * (ix + 1)) / nx);
+					if (iy > 0)      d.y0 = c.y0 + (((c.y1 - c.y0) * iy) / ny);
+					if (iy < ny - 1) d.y1 = c.y0 + (((c.y1 - c.y0) * (iy + 1)) / ny);
+					q[n++] = d;
+				}
+			}
+		}
+		free(p->slab);
+		p->slab = q;
+		p->nslab = n;
+	}
+	/*
+	減衰重み。消散係数は基準スラブの k = G_r a_r √(1-ω) のままにして、
+	段ごとの違いを経路長の側へ寄せる (w_r は厳密に 1.0 なので、スラブが
+	1 枚だけの入力は従来と 1 ビットも変わらない)。基準は G a > 0 の
+	最初のスラブ (葉の無い段を先頭に書いても 0 除算にならないように)。
+	*/
+	{
+		int    iref = 0;
+		double ref;
+		for (j = 0; j < p->nslab; j++) {
+			if ((p->slab[j].k0 * p->slab[j].a) > 0.0) { iref = j; break; }
+		}
+		ref = p->slab[iref].k0 * p->slab[iref].a;
+		p->canopy.ztop = p->slab[iref].ztop;
+		p->canopy.zbot = p->slab[iref].zbot;
+		p->canopy.lai  = p->slab[iref].lai;
+		p->canopy.k0   = p->slab[iref].k0;
+		p->canopy.a    = p->slab[iref].a;
+		for (j = 0; j < p->nslab; j++) {
+			/* ref = 0 は全段が葉ゼロ (kext も 0 なので重みは効かない) */
+			p->slab[j].w = (j == iref) ? 1.0 :
+				((ref > 0.0) ? ((p->slab[j].k0 * p->slab[j].a) / ref) : 1.0);
+		}
+	}
+	/*
+	段 (tier) : 同じ高さ範囲に並ぶスラブ (栽培ベッド) を 1 段とする。
+	スラブは ztop の降順なので、同じ高さ範囲のものは並んでいる。
+	*/
+	{
+		int nt = 0;
+		for (j = 0; j < p->nslab; j++) {
+			if ((j > 0) && (fabs(p->slab[j].ztop - p->slab[j - 1].ztop) <= EPS)
+			 && (fabs(p->slab[j].zbot - p->slab[j - 1].zbot) <= EPS)) {
+				p->slab[j].tier = p->slab[j - 1].tier;
+			}
+			else {
+				p->slab[j].tier = nt++;
+			}
+		}
+	}
+	if (p->canopy.scatter && (p->mc_n <= 0) && leafscatter_check(p, quiet)) return 1;
+	return 0;
+}
+
 int input_data(FILE *fp, ppfd_t *p)
 {
 	int    nline = 0, ierr = 0, lineno = 0, ended = 0;
@@ -2351,6 +2437,7 @@ int input_data(FILE *fp, ppfd_t *p)
 		}
 		else if (!strcmp(token[0], "leafdiv")) {
 			/* 群落を横に分けて散乱場を解く数 (既定 1 x 1 : 横に一様) */
+			p->canopy.divkey = 1;
 			p->canopy.ndivx = numi(p, token[2]);
 			p->canopy.ndivy = numi(p, token[3]);
 			if ((p->canopy.ndivx < 1) || (p->canopy.ndivx > 16)) input_bad(p, "leafdiv outside 1..16", token[2]);
@@ -2795,81 +2882,7 @@ int input_data(FILE *fp, ppfd_t *p)
 			}
 		}
 		if (p->canopy.scatter && (p->mc_n <= 0)) split_canopy(p, &cslab);
-		/*
-		leafdiv : 散乱場を横に分けて解く。各スラブを同じ諸元の接するベッドに
-		割るだけで、間の拡散は canopy_exchange が運ぶ。光子追跡は 3 次元で
-		追うので割らない。
-		*/
-		for (j = 0; j < p->nslab; j++) p->slab[j].gn = 1;
-		if (p->canopy.scatter && (p->mc_n <= 0) && ((p->canopy.ndivx * p->canopy.ndivy) > 1)) {
-			const int n0 = p->nslab;
-			cslab_t *q = (cslab_t *)xmalloc((size_t)n0 * p->canopy.ndivx * p->canopy.ndivy * sizeof(cslab_t));
-			int ix, iy, n = 0;
-			for (j = 0; j < n0; j++) {
-				const cslab_t c = p->slab[j];
-				/* 棚・箱で割った片は、割る前の群落を割るのと同じ細かさにする */
-				const int nx = cut_div(p, c.x1 - c.x0, c.gx1 - c.gx0, p->canopy.ndivx);
-				const int ny = cut_div(p, c.y1 - c.y0, c.gy1 - c.gy0, p->canopy.ndivy);
-				for (iy = 0; iy < ny; iy++) {
-					for (ix = 0; ix < nx; ix++) {
-						cslab_t d = c;
-						d.full = 0;
-						d.gn = ((ix == 0) && (iy == 0)) ? (nx * ny) : 0;
-						d.gx0 = c.x0; d.gx1 = c.x1;
-						d.gy0 = c.y0; d.gy1 = c.y1;
-						if (ix > 0)      d.x0 = c.x0 + (((c.x1 - c.x0) * ix) / nx);
-						if (ix < nx - 1) d.x1 = c.x0 + (((c.x1 - c.x0) * (ix + 1)) / nx);
-						if (iy > 0)      d.y0 = c.y0 + (((c.y1 - c.y0) * iy) / ny);
-						if (iy < ny - 1) d.y1 = c.y0 + (((c.y1 - c.y0) * (iy + 1)) / ny);
-						q[n++] = d;
-					}
-				}
-			}
-			free(p->slab);
-			p->slab = q;
-			p->nslab = n;
-		}
-		/*
-		減衰重み。消散係数は基準スラブの k = G_r a_r √(1-ω) のままにして、
-		段ごとの違いを経路長の側へ寄せる (w_r は厳密に 1.0 なので、スラブが
-		1 枚だけの入力は従来と 1 ビットも変わらない)。基準は G a > 0 の
-		最初のスラブ (葉の無い段を先頭に書いても 0 除算にならないように)。
-		*/
-		{
-			int    iref = 0;
-			double ref;
-			for (j = 0; j < p->nslab; j++) {
-				if ((p->slab[j].k0 * p->slab[j].a) > 0.0) { iref = j; break; }
-			}
-			ref = p->slab[iref].k0 * p->slab[iref].a;
-			p->canopy.ztop = p->slab[iref].ztop;
-			p->canopy.zbot = p->slab[iref].zbot;
-			p->canopy.lai  = p->slab[iref].lai;
-			p->canopy.k0   = p->slab[iref].k0;
-			p->canopy.a    = p->slab[iref].a;
-			for (j = 0; j < p->nslab; j++) {
-				/* ref = 0 は全段が葉ゼロ (kext も 0 なので重みは効かない) */
-				p->slab[j].w = (j == iref) ? 1.0 :
-					((ref > 0.0) ? ((p->slab[j].k0 * p->slab[j].a) / ref) : 1.0);
-			}
-		}
-		/*
-		段 (tier) : 同じ高さ範囲に並ぶスラブ (栽培ベッド) を 1 段とする。
-		スラブは ztop の降順なので、同じ高さ範囲のものは並んでいる。
-		*/
-		{
-			int nt = 0;
-			for (j = 0; j < p->nslab; j++) {
-				if ((j > 0) && (fabs(p->slab[j].ztop - p->slab[j - 1].ztop) <= EPS)
-				 && (fabs(p->slab[j].zbot - p->slab[j - 1].zbot) <= EPS)) {
-					p->slab[j].tier = p->slab[j - 1].tier;
-				}
-				else {
-					p->slab[j].tier = nt++;
-				}
-			}
-		}
-		if (p->canopy.scatter && (p->mc_n <= 0) && leafscatter_check(p, 0)) return 1;
+		if (leaf_divide(p, 0)) return 1;
 	}
 
 	/*

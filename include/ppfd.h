@@ -256,6 +256,9 @@ typedef struct {
 	int     scatter;                /* 1 = 散乱をキャビティへ戻す */
 	int     nlayer;                 /* 二流の層数 (leaflayers、既定 8) */
 	int     ndivx, ndivy;           /* 群落を横に分けるカラムの数 (leafdiv、既定 1 x 1) */
+	int     divkey;                 /* 1 : leafdiv が書いてある (無ければ、むらが大きいとき自動で割って解き直す) */
+	int     redo;                   /* 1 : 自動で割って解き直している */
+	int     divmany;                /* 自動で割ると片が多すぎるので割らなかった (割ったときの数) */
 } canopy_t;
 
 /* ---- 解析コンテキスト --------------------------------------------- */
@@ -471,6 +474,7 @@ double  emit_intensity(const ppfd_t *, const emitter_t *, vec3_t);
 
 /* input_data.c */
 int     input_data(FILE *, ppfd_t *);
+int      leaf_divide(ppfd_t *, int);
 int     find_mat(const ppfd_t *, const char *);
 int     find_spec(const ppfd_t *, const char *);
 

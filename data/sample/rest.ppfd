@@ -45,6 +45,7 @@ led = 0.6 0.4 0.95 0.8 white4000 beam 1
 canopy = 0.20 0.0 2.0 0.5 leaf  0.2 0.7 0.15 0.85
 canopy = 0.70 0.50 1.5 0.5 leaf
 leafscatter = on
+leafdiv     = 1 1          # 1 本のカラムのまま比べる (書かないと、むらが大きいとき自動で 4 x 4 に割る)
 target = a_top  0.30 8 8
 target = a_in   0.10 8 8
 target = b_top  0.80 8 8
