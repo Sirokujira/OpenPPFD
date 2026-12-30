@@ -1354,6 +1354,22 @@ static int box_in_slab(const cslab_t *c, const double *lo, const double *hi, dou
 	return 1;
 }
 
+#define TRAY_MIN   0.25    /* 縁で群落を割るトレイの幅の下限 (群落の厚さに対する比) */
+#define MAXTRAYCUT 40      /* トレイの縁で割って増やす片の上限 */
+
+/*
+棚・トレイ (箱・水平な板) が群落のすぐ上か下にあって、その一部にかかるか。すき間が群落の厚さより
+狭いものだけを見る (warn_leaf_shape と同じ)。厚さの 1/4 より細い棒は影がぼけるので割らない。
+*/
+static int tray_near(const cslab_t *c, const double *lo, const double *hi, double tol)
+{
+	const double h = c->ztop - c->zbot;
+
+	if (fmin(hi[0] - lo[0], hi[1] - lo[1]) < TRAY_MIN * h) return 0;
+	if ((fmin(hi[0], c->x1) - fmax(lo[0], c->x0) <= tol) || (fmin(hi[1], c->y1) - fmax(lo[1], c->y0) <= tol)) return 0;
+	return ((lo[2] >= c->ztop - tol) && (lo[2] - c->ztop < h)) || ((hi[2] <= c->zbot + tol) && (c->zbot - hi[2] < h));
+}
+
 /* 群落 c を軸 ax の座標 v で割り、向こう側を *d へ。端なら割らずに 0 */
 static int cut_slab(cslab_t *c, int ax, double v, double tol, cslab_t *d)
 {
@@ -1387,8 +1403,9 @@ static int cut_div(const ppfd_t *p, double w, double w0, int n)
 群落 c を割る面を選ぶ : c の内側を通る箱の面のうち、ほかの箱を横切る数が最も少ないもの。
 同じなら、上下の面、箱の長い辺の端、短い辺の端の順 (薄い仕切りの範囲の外を割らない)。
 割れる面が無ければ 0 (c は全部が箱の中)、箱が通っていなければ -1。
+tray = 1 なら、箱の代わりに上下の近くの棚・トレイ (tray_near) の縁で割る (鉛直な面だけ)。
 */
-static int pick_cut(const ppfd_t *p, const cslab_t *c, double tol, int *bax, double *bv)
+static int pick_cut(const ppfd_t *p, const cslab_t *c, double tol, int tray, int *bax, double *bv)
 {
 	const int no = p->nocc + p->npanel;
 	const double slo[3] = {c->x0, c->y0, c->zbot}, shi[3] = {c->x1, c->y1, c->ztop};
@@ -1396,15 +1413,15 @@ static int pick_cut(const ppfd_t *p, const cslab_t *c, double tol, int *bax, dou
 	int io, k, ax, e, best = -1, any = 0;
 
 	for (io = 0; io < no; io++) {
-		if (!cut_box(p, io, lo, hi) || !box_in_slab(c, lo, hi, tol)) continue;
+		if (!cut_box(p, io, lo, hi) || !(tray ? tray_near(c, lo, hi, tol) : box_in_slab(c, lo, hi, tol))) continue;
 		any = 1;
-		for (ax = 0; ax < 3; ax++) {
+		for (ax = 0; ax < (tray ? 2 : 3); ax++) {
 			for (e = 0; e < 2; e++) {
 				const double v = e ? hi[ax] : lo[ax];
 				int cost = 0;
 				if ((v <= slo[ax] + tol) || (v >= shi[ax] - tol)) continue;
 				for (k = 0; k < no; k++) {
-					if (!cut_box(p, k, l2, h2) || !box_in_slab(c, l2, h2, tol)) continue;
+					if (!cut_box(p, k, l2, h2) || !(tray ? tray_near(c, l2, h2, tol) : box_in_slab(c, l2, h2, tol))) continue;
 					if ((l2[ax] < v - tol) && (h2[ax] > v + tol)) cost += 3;
 				}
 				if (ax < 2) cost += (hi[ax] - lo[ax] >= hi[1 - ax] - lo[1 - ax]) ? 1 : 2;
@@ -1439,7 +1456,7 @@ static void split_canopy(ppfd_t *p, int *cap)
 	}
 	for (m = 0; m < p->nslab; m++) {
 		int r;
-		while ((r = pick_cut(p, &p->slab[m], tol, &ax, &v)) > 0) {
+		while ((r = pick_cut(p, &p->slab[m], tol, 0, &ax, &v)) > 0) {
 			cslab_t c = p->slab[m], d;
 			if (!cut_slab(&c, ax, v, tol, &d)) break;
 			cut = 1;
@@ -1451,6 +1468,34 @@ static void split_canopy(ppfd_t *p, int *cap)
 			cut = 1;
 			p->slab[m--] = p->slab[--p->nslab];
 		}
+	}
+	/*
+	上下の近くの棚・トレイの縁でも割る。1 本のカラムは横に一様とみなすので、割らないと
+	トレイの陰の葉が平均の明るさで光る (トレイの下で PPFD +12%、R:FR -26%)。片が増えすぎるなら
+	割る前へ戻す (warn_leaf_shape が知らせる)。
+	*/
+	{
+		const int n1 = p->nslab;
+		cslab_t *keep = (cslab_t *)xmalloc((size_t)((n1 > 0) ? n1 : 1) * sizeof(cslab_t));
+		memcpy(keep, p->slab, (size_t)n1 * sizeof(cslab_t));
+		for (m = 0; (m < p->nslab) && (p->nslab <= MAXTRAYCUT + n1); m++) {
+			if ((p->slab[m].lai <= 0.0) || (p->slab[m].k0 <= 0.0)) continue;
+			while ((p->nslab <= MAXTRAYCUT + n1) && (pick_cut(p, &p->slab[m], tol, 1, &ax, &v) > 0)) {
+				cslab_t c = p->slab[m], d;
+				if (!cut_slab(&c, ax, v, tol, &d)) break;
+				p->slab[m] = c;
+				APPEND(p->slab, p->nslab, *cap, cslab_t);
+				p->slab[p->nslab++] = d;
+			}
+		}
+		if (p->nslab > MAXTRAYCUT + n1) {
+			memcpy(p->slab, keep, (size_t)n1 * sizeof(cslab_t));
+			p->nslab = n1;
+			p->traymany = 1;
+		}
+		p->ntray = p->nslab - n1;
+		if (p->ntray > 0) cut = 1;
+		free(keep);
 	}
 	if (!cut) return;
 	/* 上から順、同じ高さ範囲の片が並ぶように並べ直す */

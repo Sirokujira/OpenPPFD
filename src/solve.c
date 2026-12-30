@@ -1265,11 +1265,11 @@ static void warn_leaf_uniform(ppfd_t *p, const strans_t *str, int nstr, const do
 		res[6 * j] = sum;
 		for (k = 0; k < 4; k++) res[(6 * j) + 1 + k] = edge[k];
 		res[(6 * j) + 5] = (six && !refl) ? 1.0 : 0.0;
-		for (k = 0; (k < 4) && !split; k++) {
+		for (k = 0; (k < 4) && !split && (p->ntray == 0); k++) {
 			const double r = edge[k] / sum;
 			if (fabs(r - 1.0) > fabs(worst - 1.0)) worst = r;
 		}
-		for (k = 0; (k < 4) && !split; k += 2) {
+		for (k = 0; (k < 4) && !split && (p->ntray == 0); k += 2) {
 			/* 片寄り : 平均との比が小さくても、暗い側の端からは平均の明るさで出る */
 			const double hi = fmax(edge[k], edge[k + 1]), lo = fmin(edge[k], edge[k + 1]);
 			if (hi > skew * lo) skew = (lo > 0.0) ? (hi / lo) : 1e9;
@@ -1284,6 +1284,37 @@ static void warn_leaf_uniform(ppfd_t *p, const strans_t *str, int nstr, const do
 		}
 	}
 	free(E);
+	/*
+	棚・トレイの縁で割った片 : 片の中の明暗を割る前の群落の平均に対する比に直し、群落の幅に
+	占める片の幅を掛ける (片どうしの明暗はカラムが分かれているので数えない)。割って
+	いない群落では幅の比が 1 で、上の判定と同じ。
+	*/
+	for (j = 0; !split && (p->ntray > 0) && (j < p->nslab); j++) {
+		const cslab_t *c = &p->slab[j];
+		const double w[2] = {(c->x1 - c->x0) / (c->gx1 - c->gx0), (c->y1 - c->y0) / (c->gy1 - c->gy0)};
+		double avg = 0.0, area = 0.0;
+		int i, k;
+		if (res[6 * j] <= 0.0) continue;
+		for (i = 0; i < p->nslab; i++) {
+			const cslab_t *b = &p->slab[i];
+			const double a = (b->x1 - b->x0) * (b->y1 - b->y0);
+			if ((fabs(b->gx0 - c->gx0) > EPS) || (fabs(b->gx1 - c->gx1) > EPS) || (fabs(b->gy0 - c->gy0) > EPS)
+			 || (fabs(b->gy1 - c->gy1) > EPS) || (fabs(b->zbot - c->zbot) > EPS) || (fabs(b->ztop - c->ztop) > EPS)) continue;
+			avg += a * res[6 * i];
+			area += a;
+		}
+		avg /= area;
+		for (k = 0; k < 4; k++) {
+			const double r = fmax(0.0, 1.0 + (w[k / 2] * (res[(6 * j) + 1 + k] - res[6 * j]) / avg));
+			if (fabs(r - 1.0) > fabs(worst - 1.0)) worst = r;
+		}
+		for (k = 0; k < 4; k += 2) {
+			const double e0 = res[(6 * j) + 1 + k], e1 = res[(6 * j) + 2 + k];
+			const double q = w[k / 2] * fabs(e1 - e0) / avg;       /* (大 - 小) / 平均 → 大 / 小 */
+			const double t = (q < 2.0) ? ((2.0 + q) / (2.0 - q)) : 1e9;
+			if (t > skew) skew = t;
+		}
+	}
 	/*
 	leafdiv で割ってあれば、区画の端と平均の差を、割る前の群落の平均に対する比に
 	直し、群落の幅に占める区画の幅を掛ける (区画の中の明暗はその幅でしか
@@ -2022,6 +2053,9 @@ void solve(ppfd_t *p)
 		p->ff_rowsum_err, p->ff_recip_err, cputime() - t0);
 	if (p->canopy.on && p->canopy.scatter) {
 		canopy_setup(p);
+		if (p->traymany) {
+			plog(p, "canopy scatter : the canopy was NOT split at the edges of the nearby shelves and trays (too many pieces)\n");
+		}
 		if ((p->nslab == 1) && p->cfree) {
 			plog(p, "canopy scatter : %d layers, buried patches = %d of %d\n", p->canopy.nlayer, p->cnburied, p->npatch);
 		}
@@ -2035,8 +2069,14 @@ void solve(ppfd_t *p)
 			plog(p, "canopy scatter : %d slabs x %d layers, buried patches = %d of %d\n",
 				p->nslab, p->canopy.nlayer, p->cnburied, p->npatch);
 			if (p->ncut > 0) {
-				plog(p, "  %d canopy slabs were split into %d pieces at the shelves, boxes and partitions passing "
-					"through them (leaves inside a box are left out)\n", p->ncut, p->npiece);
+				if (p->npiece - p->ntray > p->ncut) {
+					plog(p, "  %d canopy slabs were split into %d pieces at the shelves, boxes and partitions passing "
+						"through them (leaves inside a box are left out)\n", p->ncut, p->npiece - p->ntray);
+				}
+				if (p->ntray > 0) {
+					plog(p, "  the canopy was split into %d pieces at the edges of the shelves and trays close above or below it\n",
+						p->npiece);
+				}
 			}
 			if (p->cfree) {
 				plog(p, "  light leaving the top and bottom faces is traced through the other beds (no full shelves, "

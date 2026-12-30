@@ -2494,7 +2494,11 @@ sed 's/^array .*/led = 0.1 0.5 0.1 1 g beam 1 dir 0 0 1/' "$WORK/bb4.ppfd" > "$W
 warned "even canopy: silent" bb4.ppfd 'leafscatter\|leaflayers' 0
 warned "too few leaf layers: warned" bb5.ppfd 'leaflayers = 8 is too coarse' 1
 warned "enough leaf layers: silent" bb5b.ppfd 'too coarse' 0
-warned "tray close below the canopy: warned" bb6.ppfd 'shelf or tray' 1
+# 棚・トレイの縁では群落を割って解く (節 (bk))。割らない細い棒は知らせる
+bars=$(awk 'BEGIN {for (i = 0; i < 8; i++) printf "occluder = b%d 0.1 0.9 %.3f %.3f 0.45 0.45 w\\n", i, 0.1 + i*0.1, 0.14 + i*0.1}')
+sed "s/^leafscatter .*/&\n$bars/" "$WORK/bb4.ppfd" > "$WORK/bb6b.ppfd"
+warned "tray close below the canopy: split, silent" bb6.ppfd 'shelf or tray' 0
+warned "thin bars close below the canopy: warned" bb6b.ppfd 'shelf or tray' 1
 warned "vertical plane in the canopy: warned" bb7.ppfd 'tilted plane' 1
 warned "canopy lit unevenly from below: warned" bb8.ppfd 'lit unevenly' 1
 
@@ -2716,7 +2720,7 @@ spectrum = g mono 555
 material = w gray 0.8
 material = leaf gray 0.1 0.05
 wall = all w
-occluder = tray 0.1 1.0 0.1 0.7 0.16 0.16 w
+$(awk 'BEGIN {for (i = 0; i < 8; i++) printf "occluder = b%d 0.1 1.4 %.3f %.3f 0.16 0.16 w\n", i, 0.05 + i*0.09, 0.09 + i*0.09}')
 array = 0.25 0.2 0.55 3 2 0.5 0.4 5 g beam 1
 canopy = 0.4 0.2 2 0.5 leaf
 leafscatter = on
@@ -2725,7 +2729,7 @@ target = low 0.1 4 4
 end
 EOT
 run bd9.ppfd
-chk "tray under a divided canopy: warned once" "$(grep -c 'close below the canopy' "$WORK/ppfd.log")" 1 1e-9
+chk "bars under a divided canopy: warned once" "$(grep -c 'close below the canopy' "$WORK/ppfd.log")" 1 1e-9
 chk "buried wall patches counted once" "$(sed -n 's/.*buried patches = \([0-9]*\) of/\1/p' "$WORK/ppfd.log" | awk '{print ($1 > 0 && $1 <= $2) ? 1 : 0}')" 1 1e-9
 warned "leafdiv = 4 4 is not advised again" bd9.ppfd 'leafdiv = 4 4' 0
 # 赤と遠赤が同じ向きにずれるスペクトル : 比は合っているので警告しない
@@ -2922,7 +2926,9 @@ sed 's/^target .*/occluder = s 0.5 1.1 0.25 0.75 0.17 0.17 d\ntarget = ut 0.05 4
 warned "one-sided light, leafdiv 2 2: warned"  bf7.ppfd  'lit unevenly.*leafdiv = 4 4' 1
 warned "light from below, leafdiv 4 4: warned" bf7b.ppfd 'lit unevenly from below.*(use montecarlo)' 1
 warned "even light, leafdiv 4 4: silent"       bf7c.ppfd 'leafscatter :' 0
-warned "plane under a small tray: warned"      bf7d.ppfd 'shelf or tray close' 1
+sed 's/^occluder .*/occluder = s 0.5 1.1 0.45 0.52 0.17 0.17 d/; s/^target .*/target = ut 0.14 4 4 0.5 1.1 0.45 0.52/' "$WORK/bf7d.ppfd" > "$WORK/bf7e.ppfd"
+warned "plane under a small tray: split, silent" bf7d.ppfd 'shelf or tray close' 0
+warned "plane under a thin bar: warned"        bf7e.ppfd 'shelf or tray close' 1
 # 段数が上限なら、増やすようには勧めない
 { cat "$WORK/bf.inc"; cat <<EOT
 material = m gray 0.05 specular 0.9
@@ -3401,6 +3407,51 @@ for t in top up dn low aisle; do
 	chk "inside: $t PPFD vs MC" "$(awk -F, -v n=$t '$1 == n {print $5}' "$WORK/bj.csv")" "$(sumrow $t 5)" 2.5e-2
 	chk "inside: $t irradiance vs MC" "$(awk -F, -v n=$t '$1 == n {print $14}' "$WORK/bj.csv")" "$(sumrow $t 14)" 2.5e-2
 done
+
+echo "== (bk) trays close above or below a leafscatter canopy (split at their edges) =="
+# 1 本のカラムは横に一様とみなすので、割らないとトレイの陰の葉が平均の明るさで光る (PPFD +12%、R:FR -26%)
+cat > "$WORK/bk.ppfd" <<EOT
+OpenPPFD 1 0
+wavelength = 660 730 70
+chamber = 1.8 1.2 1.6
+patchdiv = 8 8
+targetsub = 2
+leafscatter = on
+material = w gray 0.8
+material = t gray 0.5
+material = leaf table 660:0.06:0.03 730:0.45:0.42
+spectrum = s table 660:1 730:0.5
+wall = all w
+occluder = tray 1.0 1.6 0.1 1.1 0.64 0.66 t
+led = 0.9 0.6 1.5 10 s size 1.2 0.8 6 4
+canopy = 0.6 0.3 3 0.5 leaf 0.3 1.5 0.2 1.0
+target = ut 0.601 6 6 1.0 1.5 0.2 1.0
+target = um 0.45 6 6 1.0 1.5 0.2 1.0
+target = ul 0.299 6 6 1.0 1.5 0.2 1.0
+target = top 0.601 6 6 0.3 1.5 0.2 1.0
+end
+EOT
+run bk.ppfd
+if grep -q 'split into 2 pieces at the edges' "$WORK/ppfd.log"; then echo "tray: split logged -> OK"
+else echo "tray: split logged -> NG" >&2; status=1; fi
+chkabs "tray: closure" "$(logval 'closure error')" 1e-3
+cp "$WORK/ppfd_summary.csv" "$WORK/bk.csv"
+for t in ut um ul top; do cp "$WORK/ppfd_map_$t.csv" "$WORK/map_bk$t.csv"; done
+sed 's/^canopy .*/canopy = 0.6 0.3 3 0.5 leaf 0.3 1.0 0.2 1.0\ncanopy = 0.6 0.3 3 0.5 leaf 1.0 1.5 0.2 1.0/' "$WORK/bk.ppfd" > "$WORK/bkh.ppfd"
+run bkh.ppfd
+chkabs "tray: automatic == split by hand" "$(for t in ut um ul top; do maxdiff map_bk$t.csv ppfd_map_$t.csv; done | sort -g | tail -1)" 1e-9
+sed 's/^end/montecarlo = 4000000 5\nend/' "$WORK/bk.ppfd" > "$WORK/bkm.ppfd"
+run bkm.ppfd
+for t in ut um ul top; do
+	chk "tray: $t PPFD vs MC" "$(awk -F, -v n=$t '$1 == n {print $5}' "$WORK/bk.csv")" "$(sumrow $t 5)" 5e-2
+	chk "tray: $t R:FR vs MC" "$(awk -F, -v n=$t '$1 == n {print $15}' "$WORK/bk.csv")" "$(sumrow $t 15)" 8e-2
+done
+# 片が増えすぎるなら割らずに知らせる
+sed "s/^patchdiv .*/patchdiv = 2 2/; s/^targetsub .*//; s/^occluder .*/$(awk 'BEGIN {for (i = 0; i < 24; i++) printf "occluder = o%d %.2f %.2f %.2f %.2f 0.64 0.64 t\\n", i, 0.35 + (i%6)*0.19, 0.45 + (i%6)*0.19, 0.25 + int(i/6)*0.19, 0.35 + int(i/6)*0.19}')/" "$WORK/bk.ppfd" > "$WORK/bkn.ppfd"
+run bkn.ppfd
+if grep -q 'NOT split at the edges' "$WORK/ppfd.log"; then echo "tray: too many pieces, not split and logged -> OK"
+else echo "tray: too many pieces, not split and logged -> NG" >&2; status=1; fi
+warned "tray: too many pieces, warned" bkn.ppfd 'shelf or tray close' 1
 
 echo
 if [ "$status" -ne 0 ]; then

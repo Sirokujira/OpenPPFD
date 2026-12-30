@@ -20,7 +20,7 @@ V(λ) ではなく McCree 作用曲線、lm ではなく µmol/m²/s。この 2 
 cmake -B build -DCMAKE_BUILD_TYPE=Release
 cmake --build build -j"$(nproc)"
 
-# 検証 : 解析解・SI 定義値との比較 (全 535 判定)
+# 検証 : 解析解・SI 定義値との比較 (全 550 判定)
 sh data/sample/ppfd_check.sh bin/oppfd /tmp/ppfd-check
 # 節を 3 組に分けて同時に流す (判定は同じ。Linux と macOS の CI はこちら)
 sh data/sample/ppfd_check_par.sh bin/oppfd /tmp/ppfd-check 3
@@ -376,6 +376,10 @@ sh data/sample/ppfd_check_par.sh bin/oppfd /tmp/ppfd-check 3
   31 片)。`leafdiv` は割る前の群落を割るのと同じ細かさにする (`cut_div`)。「手で割った群落 = 自動」が
   ビット一致。軸に平行でない板は割れないので弾く (`panel_box_area`)。光子追跡は 3 次元で追うので割らない。
   判定 (ag) (bj) が縛る。
+- **群落のすぐ上下の棚・トレイの縁でも群落を割る** (`tray_near`)。カラムは横に一様とみなすので、割らないと
+  トレイの陰の葉が平均の明るさで光る (PPFD +12〜+95%、R:FR -40%)。対象はすき間が群落の厚さより狭く、幅が厚さの
+  1/4 以上のもの。増える片が `MAXTRAYCUT` を超えるなら割らずにログと警告に出す。割った片のむらの警告は、片の幅を
+  掛けて判定する (`warn_leaf_uniform`)。「手で割った群落 = 自動」がビット一致、光子追跡と 5% 以内。判定 (bk) が縛る。
 - **面に乗った群落の面は「同一平面で向かい合うパッチが重なりの割合で受ける」**
   (`cslab_t.resttop` / `restbot`、`rest_frac`)。群落の上面・下面が床・天井・
   棚板の面・水平な板と同一平面にあると、形態係数は 0 になり、可視率の線分の
