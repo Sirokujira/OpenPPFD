@@ -1169,6 +1169,12 @@ static void warn_leaf_off(ppfd_t *p, const strans_t *str, int nstr, const double
 	free(e);
 }
 
+/* 0 : PPFD、1 : 赤 (600-700 nm)、2 : 遠赤 (700-780 nm) の光量子 */
+static double leaf_band(const ppfd_t *p, const double *E, int band)
+{
+	return (band == 0) ? calc_ppfd(p, E) : ((band == 1) ? calc_bandppf(p, E, 600.0, 700.0) : calc_bandppf(p, E, 700.0, 780.0));
+}
+
 /*
 leafscatter のカラムは横に一様とみなすので、群落の一部だけが照らされていると
 (棚の影が落ちる、広い群落の端だけ明るい) 暗い側の側面からも平均の明るさで
@@ -1195,16 +1201,17 @@ static void leaf_light(const ppfd_t *p, vec3_t x, int six, int refl, const stran
 	free(e);
 }
 
-static void warn_leaf_uniform(ppfd_t *p, const strans_t *str, int nstr, const double *kext)
+static int warn_leaf_band(ppfd_t *p, const strans_t *str, int nstr, const double *kext, int band)
 {
 	enum {NG = 8};
 	const int split = (p->canopy.ndivx * p->canopy.ndivy) > 1;
 	double *E, *res;                        /* res[6 * j] : 平均、4 つの端の明るさ、下・横からの直接光か */
 	char   adv[64];
 	int j, it, sees = 0, side = 0, six = 0, refl = 0;
-	double worst = 1.0, skew = 1.0, chg = 0.0;
+	const char *col = (band == 0) ? "" : ((band == 1) ? " in the red" : " in the far red");
+	double worst = 1.0, skew = 1.0, chg = 0.0, red = 0.0, far = 0.0, par = 0.0;
 
-	if (!p->canopy.on || !p->canopy.scatter) return;
+	if (!p->canopy.on || !p->canopy.scatter) return 0;
 	if (!split) sprintf(adv, "use leafdiv = 4 4 or more");
 	else if ((p->canopy.ndivx >= 16) && (p->canopy.ndivy >= 16)) sprintf(adv, "use montecarlo");
 	else {
@@ -1233,11 +1240,11 @@ static void warn_leaf_uniform(ppfd_t *p, const strans_t *str, int nstr, const do
 				const vec3_t x = v_make(gx0 + ((((k % 8) + 0.4871) / 8) * (gx1 - gx0)),
 				                        gy0 + ((((k / 8) + 0.5113) / 8) * (gy1 - gy0)), 0.5 * (c->ztop + c->zbot));
 				leaf_light(p, x, 0, 0, str, nstr, kext, E);
-				q1 += calc_ppfd(p, E);
+				q1 += leaf_band(p, E, band);
 				leaf_light(p, x, 1, 0, str, nstr, kext, E);
-				q6 += calc_ppfd(p, E);
+				q6 += leaf_band(p, E, band);
 				leaf_light(p, x, 1, 2, str, nstr, kext, E);
-				qr += calc_ppfd(p, E);
+				qr += leaf_band(p, E, band);
 			}
 			if (q1 < 0.2 * q6) six = 1;
 			if (q6 < 0.2 * qr) six = refl = 1;
@@ -1250,7 +1257,12 @@ static void warn_leaf_uniform(ppfd_t *p, const strans_t *str, int nstr, const do
 				                        c->y0 + (((iy + 0.5113) / NG) * (c->y1 - c->y0)), 0.5 * (c->ztop + c->zbot));
 				double q;
 				leaf_light(p, x, six, refl, str, nstr, kext, E);
-				q = calc_ppfd(p, E);
+				q = leaf_band(p, E, band);
+				if (band > 0) {
+					par += leaf_band(p, E, 0);
+					red += leaf_band(p, E, 1);
+					far += leaf_band(p, E, 2);
+				}
 				v[(iy * NG) + ix] = q;
 				sum += q / (NG * NG);
 			}
@@ -1284,6 +1296,10 @@ static void warn_leaf_uniform(ppfd_t *p, const strans_t *str, int nstr, const do
 		}
 	}
 	free(E);
+	if ((band > 0) && ((red < 0.02 * par) || (far < 0.02 * par))) {      /* R:FR が決まらない光 */
+		free(res);
+		return 0;
+	}
 	/*
 	棚・トレイの縁で割った片 : 片の中の明暗を割る前の群落の平均に対する比に直し、群落の幅に
 	占める片の幅を掛ける (片どうしの明暗はカラムが分かれているので数えない)。割って
@@ -1354,41 +1370,56 @@ static void warn_leaf_uniform(ppfd_t *p, const strans_t *str, int nstr, const do
 	}
 	if (side) {
 		free(res);
-		plog(p, "* WARNING : leafscatter : the canopy is lit unevenly from below or from the side; leafdiv is not "
-			"enough for that (use montecarlo)\n");
+		plog(p, "* WARNING : leafscatter : the canopy is lit unevenly%s from below or from the side; leafdiv is not "
+			"enough for that (use montecarlo)\n", col);
 		if (sees) {
-			fprintf(stderr, "*** warning : leafscatter : the canopy is lit unevenly from below or from the side; PPFD and R:FR "
-				"in and around it may be off by 10 %% or more (use montecarlo)\n");
+			fprintf(stderr, "*** warning : leafscatter : the canopy is lit unevenly%s from below or from the side; PPFD and R:FR "
+				"in and around it may be off by 10 %% or more (use montecarlo)\n", col);
 		}
-		return;
+		return 1;
 	}
 	free(res);
 	if ((worst >= 0.7) && (worst <= 1.4)) {
-		if (skew <= 1.4) return;
-		plog(p, "* WARNING : leafscatter : one canopy edge gets %.2f x the light of the opposite edge, but the "
-			"scattered light is treated as uniform in that direction (%s)\n", skew, adv);
+		if (skew <= 1.4) return 0;
+		plog(p, "* WARNING : leafscatter : one canopy edge gets %.2f x the light%s of the opposite edge, but the "
+			"scattered light is treated as uniform in that direction (%s)\n", skew, col, adv);
 		if (sees) {
-			fprintf(stderr, "*** warning : leafscatter : the canopy is lit unevenly (one edge gets %.2f x the light of the "
-				"opposite edge); the light it returns may be off by 10 %% or more (%s)\n", skew, adv);
+			fprintf(stderr, "*** warning : leafscatter : the canopy is lit unevenly%s (one edge gets %.2f x the light of the "
+				"opposite edge); the light it returns may be off by 10 %% or more (%s)\n", col, skew, adv);
 		}
-		return;
+		return 1;
 	}
 	if (split) {
-		plog(p, "* WARNING : leafscatter : the direct light at the edge of a division differs from its mean by %.0f %% of the canopy "
-			"average, but the scattered light is treated as uniform there (%s)\n", chg, adv);
+		plog(p, "* WARNING : leafscatter : the direct light%s at the edge of a division differs from its mean by %.0f %% of the canopy "
+			"average, but the scattered light is treated as uniform there (%s)\n", col, chg, adv);
 		if (sees) {
-			fprintf(stderr, "*** warning : leafscatter : the canopy is lit unevenly (the edge of one division differs from its mean by "
+			fprintf(stderr, "*** warning : leafscatter : the canopy is lit unevenly%s (the edge of one division differs from its mean by "
 				"%.0f %% of the canopy average); R:FR inside and below it and the light it returns may be off by 10 %% or more (%s)\n",
-				chg, adv);
+				col, chg, adv);
 		}
-		return;
+		return 1;
 	}
-	plog(p, "* WARNING : leafscatter : the direct light at a canopy edge is %.2f x the canopy average, but the "
-		"scattered light is treated as uniform across the canopy (%s)\n", worst, adv);
+	plog(p, "* WARNING : leafscatter : the direct light%s at a canopy edge is %.2f x the canopy average, but the "
+		"scattered light is treated as uniform across the canopy (%s)\n", col, worst, adv);
 	if (sees) {
-		fprintf(stderr, "*** warning : leafscatter : the canopy is lit unevenly (edge / average = %.2f); "
-			"R:FR inside and below it and the light it returns may be off by 10 %% or more (%s)\n", worst, adv);
+		fprintf(stderr, "*** warning : leafscatter : the canopy is lit unevenly%s (edge / average = %.2f); "
+			"R:FR inside and below it and the light it returns may be off by 10 %% or more (%s)\n", col, worst, adv);
 	}
+	return 1;
+}
+
+/*
+灯具ごとにスペクトルが違うと、PPFD は一様でも赤や遠赤が片寄り、葉の返す光の R:FR が
+ずれる (左右で灯具が違う部屋で -16%)。PPFD で黙っているときは赤と遠赤でも見る。
+*/
+static void warn_leaf_uniform(ppfd_t *p, const strans_t *str, int nstr, const double *kext)
+{
+	int i, mixed = 0;
+
+	if (warn_leaf_band(p, str, nstr, kext, 0)) return;
+	for (i = 1; i < p->nemit; i++) mixed |= (p->emit[i].ispec != p->emit[0].ispec);
+	if (!mixed) return;
+	if (!warn_leaf_band(p, str, nstr, kext, 1)) warn_leaf_band(p, str, nstr, kext, 2);
 }
 
 /*

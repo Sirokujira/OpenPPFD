@@ -3453,6 +3453,41 @@ if grep -q 'NOT split at the edges' "$WORK/ppfd.log"; then echo "tray: too many 
 else echo "tray: too many pieces, not split and logged -> NG" >&2; status=1; fi
 warned "tray: too many pieces, warned" bkn.ppfd 'shelf or tray close' 1
 
+echo "== (bl) lamps of different colour over a leafscatter canopy : even PPFD, uneven far red =="
+# PPFD は左右で同じでも、遠赤色が片寄ると葉の返す光の R:FR がずれる。PPFD だけを見て黙らない
+cat > "$WORK/bl.ppfd" <<EOT
+OpenPPFD 1 0
+wavelength = 660 730 70
+chamber = 1.8 1.0 1.4
+patchdiv = 6 6
+targetsub = 2
+leafscatter = on
+material = w gray 0.5
+material = leaf table 660:0.06:0.03 730:0.45:0.42
+spectrum = s table 660:1 730:0.8
+spectrum = q table 660:1 730:0.1
+wall = all w
+led = 0.35 0.5 1.3 0 s ppf 30 size 0.6 0.6 4 4
+led = 1.45 0.5 1.3 0 q ppf 30 size 0.6 0.6 4 4
+canopy = 0.5 0.2 3 0.5 leaf 0.2 1.6 0.2 0.8
+sensor = left 0.2 0.8 0.52 0.9 0.8 0.52 0.2 0.2 0.52 4 4
+sensor = right 0.9 0.8 0.52 1.6 0.8 0.52 0.9 0.2 0.52 4 4
+end
+EOT
+sed 's/ q ppf / s ppf /' "$WORK/bl.ppfd" > "$WORK/bl1.ppfd"
+sed 's/^end/leafdiv = 4 4\nend/' "$WORK/bl.ppfd" > "$WORK/bl4.ppfd"
+sed 's/^end/montecarlo = 4000000 5\nend/' "$WORK/bl.ppfd" > "$WORK/blm.ppfd"
+warned "two colours, even PPFD: warned"  bl.ppfd  'lit unevenly in the .*leafdiv = 4 4' 1
+warned "same colour: silent"             bl1.ppfd 'lit unevenly' 0
+warned "two colours, leafdiv 4 4: silent" bl4.ppfd 'lit unevenly' 0
+run bl4.ppfd
+cp "$WORK/ppfd_summary.csv" "$WORK/bl4.csv"
+run blm.ppfd
+for t in left right; do
+	chk "two colours: $t PPFD vs MC" "$(awk -F, -v n=$t '$1 == n {print $5}' "$WORK/bl4.csv")" "$(sumrow $t 5)" 5e-2
+	chk "two colours: $t R:FR vs MC" "$(awk -F, -v n=$t '$1 == n {print $15}' "$WORK/bl4.csv")" "$(sumrow $t 15)" 6e-2
+done
+
 echo
 if [ "$status" -ne 0 ]; then
 	echo "*** PPFD validation FAILED" >&2
