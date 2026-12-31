@@ -1205,6 +1205,27 @@ static void leaf_light(const ppfd_t *p, vec3_t x, int six, int refl, const stran
 }
 
 /*
+下・横からの光が主な群落で、leafdiv で割っても残るずれがあるか。8 x 8 点の明るさ v (反射光も
+数える) の 4 つの端の平均のうち、いちばん暗い端が全体の平均の 0.15 倍を切るかを見る。
+光子追跡と 16 配置で比べると、0.18 倍以上なら 4 分割で比べても 6% 以内、0.09 倍以下では
+暗い側が最大 21% ずれた (8 x 8 に割っても減らない)。明るい端は 4 倍を超えても合う。
+*/
+static int dim_edge(const double *v)
+{
+	double e[4] = {0.0, 0.0, 0.0, 0.0}, sum = 0.0;
+	int k;
+
+	for (k = 0; k < 64; k++) sum += v[k] / 8.0;
+	for (k = 0; k < 8; k++) {
+		e[0] += v[8 * k];
+		e[1] += v[(8 * k) + 7];
+		e[2] += v[k];
+		e[3] += v[56 + k];
+	}
+	return fmin(fmin(e[0], e[1]), fmin(e[2], e[3])) < 0.15 * sum;
+}
+
+/*
 all = 1 なら、上向きの光で判定した群落を 6 方向の直接光の和でも見直す。葉が受けて散乱
 するのは全方向の光なので、上から一様に照らしていても、横からの補光が片寄れば葉の返す光は
 片寄る (上 10 W + 左から 5 W で、群落の中と下の R:FR が左右で +9 / -13% ずれて黙っていた)。
@@ -1213,12 +1234,12 @@ static int warn_leaf_band(ppfd_t *p, const strans_t *str, int nstr, const double
 {
 	enum {NG = 8};
 	const int split = (p->canopy.ndivx * p->canopy.ndivy) > 1;
-	double *E, *res;                        /* res[6 * j] : 平均、4 つの端の明るさ、下・横からの直接光か */
+	double *E, *res;                        /* res[6 * j] : 平均、4 つの端の明るさ、下・横からの直接光か (1 : 暗い端がある、-1 : 無い) */
 	char   adv[64];
 	int j, it, sees = 0, side = 0, six = 0, refl = 0, seen = 0;
 	const char *col = all ? ((band == 0) ? " (all directions)" : ((band == 1) ? " in the red (all directions)" : " in the far red (all directions)"))
 	                      : ((band == 0) ? "" : ((band == 1) ? " in the red" : " in the far red"));
-	double worst = 1.0, skew = 1.0, chg = 0.0, red = 0.0, far = 0.0, par = 0.0;
+	double dim = 0.0, worst = 1.0, skew = 1.0, chg = 0.0, red = 0.0, far = 0.0, par = 0.0;
 
 	if (!p->canopy.on || !p->canopy.scatter) return 0;
 	/* 上からの光が一様なら 4 分割で足りる (光子追跡と 5% 以内。8 分割でも良くならない) ので、勧めるものが無い */
@@ -1245,7 +1266,7 @@ static int warn_leaf_band(ppfd_t *p, const strans_t *str, int nstr, const double
 			*/
 			const double gx0 = (c->gn > 1) ? c->gx0 : c->x0, gx1 = (c->gn > 1) ? c->gx1 : c->x1;
 			const double gy0 = (c->gn > 1) ? c->gy0 : c->y0, gy1 = (c->gn > 1) ? c->gy1 : c->y1;
-			double q1 = 0.0, q6 = 0.0, qr = 0.0;
+			double q1 = 0.0, q6 = 0.0, qr = 0.0, tot[64];
 			six = refl = 0;
 			for (k = 0; k < 64; k++) {
 				const vec3_t x = v_make(gx0 + ((((k % 8) + 0.4871) / 8) * (gx1 - gx0)),
@@ -1253,14 +1274,17 @@ static int warn_leaf_band(ppfd_t *p, const strans_t *str, int nstr, const double
 				leaf_light(p, x, 0, 0, str, nstr, kext, E);
 				q1 += leaf_band(p, E, band);
 				leaf_light(p, x, 1, 0, str, nstr, kext, E);
-				q6 += leaf_band(p, E, band);
+				tot[k] = leaf_band(p, E, band);
+				q6 += tot[k];
 				if (p->B == NULL) continue;             /* 反射光をまだ解いていない (先に判定するとき) */
 				leaf_light(p, x, 1, 2, str, nstr, kext, E);
 				qr += leaf_band(p, E, band);
+				tot[k] += leaf_band(p, E, band);
 			}
 			if (q1 < 0.2 * q6) six = 1;
 			if (q6 < 0.2 * qr) six = refl = 1;
 			if (six) sees = 1;
+			dim = (six && !refl) ? (dim_edge(tot) ? 1.0 : -1.0) : 0.0;
 			seen = six;                             /* 6 方向で判定済み (all = 1 では見直さない) */
 		}
 		if (all && seen) continue;
@@ -1290,7 +1314,7 @@ static int warn_leaf_band(ppfd_t *p, const strans_t *str, int nstr, const double
 		}
 		res[6 * j] = sum;
 		for (k = 0; k < 4; k++) res[(6 * j) + 1 + k] = edge[k];
-		res[(6 * j) + 5] = (six && !refl) ? 1.0 : 0.0;
+		res[(6 * j) + 5] = dim;
 		for (k = 0; (k < 4) && !split && (p->ntray == 0); k++) {
 			const double r = edge[k] / sum;
 			if (fabs(r - 1.0) > fabs(worst - 1.0)) worst = r;
@@ -1353,14 +1377,16 @@ static int warn_leaf_band(ppfd_t *p, const strans_t *str, int nstr, const double
 	for (j = 0; split && (j < p->nslab); j++) {
 		const cslab_t *c = &p->slab[j];
 		double avg = 0.0, ge[4] = {0.0, 0.0, 0.0, 0.0};      /* 割る前の群落の平均と、4 つの端 */
-		int i, k, ng[4] = {0, 0, 0, 0}, sx = 0;
+		int i, k, ng[4] = {0, 0, 0, 0};
 		for (i = 0; i < c->gn; i++) avg += res[6 * (j + i)] / c->gn;
 		if (avg <= 0.0) continue;
+		if (res[(6 * j) + 5] > 0.0) side = 1;
+		/* 下・横からの光でも、暗い端が無ければ 4 分割で足りる (8 分割でも変わらない) */
+		if ((res[(6 * j) + 5] < 0.0) && (p->canopy.ndivx >= 4) && (p->canopy.ndivy >= 4)) continue;
 		for (i = 0; i < c->gn; i++) {
 			const cslab_t *b = &p->slab[j + i];
 			const double  *q = &res[6 * (j + i)];
 			const int on[4] = {b->x0 <= c->gx0, b->x1 >= c->gx1, b->y0 <= c->gy0, b->y1 >= c->gy1};
-			if (q[5] > 0.0) sx = 1;
 			for (k = 0; k < 4; k++) {
 				const double r = 1.0 + ((q[1 + k] - q[0]) / avg / ((k < 2) ? p->canopy.ndivx : p->canopy.ndivy));
 				if (fabs(r - 1.0) > fabs(worst - 1.0)) {
@@ -1372,8 +1398,6 @@ static int warn_leaf_band(ppfd_t *p, const strans_t *str, int nstr, const double
 		}
 		for (k = 0; k < 4; k++) {
 			if (ng[k] > 0) ge[k] /= ng[k];
-			/* 下・横からの光は近くの葉で急に減る。細かく割っても 10% 残る */
-			if (sx && ((ge[k] < 0.7 * avg) || (ge[k] > 1.4 * avg))) side = 1;
 		}
 		for (k = 0; k < 4; k += 2) {
 			/* 4 つ以上に分けてあれば、区画の間のやりとりが片寄りを運ぶ。2 つや 3 つでは足りない */
@@ -1384,11 +1408,11 @@ static int warn_leaf_band(ppfd_t *p, const strans_t *str, int nstr, const double
 	}
 	if (side) {
 		free(res);
-		plog(p, "* WARNING : leafscatter : the canopy is lit unevenly%s from below or from the side; leafdiv is not "
-			"enough for that (use montecarlo)\n", col);
+		plog(p, "* WARNING : leafscatter : the canopy is lit%s from below or from the side and one edge stays dark; leafdiv is not "
+			"enough for that edge (use montecarlo)\n", col);
 		if (sees) {
 			fprintf(stderr, "*** warning : leafscatter : the canopy is lit unevenly%s from below or from the side; PPFD and R:FR "
-				"in and around it may be off by 10 %% or more (use montecarlo)\n", col);
+				"near its dark edge may be off by 10 %% or more (use montecarlo)\n", col);
 		}
 		return 1;
 	}
