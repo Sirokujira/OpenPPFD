@@ -19,7 +19,7 @@ solve.c
 #include "ppfd.h"
 
 #define AUTODIV    4       /* むらが大きいときに自動で割る数 (1 辺) */
-#define MAXAUTODIV 64      /* 自動で割ったときの片の数の上限 */
+#define MAXAUTODIV 512     /* 自動で割ったときの片の数の上限 (32 ベッド。20 ベッドで計算時間は 1.7 倍) */
 
 /* 測定面の各セルで直接光 + 壁からの間接光を合成する */
 /*
@@ -1246,6 +1246,7 @@ static int warn_leaf_band(ppfd_t *p, const strans_t *str, int nstr, const double
 				q1 += leaf_band(p, E, band);
 				leaf_light(p, x, 1, 0, str, nstr, kext, E);
 				q6 += leaf_band(p, E, band);
+				if (p->B == NULL) continue;             /* 反射光をまだ解いていない (先に判定するとき) */
 				leaf_light(p, x, 1, 2, str, nstr, kext, E);
 				qr += leaf_band(p, E, band);
 			}
@@ -2109,6 +2110,9 @@ static int solve_pass(ppfd_t *p)
 		}
 	}
 
+	setup_images(p);
+	/* 直接光だけでむらが大きいと分かれば、形態係数などの重い計算をする前に割る */
+	if (leaf_uneven(p)) return 1;
 	setup_ff(p);
 	plog(p, "form factor : row sum error = %.3e, reciprocity error = %.3e  (%.2f s)\n",
 		p->ff_rowsum_err, p->ff_recip_err, cputime() - t0);
@@ -2172,7 +2176,6 @@ static int solve_pass(ppfd_t *p)
 			p->nocc, p->npanel, p->ff_npartial, p->ff_nblind);
 	}
 
-	setup_images(p);
 	if (p->canopy.on && p->canopy.scatter) canopy_edge(p, NULL);
 	if (p->nimage > 0) {
 		plog(p, "specular : %d mirror images (%d bounces), truncated flux = %.3e W\n",

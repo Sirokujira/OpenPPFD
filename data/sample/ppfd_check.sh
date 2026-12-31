@@ -3557,8 +3557,35 @@ run bme.ppfd
 if grep -q 'chosen automatically' "$WORK/ppfd.log"; then echo "even light: not split -> NG" >&2; status=1
 else echo "even light: not split -> OK"; fi
 chkabs "even light == leafdiv = 1 1" "$(for t in low ul ur; do maxdiff map_bm$t.csv ppfd_map_$t.csv; done | sort -g | tail -1)" 1e-12
-# 割ると片が多すぎる群落 (5 ベッド x 16) は割らずに知らせる
-sed "s/^patchdiv .*/patchdiv = 3 3/; s/^canopy .*/$(awk 'BEGIN {for (i = 0; i < 5; i++) printf "canopy = 0.5 0.25 3 0.5 leaf %.2f %.2f 0.15 0.75\\n", 0.1 + 0.3 * i, 0.3 + 0.3 * i}')/" "$WORK/bm.ppfd" > "$WORK/bmn.ppfd"
+# 5 ベッドの列 (80 片)。ベッドごとに片側だけ照らす。以前は片が多いとして割らず、明るい側と暗い側がずれた
+cat > "$WORK/bm5.ppfd" <<EOT
+OpenPPFD 1 0
+wavelength = 660 730 70
+chamber = 3.1 0.9 0.9
+patchdiv = 8 5
+targetsub = 2
+leafscatter = on
+material = w gray 0.4
+material = leaf table 660:0.06:0.03 730:0.45:0.42
+spectrum = s table 660:1 730:0.5
+wall = all w
+$(awk 'BEGIN {for (i = 0; i < 5; i++) printf "canopy = 0.4 0.15 2.5 0.5 leaf %.1f %.1f 0.15 0.75\nled = %.2f 0.45 0.8 10 s beam 12\n", 0.1 + 0.6 * i, 0.6 + 0.6 * i, 0.2 + 0.6 * i}')
+sensor = ul 1.3 0.75 0.42 1.55 0.75 0.42 1.3 0.15 0.42 3 6
+sensor = ur 1.55 0.75 0.42 1.8 0.75 0.42 1.55 0.15 0.42 3 6
+end
+EOT
+sed 's/^end/montecarlo = 6000000 5\nend/' "$WORK/bm5.ppfd" > "$WORK/bm5m.ppfd"
+warned "five beds: no warning left" bm5.ppfd 'lit unevenly' 0
+if grep -q 'chosen automatically' "$WORK/ppfd.log"; then echo "five beds: split -> OK"
+else echo "five beds: split -> NG" >&2; status=1; fi
+cp "$WORK/ppfd_summary.csv" "$WORK/bm5.csv"
+run bm5m.ppfd
+for t in ul ur; do
+	chk "five beds: $t PPFD vs MC" "$(awk -F, -v n=$t '$1 == n {print $5}' "$WORK/bm5.csv")" "$(sumrow $t 5)" 6e-2
+	chk "five beds: $t R:FR vs MC" "$(awk -F, -v n=$t '$1 == n {print $15}' "$WORK/bm5.csv")" "$(sumrow $t 15)" 6e-2
+done
+# 割ると片が多すぎる群落 (33 ベッド x 16) は割らずに知らせる
+sed "s/^patchdiv .*/patchdiv = 2 2/; s/^targetsub .*//; /^wall = xmax/d; /^target /d; /^sensor = ur/d; s/3 4$/1 2/; s/4 4$/2 2/; s/^canopy .*/$(awk 'BEGIN {for (i = 0; i < 33; i++) printf "canopy = 0.5 0.25 3 0.5 leaf %.3f %.3f %.2f %.2f\\n", 0.1 + 0.12 * (i % 11), 0.2 + 0.12 * (i % 11), 0.1 + 0.25 * int(i / 11), 0.3 + 0.25 * int(i / 11)}')/" "$WORK/bm.ppfd" > "$WORK/bmn.ppfd"
 warned "too many pieces: not split, warned" bmn.ppfd 'lit unevenly' 1
 if grep -q 'NOT split automatically' "$WORK/ppfd.log"; then echo "too many pieces: logged -> OK"
 else echo "too many pieces: logged -> NG" >&2; status=1; fi

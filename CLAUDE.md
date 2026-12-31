@@ -20,7 +20,7 @@ V(λ) ではなく McCree 作用曲線、lm ではなく µmol/m²/s。この 2 
 cmake -B build -DCMAKE_BUILD_TYPE=Release
 cmake --build build -j"$(nproc)"
 
-# 検証 : 解析解・SI 定義値との比較 (全 571 判定)
+# 検証 : 解析解・SI 定義値との比較 (全 577 判定)
 sh data/sample/ppfd_check.sh bin/oppfd /tmp/ppfd-check
 # 節を 4 個ずつ同時に流す (判定は同じ。3 OS の CI はこちら)
 sh data/sample/ppfd_check_par.sh bin/oppfd /tmp/ppfd-check 4
@@ -553,8 +553,10 @@ sh data/sample/ppfd_check_par.sh bin/oppfd /tmp/ppfd-check 4
   `leaf_uneven` → `rewind_solve` → `leaf_divide`)。判定は警告と同じ式 (`ask`) で、「手で書いた `leafdiv = 4 4` と
   ビット一致」が縛る。解き直しは入力を読んだ直後の状態へ戻す : 計算で確保する配列を足したら `rewind_solve` の
   一覧にも足す (足さないと漏れるだけで値は変わらないが、`p->emit` のように入力の配列を伸ばすものは数を戻さないと
-  鏡像の灯具を二重に数える)。1 回目の標準エラーの警告は 2 回目には出さない (`redo`)。`MAXAUTODIV` 片を超えるなら
-  割らずに警告する。`leafdiv = 1 1` は割らない印なので、1 本のカラムを前提にした検証 (2 倍の箱との等価など) には
+  鏡像の灯具を二重に数える)。1 回目の標準エラーの警告は 2 回目には出さない (`redo`)。`MAXAUTODIV` 片 (512、33 ベッド) を超えるなら
+  割らずに警告する。上限を小さくしない : 以前の 64 片では 5 ベッド以上の多段ラックが割られず、4 分割で PPFD ±19%・
+  R:FR -18% ずれた (時間は影の計算が大半で、割っても増えにくい)。判定は、形態係数を計算する前に直接光だけで 1 度、
+  反射光まで解いてからもう 1 度行う (先に分かれば重い計算を捨てずに済む。`setup_images` はそのため `setup_ff` より前)。`leafdiv = 1 1` は割らない印なので、1 本のカラムを前提にした検証 (2 倍の箱との等価など) には
   必ず書く。判定 (bm) が縛る。
 - **群落のむらは PPFD だけでなく赤と遠赤でも見る** (`warn_leaf_band`)。灯具ごとにスペクトルが違うと、PPFD は
   一様でも遠赤が片寄り、葉の返す光の R:FR がずれる (左右で灯具が違う部屋で -16%、警告なし)。むらの確認は面全体の
