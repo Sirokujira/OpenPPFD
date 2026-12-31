@@ -3634,6 +3634,42 @@ run bne.ppfd
 if grep -q 'chosen automatically' "$WORK/ppfd.log"; then echo "no side lamp: not split -> NG" >&2; status=1
 else echo "no side lamp: not split -> OK"; fi
 
+echo "== (bo) leafscatter canopy lit only from the side : warned only when one edge stays dark =="
+# 白い壁なら反射光が暗い側を埋めるので、4 x 4 で足りる (以前は「10% 以上ずれる」と必ず警告していた)。
+# 暗い壁では暗い側が 8 x 8 でも 20% 前後ずれるので警告する
+cat > "$WORK/bo.ppfd" <<EOT
+OpenPPFD 1 0
+wavelength = 660 730 70
+chamber = 1.6 1.0 1.2
+patchdiv = 6 6
+targetsub = 2
+leafscatter = on
+material = w gray 0.8
+material = d gray 0.1
+material = leaf table 660:0.06:0.03 730:0.45:0.42
+spectrum = s table 660:1 730:0.5
+wall = all w
+led = 0.05 0.5 0.35 20 s dir 1 0 0
+canopy = 0.5 0.2 1.5 0.5 leaf 0.2 1.4 0.2 0.8
+target = ml 0.35 6 6 0.2 0.8 0.2 0.8
+target = mr 0.35 6 6 0.8 1.4 0.2 0.8
+target = ll 0.199 6 6 0.2 0.8 0.2 0.8
+target = lr 0.199 6 6 0.8 1.4 0.2 0.8
+end
+EOT
+sed 's/^wall = all w/wall = all d/' "$WORK/bo.ppfd" > "$WORK/bod.ppfd"
+sed 's/^end/montecarlo = 4000000 5\nend/' "$WORK/bo.ppfd" > "$WORK/bom.ppfd"
+warned "side light, dark walls: warned" bod.ppfd 'from below or from the side.*(use montecarlo)' 1
+warned "side light, white walls: silent" bo.ppfd 'leafscatter :' 0
+if grep -q 'chosen automatically' "$WORK/ppfd.log"; then echo "side light: split automatically -> OK"
+else echo "side light: split automatically -> NG" >&2; status=1; fi
+cp "$WORK/ppfd_summary.csv" "$WORK/bo.csv"
+run bom.ppfd
+for t in ml mr ll lr; do
+	chk "side light: $t PPFD vs MC" "$(awk -F, -v n=$t '$1 == n {print $5}' "$WORK/bo.csv")" "$(sumrow $t 5)" 5e-2
+	chk "side light: $t R:FR vs MC" "$(awk -F, -v n=$t '$1 == n {print $15}' "$WORK/bo.csv")" "$(sumrow $t 15)" 6e-2
+done
+
 echo
 if [ "$status" -ne 0 ]; then
 	echo "*** PPFD validation FAILED" >&2
