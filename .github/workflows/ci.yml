@@ -13,7 +13,7 @@ on:
 jobs:
   build-linux:
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 25
     permissions:
       contents: write   # タグ push 時の Release 添付に使用
     steps:
@@ -33,7 +33,7 @@ jobs:
           cmake --build build-warn -j"$(nproc)"
 
       - name: Validation tests (analytic solutions)
-        run: sh data/sample/ppfd_check.sh "$GITHUB_WORKSPACE/bin/oppfd" /tmp/ppfd-check
+        run: sh data/sample/ppfd_check_par.sh "$GITHUB_WORKSPACE/bin/oppfd" /tmp/ppfd-check 4
 
       - name: Upload binaries (artifact)
         uses: actions/upload-artifact@v4
@@ -125,7 +125,7 @@ jobs:
 
       - name: Validation tests (analytic solutions)
         shell: bash
-        run: sh data/sample/ppfd_check.sh "$GITHUB_WORKSPACE/bin/oppfd.exe" /tmp/ppfd-check
+        run: sh data/sample/ppfd_check_par.sh "$GITHUB_WORKSPACE/bin/oppfd.exe" /tmp/ppfd-check 4
 
       - name: Upload binaries (artifact)
         uses: actions/upload-artifact@v4

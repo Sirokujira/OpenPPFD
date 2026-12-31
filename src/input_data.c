@@ -1314,6 +1314,204 @@ static void warn_unknown_key(ppfd_t *p, const char *key, int line)
 	input_warn(p, msg);
 }
 
+/* 遮蔽物 io (nocc 以上は板) の外接箱。軸に平行な箱・長方形でなければ 0 */
+static int cut_box(const ppfd_t *p, int io, double *lo, double *hi)
+{
+	if (io < p->nocc) {
+		const occluder_t *o = &p->occ[io];
+		lo[0] = o->x0; lo[1] = o->y0; lo[2] = o->z0;
+		hi[0] = o->x1; hi[1] = o->y1; hi[2] = o->z1;
+	}
+	else {
+		const panel_t *q = &p->panel[io - p->nocc];
+		const double org[3] = {q->org.x, q->org.y, q->org.z};
+		const double eu[3] = {q->eu.x, q->eu.y, q->eu.z}, ev[3] = {q->ev.x, q->ev.y, q->ev.z};
+		const double tol = 1e-12 * (p->Lx + p->Ly + p->Lz);
+		int ax, nu = 0, nv = 0;
+		for (ax = 0; ax < 3; ax++) {
+			nu += (fabs(eu[ax]) > tol);
+			nv += (fabs(ev[ax]) > tol);
+			lo[ax] = org[ax] + fmin(eu[ax], 0.0) + fmin(ev[ax], 0.0);
+			hi[ax] = org[ax] + fmax(eu[ax], 0.0) + fmax(ev[ax], 0.0);
+		}
+		if ((nu != 1) || (nv != 1)) return 0;
+	}
+	return 1;
+}
+
+/* 箱 (厚さ 0 の向きがあってもよい) が群落の内側を通るか */
+static int box_in_slab(const cslab_t *c, const double *lo, const double *hi, double tol)
+{
+	const double slo[3] = {c->x0, c->y0, c->zbot}, shi[3] = {c->x1, c->y1, c->ztop};
+	int ax;
+
+	for (ax = 0; ax < 3; ax++) {
+		if (hi[ax] - lo[ax] <= 1e-12) {
+			if (!((lo[ax] > slo[ax] + tol) && (lo[ax] < shi[ax] - tol))) return 0;
+		}
+		else if (fmin(hi[ax], shi[ax]) - fmax(lo[ax], slo[ax]) <= tol) return 0;
+	}
+	return 1;
+}
+
+#define TRAY_MIN   0.25    /* 縁で群落を割るトレイの幅の下限 (群落の厚さに対する比) */
+#define MAXTRAYCUT 40      /* トレイの縁で割って増やす片の上限 */
+
+/*
+棚・トレイ (箱・水平な板) が群落のすぐ上か下にあって、その一部にかかるか。すき間が群落の厚さより
+狭いものだけを見る (warn_leaf_shape と同じ)。厚さの 1/4 より細い棒は影がぼけるので割らない。
+*/
+static int tray_near(const cslab_t *c, const double *lo, const double *hi, double tol)
+{
+	const double h = c->ztop - c->zbot;
+
+	if (fmin(hi[0] - lo[0], hi[1] - lo[1]) < TRAY_MIN * h) return 0;
+	if ((fmin(hi[0], c->x1) - fmax(lo[0], c->x0) <= tol) || (fmin(hi[1], c->y1) - fmax(lo[1], c->y0) <= tol)) return 0;
+	return ((lo[2] >= c->ztop - tol) && (lo[2] - c->ztop < h)) || ((hi[2] <= c->zbot + tol) && (c->zbot - hi[2] < h));
+}
+
+/* 群落 c を軸 ax の座標 v で割り、向こう側を *d へ。端なら割らずに 0 */
+static int cut_slab(cslab_t *c, int ax, double v, double tol, cslab_t *d)
+{
+	const double lo = (ax == 0) ? c->x0 : ((ax == 1) ? c->y0 : c->zbot);
+	const double hi = (ax == 0) ? c->x1 : ((ax == 1) ? c->y1 : c->ztop);
+
+	if ((v <= lo + tol) || (v >= hi - tol)) return 0;
+	*d = *c;
+	if (ax == 0)      { c->x1 = v; d->x0 = v; }
+	else if (ax == 1) { c->y1 = v; d->y0 = v; }
+	else {
+		c->ztop = v;
+		d->zbot = v;
+		c->lai = c->a * (c->ztop - c->zbot);
+		d->lai = d->a * (d->ztop - d->zbot);
+	}
+	if (ax < 2) c->full = d->full = 0;
+	return 1;
+}
+
+/* 割った片 (幅 w、割る前の幅 w0) を leafdiv = n で割る数 */
+static int cut_div(const ppfd_t *p, double w, double w0, int n)
+{
+	int k;
+	if ((p->ncut == 0) || (w >= w0 * (1.0 - 1e-9))) return n;
+	k = (int)ceil(((n * w) / w0) - 0.25);           /* 端数の細い片を作りすぎない */
+	return (k < 1) ? 1 : ((k > n) ? n : k);
+}
+
+/*
+群落 c を割る面を選ぶ : c の内側を通る箱の面のうち、ほかの箱を横切る数が最も少ないもの。
+同じなら、上下の面、箱の長い辺の端、短い辺の端の順 (薄い仕切りの範囲の外を割らない)。
+割れる面が無ければ 0 (c は全部が箱の中)、箱が通っていなければ -1。
+tray = 1 なら、箱の代わりに上下の近くの棚・トレイ (tray_near) の縁で割る (鉛直な面だけ)。
+*/
+static int pick_cut(const ppfd_t *p, const cslab_t *c, double tol, int tray, int *bax, double *bv)
+{
+	const int no = p->nocc + p->npanel;
+	const double slo[3] = {c->x0, c->y0, c->zbot}, shi[3] = {c->x1, c->y1, c->ztop};
+	double lo[3], hi[3], l2[3], h2[3];
+	int io, k, ax, e, best = -1, any = 0;
+
+	for (io = 0; io < no; io++) {
+		if (!cut_box(p, io, lo, hi) || !(tray ? tray_near(c, lo, hi, tol) : box_in_slab(c, lo, hi, tol))) continue;
+		any = 1;
+		for (ax = 0; ax < (tray ? 2 : 3); ax++) {
+			for (e = 0; e < 2; e++) {
+				const double v = e ? hi[ax] : lo[ax];
+				int cost = 0;
+				if ((v <= slo[ax] + tol) || (v >= shi[ax] - tol)) continue;
+				for (k = 0; k < no; k++) {
+					if (!cut_box(p, k, l2, h2) || !(tray ? tray_near(c, l2, h2, tol) : box_in_slab(c, l2, h2, tol))) continue;
+					if ((l2[ax] < v - tol) && (h2[ax] > v + tol)) cost += 3;
+				}
+				if (ax < 2) cost += (hi[ax] - lo[ax] >= hi[1 - ax] - lo[1 - ax]) ? 1 : 2;
+				if ((best < 0) || (cost < best)) {
+					best = cost;
+					*bax = ax;
+					*bv = v;
+				}
+			}
+		}
+	}
+	return any ? (best >= 0) : -1;
+}
+
+/*
+群落の中を通る棚・箱・仕切り (軸に平行なもの) の面で群落を割る。散乱場のカラムは中に
+遮るものを持てないが、割れば棚に乗った段・仕切りに接したベッドとして解ける。葉面積密度は
+変えず、箱の中に入る葉は除く (光が届かない)。片の数が計算時間を決めるので、ほかの箱を
+切らない面から順に割る (全部の箱の高さで層に割ると、箱 3 個で 31 片になる。この順なら 14 片)。
+*/
+static void split_canopy(ppfd_t *p, int *cap)
+{
+	const double tol = 1e-9 * (p->Lx + p->Ly + p->Lz);
+	const int n0 = p->nslab;
+	int j, m, ax = 0, cut = 0;
+	double v = 0.0;
+
+	for (j = 0; j < n0; j++) {
+		cslab_t *c = &p->slab[j];
+		c->gx0 = c->x0; c->gx1 = c->x1;                 /* 割る前の範囲 (leafdiv の細かさに使う) */
+		c->gy0 = c->y0; c->gy1 = c->y1;
+	}
+	for (m = 0; m < p->nslab; m++) {
+		int r;
+		while ((r = pick_cut(p, &p->slab[m], tol, 0, &ax, &v)) > 0) {
+			cslab_t c = p->slab[m], d;
+			if (!cut_slab(&c, ax, v, tol, &d)) break;
+			cut = 1;
+			p->slab[m] = c;
+			APPEND(p->slab, p->nslab, *cap, cslab_t);
+			p->slab[p->nslab++] = d;
+		}
+		if (r == 0) {                                   /* 全部が箱の中 */
+			cut = 1;
+			p->slab[m--] = p->slab[--p->nslab];
+		}
+	}
+	/*
+	上下の近くの棚・トレイの縁でも割る。1 本のカラムは横に一様とみなすので、割らないと
+	トレイの陰の葉が平均の明るさで光る (トレイの下で PPFD +12%、R:FR -26%)。片が増えすぎるなら
+	割る前へ戻す (warn_leaf_shape が知らせる)。
+	*/
+	{
+		const int n1 = p->nslab;
+		cslab_t *keep = (cslab_t *)xmalloc((size_t)((n1 > 0) ? n1 : 1) * sizeof(cslab_t));
+		memcpy(keep, p->slab, (size_t)n1 * sizeof(cslab_t));
+		for (m = 0; (m < p->nslab) && (p->nslab <= MAXTRAYCUT + n1); m++) {
+			if ((p->slab[m].lai <= 0.0) || (p->slab[m].k0 <= 0.0)) continue;
+			while ((p->nslab <= MAXTRAYCUT + n1) && (pick_cut(p, &p->slab[m], tol, 1, &ax, &v) > 0)) {
+				cslab_t c = p->slab[m], d;
+				if (!cut_slab(&c, ax, v, tol, &d)) break;
+				p->slab[m] = c;
+				APPEND(p->slab, p->nslab, *cap, cslab_t);
+				p->slab[p->nslab++] = d;
+			}
+		}
+		if (p->nslab > MAXTRAYCUT + n1) {
+			memcpy(p->slab, keep, (size_t)n1 * sizeof(cslab_t));
+			p->nslab = n1;
+			p->traymany = 1;
+		}
+		p->ntray = p->nslab - n1;
+		if (p->ntray > 0) cut = 1;
+		free(keep);
+	}
+	if (!cut) return;
+	/* 上から順、同じ高さ範囲の片が並ぶように並べ直す */
+	for (j = 1; j < p->nslab; j++) {
+		const cslab_t t = p->slab[j];
+		for (m = j - 1; m >= 0; m--) {
+			const cslab_t *q = &p->slab[m];
+			if ((q->ztop > t.ztop + EPS) || ((fabs(q->ztop - t.ztop) <= EPS) && (q->zbot >= t.zbot - EPS))) break;
+			p->slab[m + 1] = p->slab[m];
+		}
+		p->slab[m + 1] = t;
+	}
+	p->ncut = n0;
+	p->npiece = p->nslab;
+}
+
 /*
 leafscatter = on で計算できる置き方か (できなければ理由を書いて 1)。quiet は、警告が
 leafscatter を勧めてよいかを確かめるときに使う (leafscatter_allowed)。
@@ -1337,12 +1535,10 @@ static int leafscatter_check(ppfd_t *p, int quiet)
 	*/
 	const int zmir = (p->mat[p->wallmat[4]].rhos > 0.0) || (p->mat[p->wallmat[5]].rhos > 0.0);
 	/*
-	群落の中を通る遮蔽物・斜めの板は弾く。散乱場はスラブごとに 1 本の鉛直
-	カラムで、カラムの中に遮るものを持たないので、群落を横切る棚板があると
-	散乱光がカラムの中を通って棚板の向こうへ出る (光源が棚板の下だけでも
-	上の測定面に 0.11 umol/m2/s)。棚板の高さで群落を 2 枚に割れば段として
-	正しく扱える (面が棚板に乗る : 検証 (ad))。光子追跡 (montecarlo) は
-	群落を 3 次元で追うのでこの制限は無い。
+	群落の中を通る斜めの板は弾く。散乱場はスラブごとに 1 本の鉛直カラムで、
+	カラムの中に遮るものを持たないので、散乱光が板の向こうへ出る。軸に平行な
+	箱・板は、その面で群落を割って (split_canopy) カラムの外へ出してある。
+	光子追跡 (montecarlo) は群落を 3 次元で追うのでこの制限は無い。
 	*/
 	{
 		const double tol = 1e-9 * (p->Lx + p->Ly + p->Lz);
@@ -1350,31 +1546,10 @@ static int leafscatter_check(ppfd_t *p, int quiet)
 		for (j = 0; j < p->nslab; j++) {
 			const cslab_t *c = &p->slab[j];
 			const double slo[3] = {c->x0, c->y0, c->zbot}, shi[3] = {c->x1, c->y1, c->ztop};
-			for (io = 0; io < p->nocc; io++) {
-				const occluder_t *o = &p->occ[io];
-				const double lo[3] = {o->x0, o->y0, o->z0}, hi[3] = {o->x1, o->y1, o->z1};
-				int ax, in = 1;
-				for (ax = 0; ax < 3; ax++) {
-					if (hi[ax] - lo[ax] <= 1e-12) {
-						/* 厚さ 0 の向き : 板の平面が群落の内側を通るか */
-						if (!((lo[ax] > slo[ax] + tol) && (lo[ax] < shi[ax] - tol))) in = 0;
-					}
-					else {
-						const double w = ((hi[ax] < shi[ax]) ? hi[ax] : shi[ax]) - ((lo[ax] > slo[ax]) ? lo[ax] : slo[ax]);
-						if (w <= tol) in = 0;
-					}
-				}
-				if (in) {
-					if (!quiet) fprintf(stderr, "*** leafscatter : occluder \"%s\" passes through the canopy z = %g..%g\n",
-						o->name, c->zbot, c->ztop);
-					if (!quiet) fprintf(stderr, "    (split the canopy at the occluder into separate canopy lines, "
-						"or use montecarlo)\n");
-					return 1;
-				}
-			}
 			for (io = 0; io < p->npanel; io++) {
 				double ilo[3], ihi[3];
 				int ax;
+				if (cut_box(p, p->nocc + io, ihi, ilo)) continue;      /* 軸に平行な長方形は split_canopy が割る */
 				for (ax = 0; ax < 3; ax++) {
 					ilo[ax] = slo[ax] + tol;
 					ihi[ax] = shi[ax] - tol;
@@ -1481,6 +1656,92 @@ static const char *single_key[NSINGLE] = {
 	"wavelength", "actionspectrum", "chamber", "patchdiv", "photoperiod", "solver", "quadrature",
 	"targetsub", "patchsub", "specbounce", "montecarlo", "leafscatter", "leaflayers", "leafdiv", "title"
 };
+
+/*
+群落を leafdiv の数に割り、減衰重み・段の番号・面に乗っているかを決める (できない置き方なら 1)。
+むらが大きくて自動で割るとき (solve) は、割っていない群落からもう一度呼ぶ。
+*/
+int leaf_divide(ppfd_t *p, int quiet)
+{
+	int j;
+
+	/*
+	leafdiv : 散乱場を横に分けて解く。各スラブを同じ諸元の接するベッドに
+	割るだけで、間の拡散は canopy_exchange が運ぶ。光子追跡は 3 次元で
+	追うので割らない。
+	*/
+	for (j = 0; j < p->nslab; j++) p->slab[j].gn = 1;
+	if (p->canopy.scatter && (p->mc_n <= 0) && ((p->canopy.ndivx * p->canopy.ndivy) > 1)) {
+		const int n0 = p->nslab;
+		cslab_t *q = (cslab_t *)xmalloc((size_t)n0 * p->canopy.ndivx * p->canopy.ndivy * sizeof(cslab_t));
+		int ix, iy, n = 0;
+		for (j = 0; j < n0; j++) {
+			const cslab_t c = p->slab[j];
+			/* 棚・箱で割った片は、割る前の群落を割るのと同じ細かさにする */
+			const int nx = cut_div(p, c.x1 - c.x0, c.gx1 - c.gx0, p->canopy.ndivx);
+			const int ny = cut_div(p, c.y1 - c.y0, c.gy1 - c.gy0, p->canopy.ndivy);
+			for (iy = 0; iy < ny; iy++) {
+				for (ix = 0; ix < nx; ix++) {
+					cslab_t d = c;
+					d.full = 0;
+					d.gn = ((ix == 0) && (iy == 0)) ? (nx * ny) : 0;
+					d.gx0 = c.x0; d.gx1 = c.x1;
+					d.gy0 = c.y0; d.gy1 = c.y1;
+					if (ix > 0)      d.x0 = c.x0 + (((c.x1 - c.x0) * ix) / nx);
+					if (ix < nx - 1) d.x1 = c.x0 + (((c.x1 - c.x0) * (ix + 1)) / nx);
+					if (iy > 0)      d.y0 = c.y0 + (((c.y1 - c.y0) * iy) / ny);
+					if (iy < ny - 1) d.y1 = c.y0 + (((c.y1 - c.y0) * (iy + 1)) / ny);
+					q[n++] = d;
+				}
+			}
+		}
+		free(p->slab);
+		p->slab = q;
+		p->nslab = n;
+	}
+	/*
+	減衰重み。消散係数は基準スラブの k = G_r a_r √(1-ω) のままにして、
+	段ごとの違いを経路長の側へ寄せる (w_r は厳密に 1.0 なので、スラブが
+	1 枚だけの入力は従来と 1 ビットも変わらない)。基準は G a > 0 の
+	最初のスラブ (葉の無い段を先頭に書いても 0 除算にならないように)。
+	*/
+	{
+		int    iref = 0;
+		double ref;
+		for (j = 0; j < p->nslab; j++) {
+			if ((p->slab[j].k0 * p->slab[j].a) > 0.0) { iref = j; break; }
+		}
+		ref = p->slab[iref].k0 * p->slab[iref].a;
+		p->canopy.ztop = p->slab[iref].ztop;
+		p->canopy.zbot = p->slab[iref].zbot;
+		p->canopy.lai  = p->slab[iref].lai;
+		p->canopy.k0   = p->slab[iref].k0;
+		p->canopy.a    = p->slab[iref].a;
+		for (j = 0; j < p->nslab; j++) {
+			/* ref = 0 は全段が葉ゼロ (kext も 0 なので重みは効かない) */
+			p->slab[j].w = (j == iref) ? 1.0 :
+				((ref > 0.0) ? ((p->slab[j].k0 * p->slab[j].a) / ref) : 1.0);
+		}
+	}
+	/*
+	段 (tier) : 同じ高さ範囲に並ぶスラブ (栽培ベッド) を 1 段とする。
+	スラブは ztop の降順なので、同じ高さ範囲のものは並んでいる。
+	*/
+	{
+		int nt = 0;
+		for (j = 0; j < p->nslab; j++) {
+			if ((j > 0) && (fabs(p->slab[j].ztop - p->slab[j - 1].ztop) <= EPS)
+			 && (fabs(p->slab[j].zbot - p->slab[j - 1].zbot) <= EPS)) {
+				p->slab[j].tier = p->slab[j - 1].tier;
+			}
+			else {
+				p->slab[j].tier = nt++;
+			}
+		}
+	}
+	if (p->canopy.scatter && (p->mc_n <= 0) && leafscatter_check(p, quiet)) return 1;
+	return 0;
+}
 
 int input_data(FILE *fp, ppfd_t *p)
 {
@@ -2176,6 +2437,7 @@ int input_data(FILE *fp, ppfd_t *p)
 		}
 		else if (!strcmp(token[0], "leafdiv")) {
 			/* 群落を横に分けて散乱場を解く数 (既定 1 x 1 : 横に一様) */
+			p->canopy.divkey = 1;
 			p->canopy.ndivx = numi(p, token[2]);
 			p->canopy.ndivy = numi(p, token[3]);
 			if ((p->canopy.ndivx < 1) || (p->canopy.ndivx > 16)) input_bad(p, "leafdiv outside 1..16", token[2]);
@@ -2619,78 +2881,8 @@ int input_data(FILE *fp, ppfd_t *p)
 				}
 			}
 		}
-		/*
-		leafdiv : 散乱場を横に分けて解く。各スラブを同じ諸元の接するベッドに
-		割るだけで、間の拡散は canopy_exchange が運ぶ。光子追跡は 3 次元で
-		追うので割らない。
-		*/
-		for (j = 0; j < p->nslab; j++) p->slab[j].gn = 1;
-		if (p->canopy.scatter && (p->mc_n <= 0) && ((p->canopy.ndivx * p->canopy.ndivy) > 1)) {
-			const int nx = p->canopy.ndivx, ny = p->canopy.ndivy, n0 = p->nslab;
-			cslab_t *q = (cslab_t *)xmalloc((size_t)n0 * nx * ny * sizeof(cslab_t));
-			int ix, iy, n = 0;
-			for (j = 0; j < n0; j++) {
-				const cslab_t c = p->slab[j];
-				for (iy = 0; iy < ny; iy++) {
-					for (ix = 0; ix < nx; ix++) {
-						cslab_t d = c;
-						d.full = 0;
-						d.gn = ((ix == 0) && (iy == 0)) ? (nx * ny) : 0;
-						d.gx0 = c.x0; d.gx1 = c.x1;
-						d.gy0 = c.y0; d.gy1 = c.y1;
-						if (ix > 0)      d.x0 = c.x0 + (((c.x1 - c.x0) * ix) / nx);
-						if (ix < nx - 1) d.x1 = c.x0 + (((c.x1 - c.x0) * (ix + 1)) / nx);
-						if (iy > 0)      d.y0 = c.y0 + (((c.y1 - c.y0) * iy) / ny);
-						if (iy < ny - 1) d.y1 = c.y0 + (((c.y1 - c.y0) * (iy + 1)) / ny);
-						q[n++] = d;
-					}
-				}
-			}
-			free(p->slab);
-			p->slab = q;
-			p->nslab = n;
-		}
-		/*
-		減衰重み。消散係数は基準スラブの k = G_r a_r √(1-ω) のままにして、
-		段ごとの違いを経路長の側へ寄せる (w_r は厳密に 1.0 なので、スラブが
-		1 枚だけの入力は従来と 1 ビットも変わらない)。基準は G a > 0 の
-		最初のスラブ (葉の無い段を先頭に書いても 0 除算にならないように)。
-		*/
-		{
-			int    iref = 0;
-			double ref;
-			for (j = 0; j < p->nslab; j++) {
-				if ((p->slab[j].k0 * p->slab[j].a) > 0.0) { iref = j; break; }
-			}
-			ref = p->slab[iref].k0 * p->slab[iref].a;
-			p->canopy.ztop = p->slab[iref].ztop;
-			p->canopy.zbot = p->slab[iref].zbot;
-			p->canopy.lai  = p->slab[iref].lai;
-			p->canopy.k0   = p->slab[iref].k0;
-			p->canopy.a    = p->slab[iref].a;
-			for (j = 0; j < p->nslab; j++) {
-				/* ref = 0 は全段が葉ゼロ (kext も 0 なので重みは効かない) */
-				p->slab[j].w = (j == iref) ? 1.0 :
-					((ref > 0.0) ? ((p->slab[j].k0 * p->slab[j].a) / ref) : 1.0);
-			}
-		}
-		/*
-		段 (tier) : 同じ高さ範囲に並ぶスラブ (栽培ベッド) を 1 段とする。
-		スラブは ztop の降順なので、同じ高さ範囲のものは並んでいる。
-		*/
-		{
-			int nt = 0;
-			for (j = 0; j < p->nslab; j++) {
-				if ((j > 0) && (fabs(p->slab[j].ztop - p->slab[j - 1].ztop) <= EPS)
-				 && (fabs(p->slab[j].zbot - p->slab[j - 1].zbot) <= EPS)) {
-					p->slab[j].tier = p->slab[j - 1].tier;
-				}
-				else {
-					p->slab[j].tier = nt++;
-				}
-			}
-		}
-		if (p->canopy.scatter && (p->mc_n <= 0) && leafscatter_check(p, 0)) return 1;
+		if (p->canopy.scatter && (p->mc_n <= 0)) split_canopy(p, &cslab);
+		if (leaf_divide(p, 0)) return 1;
 	}
 
 	/*

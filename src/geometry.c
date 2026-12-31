@@ -1370,6 +1370,22 @@ static double box_chord(vec3_t a, vec3_t d, double len, vec3_t lo, vec3_t hi)
 直線上で単調なので、その間の番号をすべて調べれば足りる)。鏡面の無い
 軸は折り返さないので複製 0 だけ。
 */
+/* 線分がチャンバの中 [0, L) に収まる (展開した複製は 0 番だけを通る) か */
+static int seg_direct(const ppfd_t *p, vec3_t a, vec3_t b)
+{
+	return (a.x >= 0.0) && (a.x < p->Lx) && (b.x >= 0.0) && (b.x < p->Lx)
+	    && (a.y >= 0.0) && (a.y < p->Ly) && (b.y >= 0.0) && (b.y < p->Ly)
+	    && (a.z >= 0.0) && (a.z < p->Lz) && (b.z >= 0.0) && (b.z < p->Lz);
+}
+
+/* 線分が箱のどれかの面の外側に全部あるか (あれば交わらない。seg_direct のとき)。軸に平行な光線の半開区間は box_chord が見る */
+static int seg_misses(vec3_t a, vec3_t b, double x0, double x1, double y0, double y1, double z0, double z1)
+{
+	return ((a.x < x0) && (b.x < x0)) || ((a.x > x1) && (b.x > x1))
+	    || ((a.y < y0) && (b.y < y0)) || ((a.y > y1) && (b.y > y1))
+	    || ((a.z < z0) && (b.z < z0)) || ((a.z > z1) && (b.z > z1));
+}
+
 static double box_path(const ppfd_t *p, const cslab_t *c, vec3_t a, vec3_t b, vec3_t d, double len)
 {
 	const double L[3] = { p->Lx, p->Ly, p->Lz };
@@ -1425,6 +1441,7 @@ int canopy_box_intervals(const ppfd_t *p, double x0, double x1, double y0, doubl
 	int    klo[3], khi[3], i, k0, k1, k2, n = 0;
 
 	if (len <= 0.0) return 0;
+	if (seg_direct(p, a, b) && seg_misses(a, b, x0, x1, y0, y1, z0, z1)) return 0;
 	for (i = 0; i < 3; i++) {
 		const int mir = (p->mat[p->wallmat[2 * i]].rhos > 0.0) ||
 		                (p->mat[p->wallmat[(2 * i) + 1]].rhos > 0.0);
@@ -1487,6 +1504,7 @@ double canopy_path(const ppfd_t *p, vec3_t a, vec3_t b)
 	                 (p->mat[p->wallmat[5]].rhos > 0.0);
 	const int fold = zmir && !((a.z >= 0.0) && (a.z <= p->Lz) &&
 	                           (b.z >= 0.0) && (b.z <= p->Lz));
+	const int direct = seg_direct(p, a, b);
 	const int horiz = (fabs(d.z) < (EPS * (len + 1.0)));
 	const double zfold = (fold && horiz) ? fold_z(p, a.z) : a.z;
 	const double zlo = (a.z < b.z) ? a.z : b.z;
@@ -1501,6 +1519,12 @@ double canopy_path(const ppfd_t *p, vec3_t a, vec3_t b)
 		double t0, t1, lo, hi;
 
 		if (!c->full) {
+			/* 離れた片を先に除く (棚で割った群落は片が多い。結果は変えない) */
+			if (direct && ((c->gn > 1) ? seg_misses(a, b, c->gx0, c->gx1, c->gy0, c->gy1, c->zbot, c->ztop)
+			                           : seg_misses(a, b, c->x0, c->x1, c->y0, c->y1, c->zbot, c->ztop))) {
+				if (c->gn > 1) j += c->gn - 1;
+				continue;
+			}
 			if (c->gn > 1) {
 				/* leafdiv で割ったベッドの組 : 葉は同じなので割る前の箱で測る */
 				cslab_t g = *c;

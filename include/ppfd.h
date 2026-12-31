@@ -256,6 +256,9 @@ typedef struct {
 	int     scatter;                /* 1 = 散乱をキャビティへ戻す */
 	int     nlayer;                 /* 二流の層数 (leaflayers、既定 8) */
 	int     ndivx, ndivy;           /* 群落を横に分けるカラムの数 (leafdiv、既定 1 x 1) */
+	int     divkey;                 /* 1 : leafdiv が書いてある (無ければ、むらが大きいとき自動で割って解き直す) */
+	int     redo;                   /* 1 : 自動で割って解き直している */
+	int     divmany;                /* 自動で割ると片が多すぎるので割らなかった (割ったときの数) */
 } canopy_t;
 
 /* ---- 解析コンテキスト --------------------------------------------- */
@@ -340,6 +343,10 @@ typedef struct {
 	double   *csfr;                 /* [npatch*cnl] 側壁パッチの面積のうち層 g の側面に接する割合 */
 	double   *cside;                /* [cnl*nlam] 層 g が側壁へ当てる拡散放射照度 [W/m²] */
 	int       cfree;                /* 1 : 段の間が棚板で仕切られていないか、ベッド + 床・天井の鏡面 (群落の上下面も小矩形として配る) */
+	int       ncut;                 /* 群落の中を通る棚・箱・仕切りで割った群落の数 (割る前の枚数。0 : 割っていない) */
+	int       npiece;               /* 割ったあとの数 (leafdiv で割る前) */
+	int       ntray;                /* そのうち、上下の近くの棚・トレイの縁で割って増えた数 */
+	int       traymany;             /* トレイの縁で割ると片が多すぎるので割らなかった */
 	int       nsf;                  /* 通路に面したベッドの側面 (cfree なら上下面も) の小矩形の数 */
 	cface_t  *csf;                  /* [nsf] */
 	double   *csfp;                 /* [npatch*nsf] 側面の放射発散度 1 あたりのパッチの放射照度 */
@@ -467,6 +474,7 @@ double  emit_intensity(const ppfd_t *, const emitter_t *, vec3_t);
 
 /* input_data.c */
 int     input_data(FILE *, ppfd_t *);
+int      leaf_divide(ppfd_t *, int);
 int     find_mat(const ppfd_t *, const char *);
 int     find_spec(const ppfd_t *, const char *);
 

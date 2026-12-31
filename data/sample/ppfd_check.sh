@@ -343,7 +343,7 @@ fi
 echo
 echo "== (j) canopy scattering returned to the cavity =="
 # (j-1) omega = 0 なら散乱は無いので、leafscatter = on でも出力がビット一致する
-sed 's/^photoperiod/leafscatter = on\nphotoperiod/' "$SRC/canopy.ppfd" > "$WORK/scat0.ppfd"
+sed 's/^photoperiod/leafscatter = on\nleafdiv = 1 1\nphotoperiod/' "$SRC/canopy.ppfd" > "$WORK/scat0.ppfd"
 run canopy.ppfd
 cp "$WORK/ppfd_map_below.csv" "$WORK/map_noscat.csv"
 run scat0.ppfd
@@ -351,7 +351,7 @@ chkabs "scatter: omega=0 identical" "$(maxdiff map_noscat.csv ppfd_map_below.csv
 
 # (j-2) 散乱を戻すと群落の吸収は残差ではなく実計算になるので、収支が独立に閉じる
 sed -e 's/^material = blackleaf gray 0.0 0.0/material = blackleaf gray 0.25 0.25/' \
-    -e 's/^photoperiod/leafscatter = on\nphotoperiod/' "$SRC/canopy.ppfd" > "$WORK/scat_w.ppfd"
+    -e 's/^photoperiod/leafscatter = on\nleafdiv = 1 1\nphotoperiod/' "$SRC/canopy.ppfd" > "$WORK/scat_w.ppfd"
 run scat_w.ppfd
 chkabs "scatter: closure (omega=0.5)" "$(logval 'closure error')" 1e-5
 # 戻した散乱光は正でなければならない
@@ -361,7 +361,7 @@ awk -v s="$(logval 'canopy scattered')" 'BEGIN {
 
 # (j-3) omega = 1 (無吸収葉) なら群落は 1 光子も吸収しない (構造的に厳密)
 sed -e 's/^material = blackleaf gray 0.0 0.0/material = blackleaf gray 0.5 0.5/' \
-    -e 's/^photoperiod/leafscatter = on\nphotoperiod/' "$SRC/canopy.ppfd" > "$WORK/scat_w1.ppfd"
+    -e 's/^photoperiod/leafscatter = on\nleafdiv = 1 1\nphotoperiod/' "$SRC/canopy.ppfd" > "$WORK/scat_w1.ppfd"
 run scat_w1.ppfd
 chkabs "scatter: omega=1 no capture" "$(logval 'absorbed by canopy')" 0
 chk "scatter: omega=1 walls take all" "$(logval 'absorbed by walls')" 1.0 2e-3
@@ -429,7 +429,7 @@ awk -v m="$M3AVG" -v o="$(sumval 5)" 'BEGIN {
 	exit (m > o) ? 0 : 1
 }' || status=1
 # 側壁の鏡面は leafscatter と併用できる (検証 (v))。収支が閉じること
-sed 's/^photoperiod/leafscatter = on\nphotoperiod/' "$SRC/mirror3.ppfd" > "$WORK/mirror3ls.ppfd"
+sed 's/^photoperiod/leafscatter = on\nleafdiv = 1 1\nphotoperiod/' "$SRC/mirror3.ppfd" > "$WORK/mirror3ls.ppfd"
 run mirror3ls.ppfd
 chkabs "speccan: +leafscatter closure" "$(logval 'closure error')" 1e-5
 
@@ -468,7 +468,7 @@ awk -v m="$M4AVG" -v o="$(sumval 5)" 'BEGIN {
 }' || status=1
 # 散乱の還流だけは鏡像経路ぶんの層への預け入れが要るので、まだ弾かれる
 # 鏡面の天井 + leafscatter (検証 (x))。群落の上面が鏡面の天井に乗る配置で収支が閉じる
-sed 's/^photoperiod/leafscatter = on\nphotoperiod/' "$SRC/mirror4.ppfd" > "$WORK/mirror4ls.ppfd"
+sed 's/^photoperiod/leafscatter = on\nleafdiv = 1 1\nphotoperiod/' "$SRC/mirror4.ppfd" > "$WORK/mirror4ls.ppfd"
 run mirror4ls.ppfd
 chkabs "speccan-z: +leafscatter closure" "$(logval 'closure error')" 1e-6
 
@@ -520,7 +520,7 @@ else
 fi
 # 棚板の無い複数スラブ + leafscatter : 向かい合う面どうしで拡散光をやりとりする (検証 (y))。
 # 黒い壁でも反射の反復が回る (スラブどうしのやりとりを収束判定に入れてある)
-sed 's/^photoperiod/leafscatter = on\nphotoperiod/' "$SRC/canopy2.ppfd" > "$WORK/canopy2ls.ppfd"
+sed 's/^photoperiod/leafscatter = on\nleafdiv = 1 1\nphotoperiod/' "$SRC/canopy2.ppfd" > "$WORK/canopy2ls.ppfd"
 run canopy2ls.ppfd
 chkabs "stacked: +leafscatter closure" "$(logval 'closure error')" 1e-6
 
@@ -681,7 +681,7 @@ chkabs "sensor: downward, below" "$(sumrow down 5)" 0
 chk "sensor: downward, above"    "$(sumrow ceil 5)" 4.1021631 1e-6
 # 同じ水平面を target と sensor で書いても分布がそろう。rack.ppfd (白壁・
 # 棚板・群落) に leafscatter を入れ、群落の内部 (z = 0.06) で比べる
-sed 's/^target = canopybase 0.06 25 13/target = canopybase 0.06 25 13\nsensor = cb2 0 0 0.06  1.2 0 0.06  0 0.6 0.06  25 13\nleafscatter = on/' \
+sed 's/^target = canopybase 0.06 25 13/target = canopybase 0.06 25 13\nsensor = cb2 0 0 0.06  1.2 0 0.06  0 0.6 0.06  25 13\nleafscatter = on\nleafdiv = 1 1/' \
 	"$SRC/rack.ppfd" > "$WORK/rack_sensor.ppfd"
 run rack_sensor.ppfd
 chkabs "sensor: == target (in canopy)" "$(maxdiff ppfd_map_canopybase.csv ppfd_map_cb2.csv)" 1e-12
@@ -692,7 +692,7 @@ chkabs "sensor: == target (in canopy)" "$(maxdiff ppfd_map_canopybase.csv ppfd_m
 # 鉛直 = その平均。要約 CSV は 6 桁なので 2e-6 で判定する
 # (F_down だけを使う誤った実装なら 1e-3 ずれる)
 sed -e 's/^material = black gray 0.0/material = black gray 0.0\nmaterial = leaf  gray 0.4 0.4/' \
-    -e 's/^led = 0.5 0.5 0.5 1.0 na555 iso/led = 0.5 0.2 0.5 1.0 na555 iso\ncanopy = 0.7 0.3 2.0 0.5 leaf\nleafscatter = on/' \
+    -e 's/^led = 0.5 0.5 0.5 1.0 na555 iso/led = 0.5 0.2 0.5 1.0 na555 iso\ncanopy = 0.7 0.3 2.0 0.5 leaf\nleafscatter = on\nleafdiv = 1 1/' \
     -e '/^sensor = /d' \
     -e 's/^target = floor 0.1 1 1/target = floor 0.1 1 1\nsensor = up   0.4 0.4 0.5  0.6 0.4 0.5  0.4 0.6 0.5  1 1\nsensor = dn   0.4 0.4 0.5  0.4 0.6 0.5  0.6 0.4 0.5  1 1\nsensor = vert 0.5 0.4 0.4  0.5 0.4 0.6  0.5 0.6 0.4  1 1/' \
 	"$SRC/sensor.ppfd" > "$WORK/sensor_canopy.ppfd"
@@ -734,7 +734,7 @@ chk "difftrans: tau0=3 floor"     "$(logval 'absorbed by walls')" 0.0178613 5e-4
 # キャビティでも収支が閉じる (canopy.ppfd を白壁・散乱葉にした変種)
 sed -e 's/^material = blackleaf gray 0.0 0.0/material = blackleaf gray 0.25 0.25\nmaterial = white gray 0.7/' \
     -e 's/^wall     = all black/wall = all white/' \
-    -e 's/^photoperiod/leafscatter = on\nphotoperiod/' "$SRC/canopy.ppfd" > "$WORK/scat_white.ppfd"
+    -e 's/^photoperiod/leafscatter = on\nleafdiv = 1 1\nphotoperiod/' "$SRC/canopy.ppfd" > "$WORK/scat_white.ppfd"
 run scat_white.ppfd
 chkabs "difftrans: scatter closure" "$(logval 'closure error')" 1e-5
 
@@ -889,7 +889,7 @@ echo "== (y) facing canopy slabs without a shelf (slab-to-slab diffuse exchange)
 # 1 枚の群落を接する 2 枚に割っても結果が変わらない : 接した面どうしは
 # 拡散光を全部やりとりし (cx = 1)、二流の adding と同じ解に収束する。
 # rack.ppfd (白壁) の群落を 16 層 1 枚 / 8 層 x 2 枚 (層の厚さは同じ) で比べる
-sed -e 's/^photoperiod/leafscatter = on\nleaflayers = 16\nphotoperiod/' \
+sed -e 's/^photoperiod/leafscatter = on\nleafdiv = 1 1\nleaflayers = 16\nphotoperiod/' \
     -e 's/^target = canopybase 0.06 25 13/target = canopybase 0.06 25 13\ntarget = upper 0.2 25 13/' \
 	"$SRC/rack.ppfd" > "$WORK/rack_one.ppfd"
 run rack_one.ppfd
@@ -983,7 +983,7 @@ sed 's/^canopy = 0.4 0.2 2.0 0.5 leaf/canopy = 0.4 0.2 2.0 0.5 leaf  0.125 0.625
 run bedscat1.ppfd
 chkabs "bedscat: one bed closure" "$(logval 'closure error')" 1e-6
 # canopybed.ppfd (黒い壁のベッド) + leafscatter (以前は拒否)
-sed 's/^photoperiod/leafscatter = on\nphotoperiod/' "$SRC/canopybed.ppfd" > "$WORK/canopybedls.ppfd"
+sed 's/^photoperiod/leafscatter = on\nleafdiv = 1 1\nphotoperiod/' "$SRC/canopybed.ppfd" > "$WORK/canopybedls.ppfd"
 run canopybedls.ppfd
 chkabs "bedscat: canopybed closure" "$(logval 'closure error')" 1e-6
 # mirror11.ppfd : 鏡面の側壁の隣のベッド = x 方向に 2 倍 (ベッドが 2 つ並ぶ)
@@ -1306,41 +1306,45 @@ for v in iso tilt shelf box out; do
 	fi
 done
 
-echo "== (ag) leafscatter canopy crossed by an occluder (rejected; split the canopy instead) =="
+echo "== (ag) leafscatter canopy crossed by an occluder (split there automatically) =="
 # 散乱場はスラブごとに 1 本の鉛直カラムなので、群落を横切る棚板があると散乱光が
 # カラムの中を通って棚板の向こうへ出ていた (光源が棚板の下だけでも上の測定面に
-# 0.11 umol/m2/s)。棚板の高さで群落を 2 枚に割れば段として扱え、上は厳密に 0
+# 0.11 umol/m2/s)。いまは棚板の高さで自動で 2 枚に割って段として扱い、上は厳密に 0
 sed -e 's/^canopy = 0.75 0.55 1.5 0.5 leaf/canopy = 0.75 0.55 1.5 0.5 leaf/' \
     -e '/^led = 0.6 0.4 0.95/d' -e 's/^canopy = 0.25 0.05 2.0 0.5 leaf/canopy = 0.50 0.05 2.0 0.5 leaf\ncanopy = 0.75 0.50 1.5 0.5 leaf/' \
     -e '/^canopy = 0.75 0.55/d' "$SRC/rack3.ppfd" > "$WORK/crossbad.ppfd"
 sed -e '/^canopy = 0.75 0.50/d' -e 's/^canopy = 0.50 0.05 2.0 0.5 leaf/canopy = 0.75 0.05 2.0 0.5 leaf/' \
 	"$WORK/crossbad.ppfd" > "$WORK/crossbad1.ppfd"
-if (cd "$WORK" && "$OPPFD" crossbad1.ppfd > /dev/null 2>&1); then
-	echo "cross: shelf through canopy rejected -> NG (accepted)" >&2
-	status=1
-else
-	echo "cross: shelf through canopy rejected -> OK"
-fi
 run crossbad.ppfd
 chkabs "cross: split canopy, none above shelf" "$(sumrow b_top 5)" 0
 chkabs "cross: split canopy closure" "$(logval 'closure error')" 1e-6
+sed 's/^canopy = 0.75 0.05 2.0 0.5 leaf/canopy = 0.75 0.05 3.111111111111111 0.5 leaf/; s/^canopy = 0.75 0.50 .*//' "$WORK/crossbad1.ppfd" > "$WORK/crossauto.ppfd"
+sed 's/^canopy = 0.75 0.50 1.5 /canopy = 0.75 0.50 1.111111111111111 /' "$WORK/crossbad.ppfd" > "$WORK/crosshand.ppfd"
+run crosshand.ppfd
+for t in $(awk -F, 'NR > 1 {print $1}' "$WORK/ppfd_summary.csv"); do cp "$WORK/ppfd_map_$t.csv" "$WORK/map_cr$t.csv"; done
+run crossauto.ppfd
+if grep -q '1 canopy slabs were split into 2 pieces' "$WORK/ppfd.log"; then echo "cross: automatic split logged -> OK"
+else echo "cross: automatic split logged -> NG" >&2; status=1; fi
+chkabs "cross: automatic split, none above" "$(sumrow b_top 5)" 0
+chkabs "cross: automatic == split by hand" "$(for t in $(awk -F, 'NR > 1 {print $1}' "$WORK/ppfd_summary.csv"); do maxdiff map_cr$t.csv ppfd_map_$t.csv; done | sort -g | tail -1)" 1e-9
 # 光子追跡は群落を 3 次元で追うので受け付ける (棚板の上は厳密に 0)
 sed 's/^photoperiod/montecarlo = 200000 1\nphotoperiod/' "$WORK/crossbad1.ppfd" > "$WORK/crossmc.ppfd"
 run crossmc.ppfd
 chkabs "cross: monte carlo, none above shelf" "$(sumrow b_top 5)" 0
-# 箱・鉛直な仕切り・斜めの板が群落の中を通る置き方も弾く
-for v in box divider panel; do
+# 箱・鉛直な仕切り・水平な板は割って解く (値は節 (bj) で確かめる)。斜めの板は弾く
+for v in box divider panel tilted; do
 	case $v in
 	box)     o='occluder = box 0.3 0.6 0.3 0.6 0.10 0.20 white' ;;
 	divider) o='occluder = wall2 0.7 0.7 0 1 0 0.5 white' ;;
 	panel)   o='panel = p 0.2 0.2 0.15  0.8 0.2 0.15  0.2 0.8 0.15 white' ;;
+	tilted)  o='panel = p 0.2 0.2 0.12  0.8 0.2 0.18  0.2 0.8 0.12 white' ;;
 	esac
 	sed "s/^occluder = shelf .*/&\n$o/" "$SRC/rack3.ppfd" > "$WORK/crossbad_$v.ppfd"
-	if (cd "$WORK" && "$OPPFD" "crossbad_$v.ppfd" > /dev/null 2>&1); then
-		echo "cross: $v through canopy rejected -> NG (accepted)" >&2
-		status=1
+	if [ $v = tilted ]; then
+		refused "cross: tilted panel through canopy rejected" 'passes through the canopy' crossbad_$v.ppfd
 	else
-		echo "cross: $v through canopy rejected -> OK"
+		run "crossbad_$v.ppfd"
+		chkabs "cross: $v through canopy, closure" "$(logval 'closure error')" 2e-3
 	fi
 done
 
@@ -1537,6 +1541,7 @@ wall = all w
 led = 0.5 0.7 1.1 1 g beam 1
 canopy = 0.6 0.2 3 0.5 leaf
 leafscatter = on
+leafdiv = 1 1
 target = below 0.1 12 12
 target = above 0.8 12 12
 end
@@ -1674,6 +1679,7 @@ wall = all w
 led = 0.5 0.7 1.1 1 g beam 1
 canopy = 0.6 0.2 3 0.5 leaf
 leafscatter = on
+leafdiv = 1 1
 target = below 0.1 12 12
 target = above 0.8 12 12
 end
@@ -1707,6 +1713,7 @@ wall = all black
 led = 0.35 0.5 0.9 1 g beam 1
 canopy = 0.6 0.2 3 0.5 leaf 0.2 0.5 0.2 0.8
 leafscatter = on
+leafdiv = 1 1
 target = below 0.1 12 10
 sensor = side 0.7 0.2 0.2 0.7 0.2 0.6 0.7 0.8 0.2 8 8
 end
@@ -1728,7 +1735,7 @@ echo "== (ar) unevenly lit canopy (leafdiv : lateral columns with diffusion) =="
 # 対称な光源なら 2 x 2 に割った 4 本のカラムは同じ解 = 断面全体の 1 枚 (横の拡散は 0)
 run bedscat.ppfd
 for t in above mid below; do cp "$WORK/ppfd_map_$t.csv" "$WORK/map_ld$t.csv"; done
-sed 's/^leafscatter .*/&\nleafdiv = 2 2/' "$SRC/bedscat.ppfd" > "$WORK/leafdiv22.ppfd"
+sed 's/^leafdiv .*/leafdiv = 2 2/' "$SRC/bedscat.ppfd" > "$WORK/leafdiv22.ppfd"
 run leafdiv22.ppfd
 for t in above mid below; do
 	chkabs "leafdiv: 2x2 == one column ($t)" "$(maxdiff map_ld$t.csv ppfd_map_$t.csv)" 1e-6
@@ -1747,6 +1754,7 @@ wall = all black
 led = 0.8 0.4 0.95 1 g beam 2
 canopy = 0.56 0.41 3.7 0.5 leaf 0 1.79 0.03 0.78
 leafscatter = on
+leafdiv = 1 1
 target = up 0.7 12 10
 sensor = side 1.83 0.03 0.42 1.83 0.03 0.56 1.83 0.78 0.42 8 8
 end
@@ -1761,7 +1769,7 @@ else
 	echo "leafdiv: uneven light warned -> NG" >&2
 	status=1
 fi
-sed 's/^leafscatter .*/&\nleafdiv = 8 4/' "$WORK/uneven.ppfd" > "$WORK/uneven84.ppfd"
+sed 's/^leafdiv .*/leafdiv = 8 4/' "$WORK/uneven.ppfd" > "$WORK/uneven84.ppfd"
 run uneven84.ppfd
 chk "leafdiv: dark side == mc" "$(sumrow side 5)" "$mcs" 6e-2
 chkabs "leafdiv: closure" "$(logval 'closure error')" 1e-5
@@ -1769,7 +1777,7 @@ awk '/^canopy/ {for (i = 0; i < 2; i++) printf "canopy = 0.56 0.41 3.7 0.5 leaf 
 	"$WORK/uneven.ppfd" > "$WORK/unevenb.ppfd"
 run unevenb.ppfd
 cp "$WORK/ppfd_map_side.csv" "$WORK/map_ldside.csv"
-sed 's/^leafscatter .*/&\nleafdiv = 2 1/' "$WORK/uneven.ppfd" > "$WORK/uneven21.ppfd"
+sed 's/^leafdiv .*/leafdiv = 2 1/' "$WORK/uneven.ppfd" > "$WORK/uneven21.ppfd"
 run uneven21.ppfd
 chkabs "leafdiv: 2x1 == two beds" "$(maxdiff map_ldside.csv ppfd_map_side.csv)" 1e-6
 
@@ -2034,6 +2042,7 @@ material = lf gray 0.25 0.25
 wall = all w
 canopy = 0.6 0.2 3 0.5 lf
 leafscatter = on
+leafdiv = 1 1
 led = 0.75 0.75 1.0 1 g beam 1 size 1.35 1.35 5 5
 sensor = dn 0 0 0.65 0 1.5 0.65 1.5 0 0.65 10 10
 target = low 0.15 10 10
@@ -2060,6 +2069,7 @@ material = lf gray 0.3 0
 wall = all w
 canopy = 0.496 0.302 4.678 0.5 lf
 leafscatter = on
+leafdiv = 1 1
 led = 1.02161 0.36039 1.2772 1 g ldt asym.ldt
 target = low 0.151 12 12 0.1 1.915 0.1 1.13
 sensor = dn 0.1 0.1 0.59818 0.1 1.13 0.59818 1.915 0.1 0.59818 12 12
@@ -2145,13 +2155,14 @@ material = lf gray 0.425 0.425
 wall = all w
 canopy = 0.6 0.2 1 0.5 lf
 leafscatter = on
+leafdiv = 1 1
 led = 0.4 0.4 1.0 1 g beam 1 size 0.72 0.72 5 5
 sensor = dn 0 0 0.65 0 0.8 0.65 0.8 0 0.65 10 10
 target = low 0.15 10 10
 end
 EOT
 sed 's/^targetsub .*/montecarlo = 6000000 3/' "$WORK/leak1.ppfd" > "$WORK/leak1mc.ppfd"
-sed 's/^canopy = 0.6 0.2 1 /canopy = 0.6 0.2 5 /;s/^leafscatter.*/&\nleafdiv = 4 4/' "$WORK/leak1.ppfd" > "$WORK/leak5.ppfd"
+sed 's/^canopy = 0.6 0.2 1 /canopy = 0.6 0.2 5 /;s/^leafdiv .*/leafdiv = 4 4/' "$WORK/leak1.ppfd" > "$WORK/leak5.ppfd"
 sed 's/^canopy = 0.6 0.2 1 /canopy = 0.6 0.2 5 /' "$WORK/leak1mc.ppfd" > "$WORK/leak5mc.ppfd"
 run leak1mc.ppfd
 qf=$(sumrow dn 5)
@@ -2162,7 +2173,7 @@ qf=$(sumrow low 5)
 run leak5.ppfd
 chk "leak: leafdiv, below canopy == mc" "$(sumrow low 5)" "$qf" 4e-2
 # 中央に寄せた光源 : 測定面が群落の下だけでも leafdiv を勧める (以前は標準エラーに出なかった)
-sed 's/^led.*/led = 0.4 0.4 1.0 1 g beam 8/;/^sensor/d;/^leafdiv/d' "$WORK/leak5.ppfd" > "$WORK/leakw.ppfd"
+sed 's/^led.*/led = 0.4 0.4 1.0 1 g beam 8/;/^sensor/d;s/^leafdiv .*/leafdiv = 1 1/' "$WORK/leak5.ppfd" > "$WORK/leakw.ppfd"
 if (cd "$WORK" && "$OPPFD" leakw.ppfd 2>&1 >/dev/null) | grep -q 'lit unevenly.*leafdiv'; then
 	echo "leak: uneven canopy warned for a plane below it -> OK"
 else
@@ -2190,7 +2201,7 @@ target = above 0.48 6 6
 sensor = up 0.1 0.1 1.15 0.1 0.9 1.15 1.1 0.1 1.15 6 6
 end
 EOT
-sed 's/^canopy .*/&\nleafscatter = on/' "$WORK/leafoff.ppfd" > "$WORK/leafon.ppfd"
+sed 's/^canopy .*/&\nleafscatter = on\nleafdiv = 1 1/' "$WORK/leafoff.ppfd" > "$WORK/leafon.ppfd"
 sed 's/^canopy .*/&\nmontecarlo = 4000000 7/' "$WORK/leafoff.ppfd" > "$WORK/leafmc.ppfd"
 sed 's/^material = lf .*/material = lf gray 0/' "$WORK/leafoff.ppfd" > "$WORK/leafblack.ppfd"
 warned "leaf return: warned without leafscatter" leafoff.ppfd 'scattered back by the leaves' 1
@@ -2457,6 +2468,7 @@ material = w gray 0.5
 wall = all w
 led = 0.5 0.5 0.5 1 g beam 1
 leafscatter = on
+leafdiv = 1 1
 target = fl 0.1 8 8
 end
 EOT
@@ -2479,6 +2491,7 @@ wall = all w
 array = 0.125 0.125 0.95 4 4 0.25 0.25 1 g beam 1
 canopy = 0.7 0.5 2 0.5 leaf
 leafscatter = on
+leafdiv = 1 1
 target = low 0.3 6 6
 end
 EOT
@@ -2490,7 +2503,11 @@ sed 's/^array .*/led = 0.1 0.5 0.1 1 g beam 1 dir 0 0 1/' "$WORK/bb4.ppfd" > "$W
 warned "even canopy: silent" bb4.ppfd 'leafscatter\|leaflayers' 0
 warned "too few leaf layers: warned" bb5.ppfd 'leaflayers = 8 is too coarse' 1
 warned "enough leaf layers: silent" bb5b.ppfd 'too coarse' 0
-warned "tray close below the canopy: warned" bb6.ppfd 'shelf or tray' 1
+# 棚・トレイの縁では群落を割って解く (節 (bk))。割らない細い棒は知らせる
+bars=$(awk 'BEGIN {for (i = 0; i < 8; i++) printf "occluder = b%d 0.1 0.9 %.3f %.3f 0.45 0.45 w\\n", i, 0.1 + i*0.1, 0.14 + i*0.1}')
+sed "s/^leafscatter .*/&\n$bars/" "$WORK/bb4.ppfd" > "$WORK/bb6b.ppfd"
+warned "tray close below the canopy: split, silent" bb6.ppfd 'shelf or tray' 0
+warned "thin bars close below the canopy: warned" bb6b.ppfd 'shelf or tray' 1
 warned "vertical plane in the canopy: warned" bb7.ppfd 'tilted plane' 1
 warned "canopy lit unevenly from below: warned" bb8.ppfd 'lit unevenly' 1
 
@@ -2538,6 +2555,7 @@ wall = all w
 array = 0.2 0.125 0.65 2 4 0.2 0.25 2 g beam 1 dir 0 0 1
 canopy = 0.6 0.1 3 0.5 leaf
 leafscatter = on
+leafdiv = 1 1
 target = low 0.05 8 8
 end
 EOT
@@ -2712,7 +2730,7 @@ spectrum = g mono 555
 material = w gray 0.8
 material = leaf gray 0.1 0.05
 wall = all w
-occluder = tray 0.1 1.0 0.1 0.7 0.16 0.16 w
+$(awk 'BEGIN {for (i = 0; i < 8; i++) printf "occluder = b%d 0.1 1.4 %.3f %.3f 0.16 0.16 w\n", i, 0.05 + i*0.09, 0.09 + i*0.09}')
 array = 0.25 0.2 0.55 3 2 0.5 0.4 5 g beam 1
 canopy = 0.4 0.2 2 0.5 leaf
 leafscatter = on
@@ -2721,7 +2739,7 @@ target = low 0.1 4 4
 end
 EOT
 run bd9.ppfd
-chk "tray under a divided canopy: warned once" "$(grep -c 'close below the canopy' "$WORK/ppfd.log")" 1 1e-9
+chk "bars under a divided canopy: warned once" "$(grep -c 'close below the canopy' "$WORK/ppfd.log")" 1 1e-9
 chk "buried wall patches counted once" "$(sed -n 's/.*buried patches = \([0-9]*\) of/\1/p' "$WORK/ppfd.log" | awk '{print ($1 > 0 && $1 <= $2) ? 1 : 0}')" 1 1e-9
 warned "leafdiv = 4 4 is not advised again" bd9.ppfd 'leafdiv = 4 4' 0
 # 赤と遠赤が同じ向きにずれるスペクトル : 比は合っているので警告しない
@@ -2781,13 +2799,14 @@ led = 0.2 0.4 0.75 5 g beam 1
 canopy = 0.5 0.3 1.5 0.5 leaf
 canopy = 0.3 0.1 1.5 0.5 leaf
 leafscatter = on
+leafdiv = 1 1
 target = low 0.05 4 4
 end
 EOT
 sed '/^canopy = 0.3/d; s/^wall = all w/&\nwall = ceiling m/' "$WORK/be2.ppfd" > "$WORK/be3.ppfd"
 for f in be2 be3; do
 	warned "uneven canopy, leafdiv advised: $f" $f.ppfd 'lit unevenly.*use leafdiv = 4 4' 1
-	sed 's/^leafscatter .*/&\nleafdiv = 4 4/' "$WORK/$f.ppfd" > "$WORK/${f}d.ppfd"
+	sed 's/^leafdiv .*/leafdiv = 4 4/' "$WORK/$f.ppfd" > "$WORK/${f}d.ppfd"
 	run ${f}d.ppfd
 	chkabs "leafdiv works there: $f, closure" "$(logval 'closure error')" 1e-5
 done
@@ -2810,6 +2829,7 @@ wall = all w
 led = 0.5 0.4 0.5 5 q
 canopy = 0.3 0 2 0.5 leaf
 leafscatter = on
+leafdiv = 1 1
 target = z0 0 6 5
 target = z1 0.001 6 5
 sensor = t0 0 0 0.3 0 0.8 0.3 1 0 0.3 6 5
@@ -2827,6 +2847,7 @@ wall = all w
 led = 0.6 0.4 0.7 5 q
 canopy = 0.4 0.15 4 0.5 leaf 0.2 0.6 0.1 0.7
 leafscatter = on
+leafdiv = 1 1
 sensor = o0 0.6 0.1 0.15  0.6 0.7 0.15 0.6 0.1 0.4 6 5
 sensor = o1 0.601 0.1 0.15  0.601 0.7 0.15 0.601 0.1 0.4 6 5
 end
@@ -2918,7 +2939,9 @@ sed 's/^target .*/occluder = s 0.5 1.1 0.25 0.75 0.17 0.17 d\ntarget = ut 0.05 4
 warned "one-sided light, leafdiv 2 2: warned"  bf7.ppfd  'lit unevenly.*leafdiv = 4 4' 1
 warned "light from below, leafdiv 4 4: warned" bf7b.ppfd 'lit unevenly from below.*(use montecarlo)' 1
 warned "even light, leafdiv 4 4: silent"       bf7c.ppfd 'leafscatter :' 0
-warned "plane under a small tray: warned"      bf7d.ppfd 'shelf or tray close' 1
+sed 's/^occluder .*/occluder = s 0.5 1.1 0.45 0.52 0.17 0.17 d/; s/^target .*/target = ut 0.14 4 4 0.5 1.1 0.45 0.52/' "$WORK/bf7d.ppfd" > "$WORK/bf7e.ppfd"
+warned "plane under a small tray: split, silent" bf7d.ppfd 'shelf or tray close' 0
+warned "plane under a thin bar: warned"        bf7e.ppfd 'shelf or tray close' 1
 # 段数が上限なら、増やすようには勧めない
 { cat "$WORK/bf.inc"; cat <<EOT
 material = m gray 0.05 specular 0.9
@@ -3046,7 +3069,7 @@ end
 EOT
 warned "beds of different leaves and heights: traced" bg5.ppfd 'warning' 0
 chkabs "  closure" "$(logval 'closure error')" 1e-6
-sed 's/^end/leafscatter = on\nend/' "$WORK/bg5.ppfd" > "$WORK/bg5s.ppfd"
+sed 's/^end/leafscatter = on\nleafdiv = 1 1\nend/' "$WORK/bg5.ppfd" > "$WORK/bg5s.ppfd"
 warned "  also with leafscatter = on" bg5s.ppfd 'warning' 0
 # 統計誤差 : 光子が足りなければ警告する
 sed 's/^montecarlo .*/montecarlo = 3000 2/' "$WORK/bg5.ppfd" > "$WORK/bg5n.ppfd"
@@ -3072,6 +3095,7 @@ target = top 0.37 8 6 0.1 1.1 0.1 0.7
 target = fl 0.02 12 8
 sensor = side 0.02 0 0.1 0.02 0.8 0.1 0.02 0 0.35 12 6
 leafscatter = on
+leafdiv = 1 1
 end
 EOT
 run bh1.ppfd
@@ -3097,7 +3121,7 @@ target = under 0.02 4 4 0 1.4 0 1.2
 patchsub = 2
 end
 EOT
-sed 's/^end/leafscatter = on\nend/' "$WORK/bh2.ppfd" > "$WORK/bh2s.ppfd"
+sed 's/^end/leafscatter = on\nleafdiv = 1 1\nend/' "$WORK/bh2.ppfd" > "$WORK/bh2s.ppfd"
 run bh2.ppfd
 v=$(sumval 5)
 run bh2s.ppfd
@@ -3171,7 +3195,7 @@ sed -e 's/^canopy .*/canopy = 0.45 0.05 3.5 0.5 leaf 0.1 0.55 0.1 0.7\ncanopy = 
 	-e 's/^target .*/target = low 0.17 4 4 0.6 1.1 0.1 0.7/' "$WORK/bh5.ppfd" > "$WORK/bh6.ppfd"
 warned "above a low bed next to a tall one: warned" bh6.ppfd 'target "low" : light scattered back' 1
 warned "  leafscatter advised" bh6.ppfd 'use leafscatter' 1
-sed 's/^wall = all w/&\noccluder = cut 0.05 0.6 0.05 0.75 0.25 0.25 w/' "$WORK/bh6.ppfd" > "$WORK/bh6s.ppfd"
+sed 's/^wall = all w/&\npanel = cut 0.05 0.05 0.2 0.6 0.05 0.3 0.05 0.75 0.2 w/' "$WORK/bh6.ppfd" > "$WORK/bh6s.ppfd"
 warned "  not where it is an input error" bh6s.ppfd 'use leafscatter' 0
 # 鏡面の側壁と群落 : 細かい格子で形態係数の上限を超えるときは粗い格子で計算する
 cat > "$WORK/bh7.ppfd" <<EOT
@@ -3209,6 +3233,7 @@ wavelength = 550 560 10
 patchdiv = 5 5
 specbounce = 2
 leafscatter = on
+leafdiv = 1 1
 material = w gray 0.7
 material = b gray 0.4
 material = m gray 0 specular 1
@@ -3277,6 +3302,7 @@ chamber = 1.8 1.0 1.6
 patchdiv = 6 6
 targetsub = 2
 leafscatter = on
+leafdiv = 1 1
 material = w gray 0.8
 material = tray gray 0.5
 material = leaf table 660:0.06:0.03 730:0.45:0.42
@@ -3300,6 +3326,7 @@ chamber = 1.8 1.0 1.6
 patchdiv = 6 6
 targetsub = 2
 leafscatter = on
+leafdiv = 1 1
 material = w gray 0.8
 material = leaf table 660:0.06:0.03 730:0.45:0.42
 spectrum = s table 660:1 730:0.5
@@ -3333,6 +3360,7 @@ chamber = 1.6 1.0 1.4
 patchdiv = 6 6
 targetsub = 2
 leafscatter = on
+leafdiv = 1 1
 material = w gray 0.8
 material = t gray 0.5
 material = leaf table 660:0.06:0.03 730:0.45:0.42
@@ -3361,6 +3389,206 @@ run bi5m.ppfd
 for t in top low flr; do
 	chk "overhanging canopy: $t PPFD vs MC" "$(awk -F, -v n=$t '$1 == n {print $5}' "$WORK/bi5a.csv")" "$(sumrow $t 5)" 2e-2
 done
+
+echo "== (bj) boxes, partitions and lamps inside a leafscatter canopy (split automatically) vs photon tracing =="
+# 群落の中の棚・灯具を付けた箱・鉛直な仕切り : 面で割ったベッドとして解く。光子追跡は割らずに 3 次元で追う
+cat > "$WORK/bj.ppfd" <<EOT
+OpenPPFD 1 0
+wavelength = 660 730 70
+chamber = 1.6 1.0 1.4
+patchdiv = 6 6
+targetsub = 2
+leafscatter = on
+leafdiv = 1 1
+material = w gray 0.8
+material = t gray 0.5
+material = leaf table 660:0.06:0.03 730:0.45:0.42
+spectrum = s table 660:1 730:0.5
+wall = all w
+occluder = bar 0.3 1.3 0.46 0.54 0.7 0.74 t
+occluder = part 0.8 0.8 0.2 0.46 0.5 0.8 t
+led = 0.8 0.5 1.3 10 s size 0.8 0.6 4 4
+led = 0.8 0.5 0.69 2 s beam 1 size 0.04 0.8 1 8
+canopy = 0.9 0.5 3 0.5 leaf 0.3 1.3 0.2 0.8
+target = top 0.92 6 6 0.3 1.3 0.2 0.8
+target = up 0.82 6 6 0.3 1.3 0.2 0.8
+target = dn 0.6 6 6 0.3 1.3 0.2 0.8
+target = low 0.45 6 6 0.3 1.3 0.2 0.8
+sensor = aisle 0.1 0 0 0.1 0 1.4 0.1 1 0 6 6
+end
+EOT
+run bj.ppfd
+chkabs "inside: closure" "$(logval 'closure error')" 1e-3
+cp "$WORK/ppfd_summary.csv" "$WORK/bj.csv"
+sed 's/^end/montecarlo = 3000000 5\nend/' "$WORK/bj.ppfd" > "$WORK/bjm.ppfd"
+run bjm.ppfd
+for t in top up dn low aisle; do
+	chk "inside: $t PPFD vs MC" "$(awk -F, -v n=$t '$1 == n {print $5}' "$WORK/bj.csv")" "$(sumrow $t 5)" 2.5e-2
+	chk "inside: $t irradiance vs MC" "$(awk -F, -v n=$t '$1 == n {print $14}' "$WORK/bj.csv")" "$(sumrow $t 14)" 2.5e-2
+done
+
+echo "== (bk) trays close above or below a leafscatter canopy (split at their edges) =="
+# 1 本のカラムは横に一様とみなすので、割らないとトレイの陰の葉が平均の明るさで光る (PPFD +12%、R:FR -26%)
+cat > "$WORK/bk.ppfd" <<EOT
+OpenPPFD 1 0
+wavelength = 660 730 70
+chamber = 1.8 1.2 1.6
+patchdiv = 8 8
+targetsub = 2
+leafscatter = on
+leafdiv = 1 1
+material = w gray 0.8
+material = t gray 0.5
+material = leaf table 660:0.06:0.03 730:0.45:0.42
+spectrum = s table 660:1 730:0.5
+wall = all w
+occluder = tray 1.0 1.6 0.1 1.1 0.64 0.66 t
+led = 0.9 0.6 1.5 10 s size 1.2 0.8 6 4
+canopy = 0.6 0.3 3 0.5 leaf 0.3 1.5 0.2 1.0
+target = ut 0.601 6 6 1.0 1.5 0.2 1.0
+target = um 0.45 6 6 1.0 1.5 0.2 1.0
+target = ul 0.299 6 6 1.0 1.5 0.2 1.0
+target = top 0.601 6 6 0.3 1.5 0.2 1.0
+end
+EOT
+run bk.ppfd
+if grep -q 'split into 2 pieces at the edges' "$WORK/ppfd.log"; then echo "tray: split logged -> OK"
+else echo "tray: split logged -> NG" >&2; status=1; fi
+chkabs "tray: closure" "$(logval 'closure error')" 1e-3
+cp "$WORK/ppfd_summary.csv" "$WORK/bk.csv"
+for t in ut um ul top; do cp "$WORK/ppfd_map_$t.csv" "$WORK/map_bk$t.csv"; done
+sed 's/^canopy .*/canopy = 0.6 0.3 3 0.5 leaf 0.3 1.0 0.2 1.0\ncanopy = 0.6 0.3 3 0.5 leaf 1.0 1.5 0.2 1.0/' "$WORK/bk.ppfd" > "$WORK/bkh.ppfd"
+run bkh.ppfd
+chkabs "tray: automatic == split by hand" "$(for t in ut um ul top; do maxdiff map_bk$t.csv ppfd_map_$t.csv; done | sort -g | tail -1)" 1e-9
+sed 's/^end/montecarlo = 4000000 5\nend/' "$WORK/bk.ppfd" > "$WORK/bkm.ppfd"
+run bkm.ppfd
+for t in ut um ul top; do
+	chk "tray: $t PPFD vs MC" "$(awk -F, -v n=$t '$1 == n {print $5}' "$WORK/bk.csv")" "$(sumrow $t 5)" 5e-2
+	chk "tray: $t R:FR vs MC" "$(awk -F, -v n=$t '$1 == n {print $15}' "$WORK/bk.csv")" "$(sumrow $t 15)" 8e-2
+done
+# 片が増えすぎるなら割らずに知らせる
+sed "s/^patchdiv .*/patchdiv = 2 2/; s/^targetsub .*//; s/^occluder .*/$(awk 'BEGIN {for (i = 0; i < 24; i++) printf "occluder = o%d %.2f %.2f %.2f %.2f 0.64 0.64 t\\n", i, 0.35 + (i%6)*0.19, 0.45 + (i%6)*0.19, 0.25 + int(i/6)*0.19, 0.35 + int(i/6)*0.19}')/" "$WORK/bk.ppfd" > "$WORK/bkn.ppfd"
+run bkn.ppfd
+if grep -q 'NOT split at the edges' "$WORK/ppfd.log"; then echo "tray: too many pieces, not split and logged -> OK"
+else echo "tray: too many pieces, not split and logged -> NG" >&2; status=1; fi
+warned "tray: too many pieces, warned" bkn.ppfd 'shelf or tray close' 1
+
+echo "== (bl) lamps of different colour over a leafscatter canopy : even PPFD, uneven far red =="
+# PPFD は左右で同じでも、遠赤色が片寄ると葉の返す光の R:FR がずれる。PPFD だけを見て黙らない
+cat > "$WORK/bl.ppfd" <<EOT
+OpenPPFD 1 0
+wavelength = 660 730 70
+chamber = 1.8 1.0 1.4
+patchdiv = 6 6
+targetsub = 2
+leafscatter = on
+leafdiv = 1 1
+material = w gray 0.5
+material = leaf table 660:0.06:0.03 730:0.45:0.42
+spectrum = s table 660:1 730:0.8
+spectrum = q table 660:1 730:0.1
+wall = all w
+led = 0.35 0.5 1.3 0 s ppf 30 size 0.6 0.6 4 4
+led = 1.45 0.5 1.3 0 q ppf 30 size 0.6 0.6 4 4
+canopy = 0.5 0.2 3 0.5 leaf 0.2 1.6 0.2 0.8
+sensor = left 0.2 0.8 0.52 0.9 0.8 0.52 0.2 0.2 0.52 4 4
+sensor = right 0.9 0.8 0.52 1.6 0.8 0.52 0.9 0.2 0.52 4 4
+end
+EOT
+sed 's/ q ppf / s ppf /' "$WORK/bl.ppfd" > "$WORK/bl1.ppfd"
+sed 's/^leafdiv .*/leafdiv = 4 4/' "$WORK/bl.ppfd" > "$WORK/bl4.ppfd"
+sed 's/^end/montecarlo = 4000000 5\nend/' "$WORK/bl.ppfd" > "$WORK/blm.ppfd"
+warned "two colours, even PPFD: warned"  bl.ppfd  'lit unevenly in the .*leafdiv = 4 4' 1
+warned "same colour: silent"             bl1.ppfd 'lit unevenly' 0
+warned "two colours, leafdiv 4 4: silent" bl4.ppfd 'lit unevenly' 0
+run bl4.ppfd
+cp "$WORK/ppfd_summary.csv" "$WORK/bl4.csv"
+run blm.ppfd
+for t in left right; do
+	chk "two colours: $t PPFD vs MC" "$(awk -F, -v n=$t '$1 == n {print $5}' "$WORK/bl4.csv")" "$(sumrow $t 5)" 5e-2
+	chk "two colours: $t R:FR vs MC" "$(awk -F, -v n=$t '$1 == n {print $15}' "$WORK/bl4.csv")" "$(sumrow $t 15)" 6e-2
+done
+
+echo "== (bm) unevenly lit leafscatter canopy : leafdiv chosen automatically =="
+# leafdiv を書いていなければ、むらが大きいときだけ 4 x 4 に割って解き直す。手で書いた計算と同じ値になり、
+# leafdiv = 1 1 と書けば割らない。解き直しで鏡像の灯具が二重に数えられないよう、鏡面の壁を入れる
+cat > "$WORK/bm.ppfd" <<EOT
+OpenPPFD 1 0
+wavelength = 660 730 70
+chamber = 1.6 0.9 1.1
+patchdiv = 6 6
+targetsub = 2
+leafscatter = on
+material = w gray 0.4
+material = m gray 0.05 specular 0.8
+material = leaf table 660:0.06:0.03 730:0.45:0.42
+spectrum = s table 660:1 730:0.5
+wall = all w
+wall = xmax m
+led = 0.35 0.45 1.0 10 s size 0.3 0.6 3 4
+canopy = 0.5 0.25 3 0.5 leaf 0.1 1.3 0.15 0.75
+target = low 0.2 6 4 0.1 1.3 0.15 0.75
+sensor = ul 0.1 0.75 0.52 0.7 0.75 0.52 0.1 0.15 0.52 4 4
+sensor = ur 0.7 0.75 0.52 1.3 0.75 0.52 0.7 0.15 0.52 4 4
+end
+EOT
+sed 's/^end/leafdiv = 4 4\nend/' "$WORK/bm.ppfd" > "$WORK/bm4.ppfd"
+sed 's/^end/leafdiv = 1 1\nend/' "$WORK/bm.ppfd" > "$WORK/bm1.ppfd"
+sed 's/^led .*/led = 0.8 0.45 1.05 10 s size 0.85 1.5 5 8/; s/^wall = xmax m/wall = side m/' "$WORK/bm.ppfd" > "$WORK/bme.ppfd"
+sed 's/^end/leafdiv = 1 1\nend/' "$WORK/bme.ppfd" > "$WORK/bme1.ppfd"
+sed 's/^end/montecarlo = 4000000 5\nend/' "$WORK/bm.ppfd" > "$WORK/bmm.ppfd"
+run bm4.ppfd
+for t in low ul ur; do cp "$WORK/ppfd_map_$t.csv" "$WORK/map_bm$t.csv"; done
+warned "auto leafdiv: no warning left" bm.ppfd 'lit unevenly' 0
+if grep -q 'leafdiv = 4 4 chosen automatically' "$WORK/ppfd.log"; then echo "auto leafdiv: logged -> OK"
+else echo "auto leafdiv: logged -> NG" >&2; status=1; fi
+chkabs "auto leafdiv == written leafdiv = 4 4" "$(for t in low ul ur; do maxdiff map_bm$t.csv ppfd_map_$t.csv; done | sort -g | tail -1)" 1e-12
+cp "$WORK/ppfd_summary.csv" "$WORK/bm.csv"
+warned "leafdiv = 1 1 is respected and warned" bm1.ppfd 'lit unevenly' 1
+run bmm.ppfd
+for t in low ul ur; do
+	chk "auto leafdiv: $t PPFD vs MC" "$(awk -F, -v n=$t '$1 == n {print $5}' "$WORK/bm.csv")" "$(sumrow $t 5)" 5e-2
+	chk "auto leafdiv: $t R:FR vs MC" "$(awk -F, -v n=$t '$1 == n {print $15}' "$WORK/bm.csv")" "$(sumrow $t 15)" 6e-2
+done
+# 一様に照らされた群落は割らない (値も時間も変わらない)
+run bme1.ppfd
+for t in low ul ur; do cp "$WORK/ppfd_map_$t.csv" "$WORK/map_bm$t.csv"; done
+run bme.ppfd
+if grep -q 'chosen automatically' "$WORK/ppfd.log"; then echo "even light: not split -> NG" >&2; status=1
+else echo "even light: not split -> OK"; fi
+chkabs "even light == leafdiv = 1 1" "$(for t in low ul ur; do maxdiff map_bm$t.csv ppfd_map_$t.csv; done | sort -g | tail -1)" 1e-12
+# 5 ベッドの列 (80 片)。ベッドごとに片側だけ照らす。以前は片が多いとして割らず、明るい側と暗い側がずれた
+cat > "$WORK/bm5.ppfd" <<EOT
+OpenPPFD 1 0
+wavelength = 660 730 70
+chamber = 3.1 0.9 0.9
+patchdiv = 8 5
+targetsub = 2
+leafscatter = on
+material = w gray 0.4
+material = leaf table 660:0.06:0.03 730:0.45:0.42
+spectrum = s table 660:1 730:0.5
+wall = all w
+$(awk 'BEGIN {for (i = 0; i < 5; i++) printf "canopy = 0.4 0.15 2.5 0.5 leaf %.1f %.1f 0.15 0.75\nled = %.2f 0.45 0.8 10 s beam 12\n", 0.1 + 0.6 * i, 0.6 + 0.6 * i, 0.2 + 0.6 * i}')
+sensor = ul 1.3 0.75 0.42 1.55 0.75 0.42 1.3 0.15 0.42 3 6
+sensor = ur 1.55 0.75 0.42 1.8 0.75 0.42 1.55 0.15 0.42 3 6
+end
+EOT
+sed 's/^end/montecarlo = 6000000 5\nend/' "$WORK/bm5.ppfd" > "$WORK/bm5m.ppfd"
+warned "five beds: no warning left" bm5.ppfd 'lit unevenly' 0
+if grep -q 'chosen automatically' "$WORK/ppfd.log"; then echo "five beds: split -> OK"
+else echo "five beds: split -> NG" >&2; status=1; fi
+cp "$WORK/ppfd_summary.csv" "$WORK/bm5.csv"
+run bm5m.ppfd
+for t in ul ur; do
+	chk "five beds: $t PPFD vs MC" "$(awk -F, -v n=$t '$1 == n {print $5}' "$WORK/bm5.csv")" "$(sumrow $t 5)" 6e-2
+	chk "five beds: $t R:FR vs MC" "$(awk -F, -v n=$t '$1 == n {print $15}' "$WORK/bm5.csv")" "$(sumrow $t 15)" 6e-2
+done
+# 割ると片が多すぎる群落 (33 ベッド x 16) は割らずに知らせる
+sed "s/^patchdiv .*/patchdiv = 2 2/; s/^targetsub .*//; /^wall = xmax/d; /^target /d; /^sensor = ur/d; s/3 4$/1 2/; s/4 4$/2 2/; s/^canopy .*/$(awk 'BEGIN {for (i = 0; i < 33; i++) printf "canopy = 0.5 0.25 3 0.5 leaf %.3f %.3f %.2f %.2f\\n", 0.1 + 0.12 * (i % 11), 0.2 + 0.12 * (i % 11), 0.1 + 0.25 * int(i / 11), 0.3 + 0.25 * int(i / 11)}')/" "$WORK/bm.ppfd" > "$WORK/bmn.ppfd"
+warned "too many pieces: not split, warned" bmn.ppfd 'lit unevenly' 1
+if grep -q 'NOT split automatically' "$WORK/ppfd.log"; then echo "too many pieces: logged -> OK"
+else echo "too many pieces: logged -> NG" >&2; status=1; fi
 
 echo
 if [ "$status" -ne 0 ]; then
