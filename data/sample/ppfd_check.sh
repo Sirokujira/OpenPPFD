@@ -3188,9 +3188,9 @@ echo "canopy = 0.4 0.3 1 0.5 leaf"
 echo "canopy = 0.3 0.1 2 0.5 leaf"
 echo end; } > "$WORK/bh5n.ppfd"
 warned "leafscatter off, inside the canopy" bh5.ppfd 'use leafscatter = on' 1
-v=$(sed -n 's/.*(about \([0-9.]*\) % in PPFD and \([0-9]*\) %.*/\2/p' "$WORK/ba.err")
+v=$(sed -n 's/.*R:FR should be about \([0-9.]*\), not.*/\1/p' "$WORK/ba.err")
 warned "  same canopy in 2 layers" bh5n.ppfd 'scattered back' 1
-chk "  same estimate" "$(sed -n 's/.*(about \([0-9.]*\) % in PPFD and \([0-9]*\) %.*/\2/p' "$WORK/ba.err")" "$v" 1e-9
+chk "  same estimate" "$(sed -n 's/.*R:FR should be about \([0-9.]*\), not.*/\1/p' "$WORK/ba.err")" "$v" 1e-9
 sed -e 's/^canopy .*/canopy = 0.45 0.05 3.5 0.5 leaf 0.1 0.55 0.1 0.7\ncanopy = 0.15 0.05 0.8 0.5 leaf 0.6 1.1 0.1 0.7/' \
 	-e 's/^target .*/target = low 0.17 4 4 0.6 1.1 0.1 0.7/' "$WORK/bh5.ppfd" > "$WORK/bh6.ppfd"
 warned "above a low bed next to a tall one: warned" bh6.ppfd 'target "low" : light scattered back' 1
