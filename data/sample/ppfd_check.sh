@@ -3670,6 +3670,51 @@ for t in ml mr ll lr; do
 	chk "side light: $t R:FR vs MC" "$(awk -F, -v n=$t '$1 == n {print $15}' "$WORK/bo.csv")" "$(sumrow $t 15)" 6e-2
 done
 
+echo "== (bp) thin divider missed by targetsub = 2, and advice for a split canopy =="
+# 幅 2 cm の仕切りが横切る面では、2 x 2 点も 3 x 3 点も仕切りを外し、面の平均が +3% ずれたまま
+# 警告が出なかった (確認の点は 4 x 4 以上)。targetsub = 8 なら光子追跡と合う
+cat > "$WORK/bp.ppfd" <<EOT
+OpenPPFD 1 0
+wavelength = 655 665 5
+chamber = 1.6 1.0 1.6
+patchdiv = 6 6
+targetsub = 2
+material = d gray 0.18
+wall = all d
+spectrum = s mono 660
+led = 0.8 0.5 1.45 10 s size 0.7 0.95 6 6
+occluder = p 0.8 0.82 0 1.0 0.7 1.0 d
+target = up 0.76 6 6 0.2 1.46 0.1 0.8
+end
+EOT
+sed 's/^targetsub .*/targetsub = 8/' "$WORK/bp.ppfd" > "$WORK/bp8.ppfd"
+sed 's/^end/montecarlo = 4000000 5\nend/' "$WORK/bp.ppfd" > "$WORK/bpm.ppfd"
+warned "thin divider, targetsub = 2: warned" bp.ppfd 'average PPFD is off' 1
+warned "thin divider, targetsub = 8: silent" bp8.ppfd 'average PPFD is off' 0
+BP8=$(sumrow up 5)
+run bpm.ppfd
+chk "thin divider: targetsub = 8 vs MC" "$BP8" "$(sumrow up 5)" 1e-2
+# 1 つの隅だけを照らした群落 : 暗い側は 4 x 4 より細かくしても直らないので、細かくするようには勧めない
+cat > "$WORK/bpl.ppfd" <<EOT
+OpenPPFD 1 0
+wavelength = 660 730 70
+chamber = 1.3 1.0 1.4
+patchdiv = 4 4
+leafscatter = on
+material = d gray 0.17
+material = leaf table 660:0.06:0.03 730:0.45:0.42
+spectrum = s table 660:1 730:0.5
+wall = all d
+led = 1.2 0.9 1.25 10 s beam 40
+canopy = 0.54 0.12 1.8 0.5 leaf 0.3 0.95 0.2 0.8
+target = mid 0.33 4 4 0.3 0.95 0.2 0.8
+end
+EOT
+sed 's/^end/leafdiv = 2 4\nend/' "$WORK/bpl.ppfd" > "$WORK/bpl2.ppfd"
+warned "canopy split 4 x 4: montecarlo advised" bpl.ppfd 'lit unevenly.*finer leafdiv does not help; use montecarlo' 1
+warned "canopy split 4 x 4: no finer leafdiv"   bpl.ppfd 'use leafdiv' 0
+warned "canopy split 2 x 4: 4 x 4 advised"      bpl2.ppfd 'lit unevenly.*use leafdiv = 4 4' 1
+
 echo
 if [ "$status" -ne 0 ]; then
 	echo "*** PPFD validation FAILED" >&2

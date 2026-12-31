@@ -414,6 +414,47 @@ static double deposit_straight(const ppfd_t *p, vec3_t a, vec3_t b, double w, do
 区間どうしは空間的に重ならないので順序は一意。
 */
 #define BED_MAXSEG 2048
+/* 範囲 [c0, c1] の、展開した空間の k 番目の複製での範囲 */
+static void copy_range(double L, int k, double c0, double c1, double *lo, double *hi)
+{
+	const double u = spec_axis_map(c0, L, k), v = spec_axis_map(c1, L, k);
+	*lo = (u < v) ? u : v;
+	*hi = (u < v) ? v : u;
+}
+
+/* 区間 [ta, tb] を 1 軸の範囲 [lo, hi] で切る。戻り値 0 : 残らない (canopy_box_intervals と同じ式) */
+static int clip_axis(double a, double d, double len, double lo, double hi, double *ta, double *tb)
+{
+	double s0, s1;
+
+	if (fabs(d) < (EPS * (len + 1.0))) return (a >= lo) && (a < hi);   /* 軸に平行 : 半開区間 [lo, hi) */
+	s0 = (lo - a) / d;
+	s1 = (hi - a) / d;
+	if (s0 > s1) { const double t = s0; s0 = s1; s1 = t; }
+	if (s0 > *ta) *ta = s0;
+	if (s1 < *tb) *tb = s1;
+	return *tb > *ta;
+}
+
+/* 線分 (始点 a、向き d) が、箱の複製 k を余裕 pad だけ広げたものを通るか (外れる箱を先に除くため) */
+static int crosses_copy(const double *L, const int *k, double x0, double x1, double y0, double y1, double z0, double z1,
+                        const double *a, const double *d, double len, double pad)
+{
+	const double c0[3] = { x0, y0, z0 }, c1[3] = { x1, y1, z1 };
+	double lo, hi, ta = 0.0, tb = 1.0;
+	int    i;
+
+	for (i = 0; i < 3; i++) {
+		copy_range(L[i], k[i], c0[i], c1[i], &lo, &hi);
+		if (((a[i] < lo - pad) && (a[i] + d[i] < lo - pad)) || ((a[i] > hi + pad) && (a[i] + d[i] > hi + pad))) return 0;
+	}
+	for (i = 0; i < 3; i++) {
+		copy_range(L[i], k[i], c0[i], c1[i], &lo, &hi);
+		if (!clip_axis(a[i], d[i], len, lo - pad, hi + pad, &ta, &tb)) return 0;
+	}
+	return 1;
+}
+
 static double deposit_beds(const ppfd_t *p, vec3_t a, vec3_t b, double w, double *dep)
 {
 	const canopy_t *c = &p->canopy;
@@ -423,47 +464,60 @@ static double deposit_beds(const ppfd_t *p, vec3_t a, vec3_t b, double w, double
 	int    gi[BED_MAXSEG];
 	int    n = 0, j, m, i, k;
 	const double pad = 1e-9 * (p->Lx + p->Ly + p->Lz);
-	/* 床・天井が鏡面なら、展開した z は実際の高さと違うので層を先に除かない */
-	const int zmir = ((p->mat[p->wallmat[4]].rhos > 0.0) || (p->mat[p->wallmat[5]].rhos > 0.0))
-		&& !((a.z >= 0.0) && (a.z < p->Lz) && (b.z >= 0.0) && (b.z < p->Lz));
+	const double L[3] = { p->Lx, p->Ly, p->Lz };
+	const double ac[3] = { a.x, a.y, a.z }, bc[3] = { b.x, b.y, b.z };
+	const double dc[3] = { b.x - a.x, b.y - a.y, b.z - a.z };
+	int    klo[3], khi[3], kc[3], nrep;
 
-	for (j = 0; j < p->nslab; j++) {
-		const cslab_t *sl = &p->slab[j];
-		const double h = (sl->ztop - sl->zbot) / nl;
-		double zlo = 1e300, zhi = -1e300;
-		if (p->nslab > 1) {
-			/*
-			外れる箱と層を先に除く (結果は変えない : 残った層は同じ式で測る)。
-			leafdiv で割った組は、割る前の箱を外れれば組ごと飛ばす。箱は丸めの
-			分だけ広げて調べる。側壁の鏡映は z を保つので、光線が箱の中にいる
-			間の z の範囲だけを見ればよい。
-			*/
-			double v0[64], v1[64];
-			int ni;
-			if (sl->gn > 1) {
-				ni = canopy_box_intervals(p, sl->gx0 - pad, sl->gx1 + pad, sl->gy0 - pad, sl->gy1 + pad,
-				                          sl->zbot - pad, sl->ztop + pad, a, b, v0, v1, 64);
-				if (ni == 0) { j += sl->gn - 1; continue; }
-			}
-			ni = canopy_box_intervals(p, sl->x0 - pad, sl->x1 + pad, sl->y0 - pad, sl->y1 + pad,
-			                          sl->zbot - pad, sl->ztop + pad, a, b, v0, v1, 64);
-			for (k = 0; k < ni; k++) {
-				const double za = a.z + ((b.z - a.z) * v0[k]), zb = a.z + ((b.z - a.z) * v1[k]);
-				if (za < zlo) zlo = za;
-				if (zb < zlo) zlo = zb;
-				if (za > zhi) zhi = za;
-				if (zb > zhi) zhi = zb;
-			}
-			if (ni == 0) continue;
+	if (len <= 0.0) return 1.0;
+	/* 直線が通りうる複製の番号 (box_path と同じ。鏡面の無い軸は 0 だけ) */
+	for (i = 0; i < 3; i++) {
+		klo[i] = khi[i] = 0;
+		if (((p->mat[p->wallmat[2 * i]].rhos > 0.0) || (p->mat[p->wallmat[(2 * i) + 1]].rhos > 0.0)) && (L[i] > 0.0)) {
+			const int ka = (int)floor(ac[i] / L[i]), kb = (int)floor(bc[i] / L[i]);
+			klo[i] = (ka < kb) ? ka : kb;
+			khi[i] = (ka < kb) ? kb : ka;
 		}
-		for (m = 0; m < nl; m++) {
-			double u0[64], u1[64];
-			if ((p->nslab > 1) && !zmir && ((sl->ztop - (m * h) < zlo - pad) || (sl->ztop - ((m + 1) * h) > zhi + pad))) continue;
-			const int ni = canopy_box_intervals(p, sl->x0, sl->x1, sl->y0, sl->y1,
-			                                    sl->ztop - ((m + 1) * h), sl->ztop - (m * h), a, b, u0, u1, 64);
-			for (k = 0; (k < ni) && (n < BED_MAXSEG); k++) {
-				t0[n] = u0[k];
-				t1[n] = u1[k];
+	}
+	nrep = (khi[0] - klo[0] + 1) * (khi[1] - klo[1] + 1) * (khi[2] - klo[2] + 1);
+	for (kc[0] = klo[0]; kc[0] <= khi[0]; kc[0]++)
+	for (kc[1] = klo[1]; kc[1] <= khi[1]; kc[1]++)
+	for (kc[2] = klo[2]; kc[2] <= khi[2]; kc[2]++) {
+		/* 直線が通らない複製 (番号の箱の隅の方) は丸ごと飛ばす */
+		if ((nrep > 1) && !crosses_copy(L, kc, 0.0, L[0], 0.0, L[1], 0.0, L[2], ac, dc, len, pad)) continue;
+		for (j = 0; j < p->nslab; j++) {
+			const cslab_t *sl = &p->slab[j];
+			const double h = (sl->ztop - sl->zbot) / nl;
+			double lo[2], hi[2], ta = 0.0, tb = 1.0, za, zb;
+			int    ok = 1;
+
+			/*
+			外れる箱と層を先に除く (結果は変えない : 残った層は同じ式で測る)。箱は
+			丸めの分だけ広げて調べる。leafdiv で割った組は、割る前の箱を外れれば
+			組ごと飛ばす。
+			*/
+			if ((sl->gn > 1) && !crosses_copy(L, kc, sl->gx0, sl->gx1, sl->gy0, sl->gy1, sl->zbot, sl->ztop, ac, dc, len, pad)) {
+				j += sl->gn - 1;
+				continue;
+			}
+			/* x と y の区間は層によらないので、スラブごとに 1 度だけ求める */
+			copy_range(L[0], kc[0], sl->x0, sl->x1, &lo[0], &hi[0]);
+			copy_range(L[1], kc[1], sl->y0, sl->y1, &lo[1], &hi[1]);
+			for (i = 0; i < 2; i++) {
+				if (((ac[i] < lo[i] - pad) && (bc[i] < lo[i] - pad)) || ((ac[i] > hi[i] + pad) && (bc[i] > hi[i] + pad))) ok = 0;
+			}
+			for (i = 0; (i < 2) && ok; i++) ok = clip_axis(ac[i], dc[i], len, lo[i], hi[i], &ta, &tb);
+			if (!ok) continue;
+			za = a.z + (dc[2] * ta);
+			zb = a.z + (dc[2] * tb);
+			if (za > zb) { const double t = za; za = zb; zb = t; }
+			for (m = 0; (m < nl) && (n < BED_MAXSEG); m++) {
+				double z0, z1, u0 = ta, u1 = tb;
+				copy_range(L[2], kc[2], sl->ztop - ((m + 1) * h), sl->ztop - (m * h), &z0, &z1);
+				if ((z1 < za - pad) || (z0 > zb + pad)) continue;
+				if (!clip_axis(a.z, dc[2], len, z0, z1, &u0, &u1)) continue;
+				t0[n] = u0;
+				t1[n] = u1;
 				gi[n] = (j * nl) + m;
 				n++;
 			}

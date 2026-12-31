@@ -65,8 +65,8 @@ static void direct_cell(const ppfd_t *p, const target_t *t, int ix, int iy, int 
 
 /*
 中心 1 点で足りるか : マスの中で平均した直接光との差が、面の平均 PPFD の 1% を
-超えるなら知らせる (値は変えない)。targetsub を付けたときは、1 辺の点を 1 つ増やした
-平均との差で足りているかを見る (点の位置がすべて変わるので、縁の拾い方の誤差が
+超えるなら知らせる (値は変えない)。targetsub を付けたときは、1 辺の点を増やした
+平均 (1 つ多く、縁を作るものがあれば 4 点以上) との差で足りているかを見る (点の位置がすべて変わるので、縁の拾い方の誤差が
 そのまま差に出る。水平すれすれの配光の縁では targetsub = 8 でも 3% ずれる)。
 dind は物体が横切らないマスの間接光の差の合計 (indirect_spread)。
 */
@@ -86,7 +86,7 @@ static double warn_cell_average(ppfd_t *p, const target_t *t, const double *dq, 
 	if (fabs(d) <= (0.01 * s)) return d / s;
 	*warned = 1;
 	if (p->targetsub > 1) {
-		plog(p, "* WARNING : target \"%s\" : targetsub = %d is not enough; one more point per side changes the average "
+		plog(p, "* WARNING : target \"%s\" : targetsub = %d is not enough; more points per side change the average "
 			"PPFD by %+.1f %% (use targetsub = %d or more cells)\n", t->name, p->targetsub, 100.0 * d / s,
 			(p->targetsub < 21) ? (3 * p->targetsub) : 64);
 		fprintf(stderr, "*** warning : target \"%s\" : the average PPFD is off by about %.1f %% even with targetsub = %d "
@@ -1245,11 +1245,12 @@ static int warn_leaf_band(ppfd_t *p, const strans_t *str, int nstr, const double
 	/* 上からの光が一様なら 4 分割で足りる (光子追跡と 5% 以内。8 分割でも良くならない) ので、勧めるものが無い */
 	if (all && (p->canopy.ndivx >= 4) && (p->canopy.ndivy >= 4)) return 0;
 	if (!split) sprintf(adv, "use leafdiv = 4 4 or more");
-	else if ((p->canopy.ndivx >= 16) && (p->canopy.ndivy >= 16)) sprintf(adv, "use montecarlo");
+	/* 4 x 4 より細かくしても、暗い側のずれは減らない (1 辺だけ照らした群落の R:FR が 4、8、12 分割で -35、-38、-38%) */
+	else if ((p->canopy.ndivx >= 4) && (p->canopy.ndivy >= 4)) sprintf(adv, "finer leafdiv does not help; use montecarlo");
 	else {
-		const int nx = (2 * p->canopy.ndivx < 16) ? (2 * p->canopy.ndivx) : 16;
-		const int ny = (2 * p->canopy.ndivy < 16) ? (2 * p->canopy.ndivy) : 16;
-		sprintf(adv, "use leafdiv = %d %d, or montecarlo", nx, ny);
+		const int nx = (p->canopy.ndivx >= 4) ? p->canopy.ndivx : (2 * p->canopy.ndivx);
+		const int ny = (p->canopy.ndivy >= 4) ? p->canopy.ndivy : (2 * p->canopy.ndivy);
+		sprintf(adv, "use leafdiv = %d %d, or montecarlo", (nx > 4) ? nx : 4, (ny > 4) ? ny : 4);
 	}
 	E = (double *)xmalloc((size_t)p->nlam * sizeof(double));
 	res = (double *)xcalloc((size_t)p->nslab * 6, sizeof(double));
@@ -1577,6 +1578,8 @@ static void gather_target(ppfd_t *p)
 	strans_t *str = (strans_t *)xmalloc((size_t)MAXSPECT * sizeof(strans_t));
 	const int nstr = spec_transforms(p, str, MAXSPECT);
 	const int nchk = subcheck(p);
+	/* targetsub の確認の点。1 つ増やすだけだと、2 では薄い仕切りを 2 x 2 も 3 x 3 も外す */
+	const int nmore = (p->targetsub + 1 > nchk) ? (p->targetsub + 1) : nchk;
 	int     it, i;
 
 	if (p->canopy.on) {
@@ -1611,7 +1614,7 @@ static void gather_target(ppfd_t *p)
 			if (p->targetsub > 1) {
 				double *Es = (double *)xmalloc((size_t)nl * sizeof(double));
 				direct_cell(p, t, ix, iy, p->targetsub, E);
-				direct_cell(p, t, ix, iy, p->targetsub + 1, Es);
+				direct_cell(p, t, ix, iy, nmore, Es);
 				dq[ic] = calc_ppfd(p, Es) - calc_ppfd(p, E);
 				free(Es);
 			}
@@ -1625,7 +1628,15 @@ static void gather_target(ppfd_t *p)
 
 			crossed = cell_crossed(p, t, ix, iy);
 			if (p->targetsub > 1) {
+				const double qd = calc_ppfd(p, E);
 				indirect_average(p, t, ix, iy, x, str, nstr, kext, E);
+				if (crossed && (p->targetsub <= 4)) {
+					/* 物体が横切るマスは間接光も途切れる (indirect_spread は横切らないマスだけを見る) */
+					double *Em = (double *)xcalloc((size_t)nl, sizeof(double));
+					indirect_cell(p, t, ix, iy, nmore, str, nstr, kext, Em);
+					dq[ic] += calc_ppfd(p, Em) - (calc_ppfd(p, E) - qd);
+					free(Em);
+				}
 			}
 			else {
 				gather_indirect(p, x, nz, str, nstr, kext, E);
