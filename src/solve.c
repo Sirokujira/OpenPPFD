@@ -875,6 +875,17 @@ static double leaf_refl(double q, double T)
 	return (r * (1.0 - (t * t))) / (1.0 - (r * r * t * t));
 }
 
+/*
+厚さ T の葉の層を抜ける光の、leafscatter を付けない計算 (exp(-T)) に対する比。exp(-T) は
+下へ限りなく続く群落の減り方で、層の出口から先に葉が無ければ返ってくる光が無い分だけ少ない。
+遠赤色で最大 2 割 : 暗い壁の群落の下の R:FR は表示より 28% 高い。
+*/
+static double leaf_pass(double q, double T)
+{
+	const double r = (1.0 - q) / (1.0 + q), t = exp(-T);
+	return (1.0 - (r * r)) / (1.0 - (r * r * t * t));
+}
+
 /* スラブ j と同じ範囲でその上 (dir = 1) か下 (-1) にすき間なく続くスラブ。無ければ -1 */
 static int leaf_next(const ppfd_t *p, int j, int dir)
 {
@@ -980,9 +991,9 @@ static void add_leaf_return(const ppfd_t *p, vec3_t x, vec3_t nz, const double *
 	}
 }
 
-/* 群落の中の測定面 : 上と下の葉が返し合う分 (Ec はいまの値、Ea は外から返る分。Ea へ足す) */
+/* 群落の中の測定面 : 上と下の葉が返し合う分 (Ec はいまの値、Ea は外から返る分。Ea へ足す)。loss = 1 なら抜ける光の損失も数える */
 static void leaf_inside(const ppfd_t *p, vec3_t x, vec3_t n, const double *M, const double *e, const strans_t *str, int nstr,
-                        const double *kext, const double *Ec, double *Ea)
+                        const double *kext, const double *Ec, int loss, double *Ea)
 {
 	const int nl = p->nlam;
 	double *Eo;
@@ -1002,8 +1013,10 @@ static void leaf_inside(const ppfd_t *p, vec3_t x, vec3_t n, const double *M, co
 		const double q = sqrt(1.0 - canopy_omega_slab(p, j, il));
 		const double rf = leaf_refl(q, leaf_depth(p, j, x.z, (n.z > 0.0) ? 1 : -1, il));   /* 面が向く側の葉 */
 		const double rb = leaf_refl(q, leaf_depth(p, j, x.z, (n.z > 0.0) ? -1 : 1, il));
+		const double pf = loss ? leaf_pass(q, leaf_depth(p, j, x.z, (n.z > 0.0) ? 1 : -1, il)) : 1.0;
+		const double pb = loss ? leaf_pass(q, leaf_depth(p, j, x.z, (n.z > 0.0) ? -1 : 1, il)) : 1.0;
 		const double E0 = Ec[il] + Ea[il];
-		Ea[il] += fabs(n.z) * (((E0 + (rf * Eo[il])) / (1.0 - (rf * rb))) - E0);
+		Ea[il] += fabs(n.z) * ((((pf * E0) + (rf * pb * Eo[il])) / (1.0 - (rf * rb))) - E0);
 	}
 	free(Eo);
 }
@@ -1029,7 +1042,7 @@ static void warn_leaf_off(ppfd_t *p, const strans_t *str, int nstr, const double
 	enum {NG = 4, NPASS = 3};
 	const int nl = p->nlam, n = p->npatch, nf = 6 * p->nslab;
 	const char *adv;
-	double *M, *D, *G, *e;
+	double *M, *D, *G, *I, *e, *ep;
 	int     js, il, it, ip, jf, pass, any = 0;
 
 	if (!p->canopy.on || p->canopy.scatter) return;
@@ -1047,9 +1060,11 @@ static void warn_leaf_off(ppfd_t *p, const strans_t *str, int nstr, const double
 	M = (double *)xcalloc((size_t)nf * nl, sizeof(double));
 	D = (double *)xcalloc((size_t)nf * nl, sizeof(double));
 	G = (double *)xcalloc((size_t)nf * nl, sizeof(double));
+	I = (double *)xcalloc((size_t)nf * nl, sizeof(double));      /* 上面・下面に入る光 */
 	e = (double *)xcalloc((size_t)n * nl, sizeof(double));
 	for (pass = 0; pass < NPASS; pass++) {
 		memset(G, 0, (size_t)nf * nl * sizeof(double));
+		memset(I, 0, (size_t)nf * nl * sizeof(double));
 #ifdef _OPENMP
 #pragma omp parallel for schedule(dynamic) private(js, il)
 #endif
@@ -1093,8 +1108,23 @@ static void warn_leaf_off(ppfd_t *p, const strans_t *str, int nstr, const double
 				const double mu = 0.85, rb = 1.0 - (q * (1.0 + (2.0 * mu)) / (1.0 + (2.0 * mu * q)));
 				const double wd = ((kf < 2) && (q < 1.0)) ? (rb * (1.0 + q) / (1.0 - q)) : 1.0;
 				g[il] = ((E[il] + (wd * Ed[il])) / (NG * NG)) * leaf_refl(q, T);
+				if (kf < 2) I[((size_t)jf * nl) + il] = (E[il] + Ed[il]) / (NG * NG);
 			}
 			free(E);
+		}
+		/* 上面から入って下面へ抜ける光 (とその逆) の、計算より少ない分を負の光として出口の面から出す */
+		for (js = 0; js < p->nslab; js++) {
+			int kf;
+			for (kf = 0; kf < 2; kf++) {
+				int k = js, m;
+				while ((m = leaf_next(p, k, kf ? 1 : -1)) >= 0) k = m;      /* 重ねて書いた群落の反対の端 */
+				if (leaf_next(p, js, kf ? -1 : 1) >= 0) continue;
+				for (il = 0; il < nl; il++) {
+					const double T = leaf_depth(p, js, 0.0, 0, il);
+					G[(((size_t)((6 * k) + 1 - kf)) * nl) + il] -= I[(((size_t)((6 * js) + kf)) * nl) + il] * exp(-T)
+						* (1.0 - leaf_pass(sqrt(1.0 - canopy_omega_slab(p, js, il)), T));
+				}
+			}
 		}
 		for (il = 0; il < nl; il++) {
 			double a = 0.0, b = 0.0, w = 1.0;
@@ -1111,8 +1141,12 @@ static void warn_leaf_off(ppfd_t *p, const strans_t *str, int nstr, const double
 		memcpy(D, G, (size_t)nf * nl * sizeof(double));
 		leaf_spread(p, (pass == NPASS - 1) ? M : D, str, nstr, kext, e);
 	}
-	free(D);
+	/* D : 返る光だけ (抜ける光の損失を除いた正の分) */
+	for (jf = 0; jf < nf * nl; jf++) D[jf] = fmax(M[jf], 0.0);
+	ep = (double *)xcalloc((size_t)n * nl, sizeof(double));
+	leaf_spread(p, D, str, nstr, kext, ep);
 	free(G);
+	free(I);
 
 	for (it = 0; it < p->ntarget; it++) {
 		const target_t *t = &p->target[it];
@@ -1120,7 +1154,9 @@ static void warn_leaf_off(ppfd_t *p, const strans_t *str, int nstr, const double
 		double *E0 = (double *)xcalloc((size_t)nl, sizeof(double));
 		double *E1 = (double *)xcalloc((size_t)nl, sizeof(double));
 		double *Ea = (double *)xmalloc((size_t)nl * sizeof(double));
-		double q0, q1, d, rd = 0.0;
+		double *Ep = (double *)xcalloc((size_t)nl, sizeof(double));
+		double *Er = (double *)xmalloc((size_t)nl * sizeof(double));
+		double q0, q1, d, rd = 0.0, fr0 = 0.0, dp, rp = 0.0;
 		int k, hasfr = 0, inside = 0;
 		for (k = 0; k < mx * my; k++) {
 			const int ix = (((2 * (k % mx)) + 1) * t->nx) / (2 * mx), iy = (((2 * (k / mx)) + 1) * t->ny) / (2 * my);
@@ -1133,18 +1169,29 @@ static void warn_leaf_off(ppfd_t *p, const strans_t *str, int nstr, const double
 			memset(Ea, 0, (size_t)nl * sizeof(double));
 			add_leaf_return(p, x, t->n, M, str, nstr, kext, Ea);
 			gather_mean(p, e, x, t->n, str, nstr, kext, Ea);
-			leaf_inside(p, x, t->n, M, e, str, nstr, kext, Ec, Ea);
+			leaf_inside(p, x, t->n, M, e, str, nstr, kext, Ec, 1, Ea);
+			memset(Er, 0, (size_t)nl * sizeof(double));
+			add_leaf_return(p, x, t->n, D, str, nstr, kext, Er);
+			gather_mean(p, ep, x, t->n, str, nstr, kext, Er);
+			leaf_inside(p, x, t->n, D, ep, str, nstr, kext, Ec, 0, Er);
+			for (il = 0; il < nl; il++) Ep[il] += Er[il];
 			for (il = 0; il < nl; il++) E1[il] += Ea[il];
 		}
-		for (il = 0; il < nl; il++) E1[il] += E0[il];
+		for (il = 0; il < nl; il++) {
+			E1[il] += E0[il];
+			Ep[il] += E0[il];
+		}
 		q0 = calc_ppfd(p, E0);
 		q1 = calc_ppfd(p, E1);
 		d = (q0 > 0.0) ? ((q1 / q0) - 1.0) : 0.0;
+		dp = (q0 > 0.0) ? ((calc_ppfd(p, Ep) / q0) - 1.0) : 0.0;
 		{
 			const double r0 = calc_bandppf(p, E0, 655.0, 665.0), f0 = calc_bandppf(p, E0, 725.0, 735.0);
 			const double r1 = calc_bandppf(p, E1, 655.0, 665.0), f1 = calc_bandppf(p, E1, 725.0, 735.0);
 			if ((r0 > 0.0) && (f0 > 0.0) && (r1 > 0.0) && (f1 > 0.0)) {
-				rd = ((r1 / f1) / (r0 / f0)) - 1.0;
+				fr0 = r0 / f0;
+				rd = ((r1 / f1) / fr0) - 1.0;
+				rp = ((calc_bandppf(p, Ep, 655.0, 665.0) / calc_bandppf(p, Ep, 725.0, 735.0)) / fr0) - 1.0;
 				hasfr = 1;
 			}
 		}
@@ -1154,22 +1201,33 @@ static void warn_leaf_off(ppfd_t *p, const strans_t *str, int nstr, const double
 				if ((p->emit[ip].pos.z < p->slab[js].ztop) && (p->emit[ip].pos.z > p->slab[js].zbot)) inside = 1;
 			}
 		}
-		if ((d > 0.01) || (fabs(rd) > 0.05)) {
-			char fr[48] = "";      /* 赤か遠赤の光が無ければ R:FR は書かない */
-			if (hasfr) snprintf(fr, sizeof(fr), " and %.0f %% in R:FR", 100.0 * fabs(rd));
-			plog(p, "* WARNING : target \"%s\" : light scattered back by the leaves is ignored without leafscatter; "
-				"it matters by about %.1f %% in the average PPFD%s%s (use %s)\n",
-				t->name, 100.0 * d, fr, inside ? ", and several times more with a lamp at canopy height" : "", adv);
-			fprintf(stderr, "*** warning : target \"%s\" : light scattered back by the leaves is ignored "
-				"(about %.1f %% in PPFD%s%s); use %s\n",
-				t->name, 100.0 * d, fr, inside ? ", several times more with a lamp at canopy height" : "", adv);
+		/* 返る光と抜ける光の損失が打ち消し合うときも、片方だけの大きさで知らせる (見積もりの差は当てにならない) */
+		if ((fabs(d) > 0.01) || (fabs(rd) > 0.05) || (dp > 0.01) || (fabs(rp) > 0.05)) {
+			char msg[128], fr[64] = "";      /* 赤か遠赤の光が無ければ R:FR は書かない */
+			const char *in = inside ? ", and several times more with a lamp at canopy height" : "";
+			if ((fabs(d) > 0.01) || (fabs(rd) > 0.05)) {
+				if (hasfr) snprintf(fr, sizeof(fr), "; R:FR should be about %.2f, not %.2f", fr0 * (1.0 + rd), fr0);
+				snprintf(msg, sizeof(msg), "counting it changes the average PPFD by about %+.1f %%%s", 100.0 * d, fr);
+			}
+			else {
+				if (hasfr) snprintf(fr, sizeof(fr), " and %.0f %% in R:FR", 100.0 * fabs(rp));
+				snprintf(msg, sizeof(msg), "it matters by up to about %.1f %% in the average PPFD%s", 100.0 * dp, fr);
+			}
+			plog(p, "* WARNING : target \"%s\" : light scattered back by the leaves is ignored without leafscatter; %s%s (use %s)\n",
+				t->name, msg, in, adv);
+			fprintf(stderr, "*** warning : target \"%s\" : light scattered back by the leaves is ignored (%s%s); use %s\n",
+				t->name, msg, in, adv);
 		}
 		free(E0);
 		free(E1);
 		free(Ea);
+		free(Ep);
+		free(Er);
 	}
+	free(D);
 	free(M);
 	free(e);
+	free(ep);
 }
 
 /* 0 : PPFD、1 : 赤 (600-700 nm)、2 : 遠赤 (700-780 nm) の光量子 */
