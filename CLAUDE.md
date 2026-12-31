@@ -20,7 +20,7 @@ V(λ) ではなく McCree 作用曲線、lm ではなく µmol/m²/s。この 2 
 cmake -B build -DCMAKE_BUILD_TYPE=Release
 cmake --build build -j"$(nproc)"
 
-# 検証 : 解析解・SI 定義値との比較 (全 607 判定)
+# 検証 : 解析解・SI 定義値との比較 (全 610 判定)
 sh data/sample/ppfd_check.sh bin/oppfd /tmp/ppfd-check
 # 節を 4 個ずつ同時に流す (判定は同じ。3 OS の CI はこちら)
 sh data/sample/ppfd_check_par.sh bin/oppfd /tmp/ppfd-check 4
@@ -578,8 +578,10 @@ sh data/sample/ppfd_check_par.sh bin/oppfd /tmp/ppfd-check 4
   (`warn_leaf_off`)。葉は遠赤色の 8 割を散乱するので、返る分を捨てると PPFD は数 % でも
   R:FR が 10〜50% 高く出る。既定の値は変えず、面に届く光 × 有限の厚さの拡散層の反射率を
   壁との反射 (`radiosity_spread`) まで含めて見積もり、PPFD 1% か R:FR 5% を超えたら
-  警告する。暗い壁の群落の下では符号が逆になることがあるので大きさだけを書く。
-  判定 (ay) が縛る。
+  警告し、補正後の R:FR の見込みを書く (「72%」では表示が 3 倍高いことが伝わらない)。反対の面から抜ける光の損失
+  (`leaf_pass`。その先に葉が無い分、`exp(-T)` より遠赤色で最大 2 割少ない) も数える : 数えないと暗い壁の群落の下で
+  向きが逆になる。返る光と損失が打ち消し合うときは、返る光だけの大きさを書く。光子追跡との差は、灯具が群落の高さに
+  ない 13 配置で R:FR 15% 以内 (群落の高さにあると群落の中で最大 2 倍)。判定 (ay) (bq) が縛る。
 - **光源が測定面のマス 1 個より近いときは警告する** (`warn_close_lamps`)。
   測定面の値はマスの中心の値なので、真下の `1/d²` の山を拾い損ねて平均・最大・
   均斉度が決まらない (距離がマスの 0.2 倍で平均 -38%)。各点の値は正しいので

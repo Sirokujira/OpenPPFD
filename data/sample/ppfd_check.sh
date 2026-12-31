@@ -2206,11 +2206,11 @@ sed 's/^canopy .*/&\nmontecarlo = 4000000 7/' "$WORK/leafoff.ppfd" > "$WORK/leaf
 sed 's/^material = lf .*/material = lf gray 0/' "$WORK/leafoff.ppfd" > "$WORK/leafblack.ppfd"
 warned "leaf return: warned without leafscatter" leafoff.ppfd 'scattered back by the leaves' 1
 rf=$(sumrow up 15)
-est=$(sed -n 's/.*"up" : light scattered back.* and \([0-9]*\) % in R:FR.*/\1/p' "$WORK/ppfd.log")
+est=$(sed -n 's/.*"up" : light scattered back.*R:FR should be about \([0-9.]*\), not.*/\1/p' "$WORK/ppfd.log")
 warned "leaf return: quiet with leafscatter" leafon.ppfd 'scattered back by the leaves' 0
 ro=$(sumrow up 15)
-# 警告に書いた R:FR のずれ = leafscatter を付けたときの実際の変化
-chkabs "leaf return: R:FR estimate" "$(awk -v a="$rf" -v b="$ro" -v e="${est:-999}" 'BEGIN {print (1 - (b / a)) - (e / 100)}')" 0.06
+# 警告に書いた R:FR = leafscatter を付けたときの値 (表示の値 rf に対する比で比べる)
+chkabs "leaf return: R:FR estimate" "$(awk -v a="$rf" -v b="$ro" -v e="${est:-999}" 'BEGIN {print (e - b) / a}')" 0.06
 warned "leaf return: quiet for black leaves" leafblack.ppfd 'scattered back by the leaves' 0
 run leafmc.ppfd
 chk "leaf return: leafscatter R:FR == mc" "$ro" "$(sumrow up 15)" 8e-2
@@ -3714,6 +3714,39 @@ sed 's/^end/leafdiv = 2 4\nend/' "$WORK/bpl.ppfd" > "$WORK/bpl2.ppfd"
 warned "canopy split 4 x 4: montecarlo advised" bpl.ppfd 'lit unevenly.*finer leafdiv does not help; use montecarlo' 1
 warned "canopy split 4 x 4: no finer leafdiv"   bpl.ppfd 'use leafdiv' 0
 warned "canopy split 2 x 4: 4 x 4 advised"      bpl2.ppfd 'lit unevenly.*use leafdiv = 4 4' 1
+
+echo "== (bq) estimate for a canopy without leafscatter : also the light that leaves the far side =="
+# 暗い部屋では群落の下の遠赤色が表示より 2 割少ない (下に葉が無く、返る光が無い)。以前の警告は
+# 返る光だけを数えて向きが逆で、大きさも 1/3 だった。見積もりの値を光子追跡と比べる
+cat > "$WORK/bq.ppfd" <<EOT
+OpenPPFD 1 0
+wavelength = 660 730 70
+chamber = 1.6 1.0 1.6
+patchdiv = 6 6
+targetsub = 2
+material = d gray 0.1
+material = leaf table 660:0.06:0.03 730:0.45:0.42
+spectrum = s table 660:1 730:0.5
+wall = all d
+led = 0.8 0.5 1.5 10 s size 0.7 1.1 4 6
+canopy = 0.45 0.2 3 0.5 leaf 0.2 1.4 0.15 0.85
+target = lo 0.15 4 4 0.2 1.4 0.15 0.85
+sensor = dn 0.2 0.85 0.57 1.4 0.85 0.57 0.2 0.15 0.57 4 4
+end
+EOT
+sed 's/^end/montecarlo = 4000000 5\nend/' "$WORK/bq.ppfd" > "$WORK/bqm.ppfd"
+run bq.ppfd
+RQ=$(sumrow lo 15)
+for t in lo dn; do
+	sed -n 's/.*"'$t'" : light scattered back.*R:FR should be about \([0-9.]*\), not.*/\1/p' "$WORK/ppfd.log" > "$WORK/bq_$t.txt"
+done
+run bqm.ppfd
+for t in lo dn; do
+	est=$(cat "$WORK/bq_$t.txt")
+	chk "no leafscatter: $t R:FR estimate vs MC" "${est:-999}" "$(sumrow $t 15)" 15e-2
+done
+if awk -v a="$RQ" -v b="$(sumrow lo 15)" 'BEGIN {exit !(b > 1.15 * a)}'; then echo "no leafscatter: R:FR below is higher than shown -> OK"
+else echo "no leafscatter: R:FR below is higher than shown -> NG" >&2; status=1; fi
 
 echo
 if [ "$status" -ne 0 ]; then
