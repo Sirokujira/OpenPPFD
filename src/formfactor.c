@@ -942,15 +942,13 @@ void setup_ff(ppfd_t *p)
 			for (j = 0; j < n; j++) s += p->ff[((size_t)i * n) + j];
 			if (s <= 0.0) nblind++;
 			else if (fabs(s - 1.0) > emax) emax = fabs(s - 1.0);
-			for (j = i + 1; j < n; j++) {
-				const double a = p->patch[i].area * p->ff[((size_t)i * n) + j];
-				const double b = p->patch[j].area * p->ff[((size_t)j * n) + i];
-				const double m = (fabs(a) > fabs(b)) ? fabs(a) : fabs(b);
-				if (m > 1e-12) {
-					const double e = fabs(a - b) / m;
-					if (e > rmax) rmax = e;
-				}
+			/* 対ごとの相対誤差の最大だと、影でほとんど見えない対 (光をやりとりしない) だけで 1 になる。
+			   パッチが受ける光のうち合わない割合で見る */
+			s = 0.0;
+			for (j = 0; j < n; j++) {
+				s += fabs((p->patch[i].area * p->ff[((size_t)i * n) + j]) - (p->patch[j].area * p->ff[((size_t)j * n) + i]));
 			}
+			if ((p->patch[i].area > 0.0) && (s / p->patch[i].area > rmax)) rmax = s / p->patch[i].area;
 		}
 		p->ff_rowsum_err = emax;
 		p->ff_recip_err = rmax;

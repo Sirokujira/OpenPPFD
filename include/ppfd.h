@@ -370,7 +370,7 @@ typedef struct {
 
 	/* 診断 */
 	double    ff_rowsum_err;        /* 行和 Σ_j F_ij の 1 からの最大偏差 */
-	double    ff_recip_err;         /* 相反則 A_i F_ij = A_j F_ji の最大相対誤差 */
+	double    ff_recip_err;         /* 相反則 A_i F_ij = A_j F_ji : 合わない分の和 / A_i の最大 */
 	int       ff_nblind;            /* 完全に囲まれて何も見えないパッチ数 (行和 = 0) */
 	int       ff_npartial;          /* 遮蔽が部分的で標本化に頼ったパッチ対の数 */
 	int       niter;
