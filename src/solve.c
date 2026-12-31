@@ -1734,24 +1734,25 @@ static void gather_target(ppfd_t *p)
 				? v_add(t->org, v_add(v_scale(t->eu, (ix + 0.5) / t->nx), v_scale(t->ev, (iy + 0.5) / t->ny)))
 				: v_make(t->x0 + ((ix + 0.5) * dx), t->y0 + ((iy + 0.5) * dy), t->z);
 			double *E = &t->E[(size_t)ic * nl];
-			int crossed;
+			/* 物体が横切るマスは、細い板に当たる点が 4 x 4 では 1 点しか無いことがある (直接光だけ細かく見る) */
+			const int crossed = cell_crossed(p, t, ix, iy);
+			const int nd = (crossed && (nmore < 8)) ? 8 : nmore;
 
 			if (p->targetsub > 1) {
 				double *Es = (double *)xmalloc((size_t)nl * sizeof(double));
 				direct_cell(p, t, ix, iy, p->targetsub, E);
-				direct_cell(p, t, ix, iy, nmore, Es);
+				direct_cell(p, t, ix, iy, nd, Es);
 				dq[ic] = calc_ppfd(p, Es) - calc_ppfd(p, E);
 				free(Es);
 			}
 			else {
 				double *Es = (double *)xmalloc((size_t)nl * sizeof(double));
 				direct_point(p, x, nz, E);
-				direct_cell(p, t, ix, iy, nchk, Es);
+				direct_cell(p, t, ix, iy, crossed ? 8 : nchk, Es);
 				dq[ic] = calc_ppfd(p, Es) - calc_ppfd(p, E);
 				free(Es);
 			}
 
-			crossed = cell_crossed(p, t, ix, iy);
 			if (p->targetsub > 1) {
 				const double qd = calc_ppfd(p, E);
 				indirect_average(p, t, ix, iy, x, str, nstr, kext, E);

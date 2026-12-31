@@ -20,7 +20,7 @@ V(λ) ではなく McCree 作用曲線、lm ではなく µmol/m²/s。この 2 
 cmake -B build -DCMAKE_BUILD_TYPE=Release
 cmake --build build -j"$(nproc)"
 
-# 検証 : 解析解・SI 定義値との比較 (全 617 判定)
+# 検証 : 解析解・SI 定義値との比較 (全 618 判定)
 sh data/sample/ppfd_check.sh bin/oppfd /tmp/ppfd-check
 # 節を 4 個ずつ同時に流す (判定は同じ。3 OS の CI はこちら)
 sh data/sample/ppfd_check_par.sh bin/oppfd /tmp/ppfd-check 4
@@ -607,7 +607,8 @@ sh data/sample/ppfd_check_par.sh bin/oppfd /tmp/ppfd-check 4
   変わるなら、マスの中を平均した見込みの値を書いて知らせる (値は変えない)。判定 (br) が縛る。
 - **`sub_shift` は 4 点以上なら等間隔に並べる**。黄金比のままだとマスの端に 5〜6% のすき間が空き、点の位置は
   どのマスでも同じなので、そこだけにかかる明部を全部のマスで、確認の点でも見逃す (`targetsub = 4` で警告なしの -4.5%)。
-  2 と 3 は斜めの縁の誤差が増えるので替えない。判定 (br)。
+  2 と 3 は斜めの縁の誤差が増えるので替えない。物体が横切るマスの直接光は 8×8 点で確かめる (4×4 だと細い板に
+  1 点しか当たらないことがある)。判定 (bp) (br)。
 - **壁のパッチの中の直接光の明暗は `patchsub` で分け、既定では警告する**
   (`add_patch` / `warn_patch_uniform`)。放射発散度はパッチで一様とみなすので、
   配光の縁や影の縁がパッチの途中を通ると、暗い部分も平均の明るさで光る。反射光

@@ -3671,7 +3671,7 @@ for t in ml mr ll lr; do
 done
 
 echo "== (bp) thin divider missed by targetsub = 2, and advice for a split canopy =="
-# 幅 2 cm の仕切りが横切る面では、2 x 2 点も 3 x 3 点も仕切りを外し、面の平均が +3% ずれたまま
+# 幅 2 cm の仕切り 2 枚が横切る面では、2 x 2 点も 3 x 3 点も仕切りを外し、面の平均が 2% ほどずれたまま
 # 警告が出なかった (確認の点は 4 x 4 以上)。targetsub = 8 なら光子追跡と合う
 cat > "$WORK/bp.ppfd" <<EOT
 OpenPPFD 1 0
@@ -3684,16 +3684,21 @@ wall = all d
 spectrum = s mono 660
 led = 0.8 0.5 1.45 10 s size 0.7 0.95 6 6
 occluder = p 0.8 0.82 0 1.0 0.7 1.0 d
+occluder = q 0.59 0.61 0 1.0 0.7 1.0 d
 target = up 0.76 6 6 0.2 1.46 0.1 0.8
 end
 EOT
 sed 's/^targetsub .*/targetsub = 8/' "$WORK/bp.ppfd" > "$WORK/bp8.ppfd"
 sed 's/^end/montecarlo = 4000000 5\nend/' "$WORK/bp.ppfd" > "$WORK/bpm.ppfd"
 warned "thin divider, targetsub = 2: warned" bp.ppfd 'average PPFD is off' 1
+bpe=$(sed -n 's/.*"up" : targetsub = 2 is not enough.* PPFD by \([-+0-9.]*\) %.*/\1/p' "$WORK/ppfd.log")
+BP2=$(sumrow up 5)
 warned "thin divider, targetsub = 8: silent" bp8.ppfd 'average PPFD is off' 0
 BP8=$(sumrow up 5)
 run bpm.ppfd
 chk "thin divider: targetsub = 8 vs MC" "$BP8" "$(sumrow up 5)" 1e-2
+# 書いたずれ [%] = 光子追跡との差
+chkabs "thin divider: warned size" "$(awk -v a="$BP2" -v m="$(sumrow up 5)" -v e="${bpe:-999}" 'BEGIN {print (m / a - 1) - (e / 100)}')" 0.006
 # 1 つの隅だけを照らした群落 : 暗い側は 4 x 4 より細かくしても直らないので、細かくするようには勧めない
 cat > "$WORK/bpl.ppfd" <<EOT
 OpenPPFD 1 0
