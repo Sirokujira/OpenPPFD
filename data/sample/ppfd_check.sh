@@ -3671,7 +3671,7 @@ for t in ml mr ll lr; do
 done
 
 echo "== (bp) thin divider missed by targetsub = 2, and advice for a split canopy =="
-# 幅 2 cm の仕切りが横切る面では、2 x 2 点も 3 x 3 点も仕切りを外し、面の平均が +3% ずれたまま
+# 幅 2 cm の仕切り 2 枚が横切る面では、2 x 2 点も 3 x 3 点も仕切りを外し、面の平均が 2% ほどずれたまま
 # 警告が出なかった (確認の点は 4 x 4 以上)。targetsub = 8 なら光子追跡と合う
 cat > "$WORK/bp.ppfd" <<EOT
 OpenPPFD 1 0
@@ -3684,16 +3684,21 @@ wall = all d
 spectrum = s mono 660
 led = 0.8 0.5 1.45 10 s size 0.7 0.95 6 6
 occluder = p 0.8 0.82 0 1.0 0.7 1.0 d
+occluder = q 0.59 0.61 0 1.0 0.7 1.0 d
 target = up 0.76 6 6 0.2 1.46 0.1 0.8
 end
 EOT
 sed 's/^targetsub .*/targetsub = 8/' "$WORK/bp.ppfd" > "$WORK/bp8.ppfd"
 sed 's/^end/montecarlo = 4000000 5\nend/' "$WORK/bp.ppfd" > "$WORK/bpm.ppfd"
 warned "thin divider, targetsub = 2: warned" bp.ppfd 'average PPFD is off' 1
+bpe=$(sed -n 's/.*"up" : targetsub = 2 is not enough.* PPFD by \([-+0-9.]*\) %.*/\1/p' "$WORK/ppfd.log")
+BP2=$(sumrow up 5)
 warned "thin divider, targetsub = 8: silent" bp8.ppfd 'average PPFD is off' 0
 BP8=$(sumrow up 5)
 run bpm.ppfd
 chk "thin divider: targetsub = 8 vs MC" "$BP8" "$(sumrow up 5)" 1e-2
+# 書いたずれ [%] = 光子追跡との差
+chkabs "thin divider: warned size" "$(awk -v a="$BP2" -v m="$(sumrow up 5)" -v e="${bpe:-999}" 'BEGIN {print (m / a - 1) - (e / 100)}')" 0.006
 # 1 つの隅だけを照らした群落 : 暗い側は 4 x 4 より細かくしても直らないので、細かくするようには勧めない
 cat > "$WORK/bpl.ppfd" <<EOT
 OpenPPFD 1 0
@@ -3747,6 +3752,63 @@ for t in lo dn; do
 done
 if awk -v a="$RQ" -v b="$(sumrow lo 15)" 'BEGIN {exit !(b > 1.15 * a)}'; then echo "no leafscatter: R:FR below is higher than shown -> OK"
 else echo "no leafscatter: R:FR below is higher than shown -> NG" >&2; status=1; fi
+
+echo "== (br) uniformity : the darkest cell depends on whether its center is in the shadow =="
+# 平均は 1% も変わらないのに、影の縁のマスの中心が陰に入ると最小 / 平均が 4 割低い。
+# 以前は平均しか見ず黙っていた。書いた値 = マスの中を平均した光子追跡の値
+cat > "$WORK/br.ppfd" <<EOT
+OpenPPFD 1 0
+wavelength = 550 560 5
+chamber = 2 1.4 1.2
+patchdiv = 4 4
+material = k gray 0
+material = t gray 0.2
+spectrum = g mono 555
+wall = all k
+led = 0.6 0.7 1.1 5 g
+led = 1.4 0.7 1.1 5 g
+occluder = o 0.45 0.65 0.3 0.7 0.4 0.4 t
+target = crop 0.3 8 8
+end
+EOT
+sed 's/^end/montecarlo = 6000000 5\nend/' "$WORK/br.ppfd" > "$WORK/brm.ppfd"
+sed 's/^end/targetsub = 8\nend/' "$WORK/br.ppfd" > "$WORK/br8.ppfd"
+run br.ppfd 2> "$WORK/br.err"
+u0=$(sumrow crop 8); a0=$(sumrow crop 5)
+est=$(sed -n 's/.*"crop" : min . average is .* but about \([0-9.]*\) with.*/\1/p' "$WORK/ppfd.log")
+if grep -q '"crop" : min / average' "$WORK/br.err"; then echo "uniformity: warned -> OK"
+else echo "uniformity: warned -> NG" >&2; status=1; fi
+run brm.ppfd
+chk "uniformity: warned value vs MC" "${est:-999}" "$(sumrow crop 8)" 4e-2
+chk "uniformity: average is fine" "$a0" "$(sumrow crop 5)" 15e-3
+um=$(sumrow crop 8)
+if awk -v a="$u0" -v b="$um" 'BEGIN {exit !(a < 0.87 * b)}'; then echo "uniformity: cell centers are off -> OK"
+else echo "uniformity: cell centers are off -> NG ($u0 $um)" >&2; status=1; fi
+run br8.ppfd
+chk "uniformity: targetsub = 8 vs MC" "$(sumrow crop 8)" "$um" 3e-2
+if grep -q 'min / average is' "$WORK/ppfd.log"; then echo "uniformity: quiet with targetsub = 8 -> NG" >&2; status=1
+else echo "uniformity: quiet with targetsub = 8 -> OK"; fi
+# マスの端 4% だけにかかる明部 : 以前の点の並びでは 4 x 4 でも 5 x 5 でも全部のマスで見逃した。
+# 遠くの細いビームは平行光とみなせ、x < 0.9906 が板 (縁 0.9953) の陰
+cat > "$WORK/br4.ppfd" <<EOT
+OpenPPFD 1 0
+wavelength = 550 560 5
+chamber = 2 1 2
+patchdiv = 4 4
+targetsub = 4
+material = k gray 0
+spectrum = g mono 555
+wall = all k
+led = 1.0 0.5 1.9 5 g
+occluder = o 0 0.9953 0 1 0.95 0.95 k
+target = edge 0 2 2 0.8 1.2 0.3 0.7
+end
+EOT
+sed 's/^targetsub.*/targetsub = 32/' "$WORK/br4.ppfd" > "$WORK/br5.ppfd"
+run br5.ppfd
+e32=$(sumrow edge 5)
+run br4.ppfd
+chk "bright sliver at a cell edge: 4 vs 32" "$(sumrow edge 5)" "$e32" 2e-2
 
 echo
 if [ "$status" -ne 0 ]; then

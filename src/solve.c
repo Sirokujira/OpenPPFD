@@ -29,15 +29,32 @@ solve.c
 行ごとにずらせば n 本の行が別々の位置で縁を挟み、誤差は 1/n² 程度まで落ちる。
 マスの中心について点対称 (n が奇数なら真ん中は 0.5)。
 */
-static double sub_shift(int k, int n)
+static double golden_shift(int k, int n)
 {
 	const double g = 0.6180339887498949;
 	double f;
 
 	if ((2 * k) + 1 == n) return 0.5;
-	if (2 * k > n - 1) return 1.0 - sub_shift(n - 1 - k, n);
+	if (2 * k > n - 1) return 1.0 - golden_shift(n - 1 - k, n);
 	f = (k + 1) * g;
 	return f - floor(f);
+}
+
+/*
+n が 4 以上なら、上のずらしの大小の順だけを使って等間隔に並べ直す。黄金比のままだとマスの端に
+4 x 4 で 6%、5 x 5 で 5% のすき間が空き、そこだけにかかる影の縁の明部を、どのマスでも、確認の点でも
+見逃す (傾いた面の平均が targetsub = 4 でも警告なしで -2.2%)。等間隔なら n x n 点の座標が n² 個の別々の
+値になり、軸に平行な縁の誤差が 4 x 4 で 2/3、8 x 8 で半分になる。斜めの縁の誤差は変わらない (2 と 3 では
+増えるので替えない)。√2 の無理数でわずかに縮めて、有理数の格子に点を置かない。
+*/
+static double sub_shift(int k, int n)
+{
+	const double f = golden_shift(k, n);
+	int i, rank = 0;
+
+	if ((n < 4) || ((2 * k) + 1 == n)) return f;
+	for (i = 0; i < n; i++) rank += (golden_shift(i, n) < f);
+	return 0.5 + ((((rank + 0.5) / n) - 0.5) * (1.0 - 0.014142135623730951));
 }
 
 /*
@@ -106,6 +123,56 @@ static double warn_cell_average(ppfd_t *p, const target_t *t, const double *dq, 
 	fprintf(stderr, "*** warning : target \"%s\" : the average PPFD is off by about %.1f %% because shadow, beam or object edges "
 		"cross the cells (try targetsub = 8 or more cells)\n", t->name, fabs(100.0 * d / s));
 	return 0.0;
+}
+
+/*
+均斉度 (最小 / 平均) と最大がマスの中の平均で変わるなら知らせる。明るい所と暗い所が打ち消し合うと、
+平均は 0.5% しか変わらなくても、影の縁のマスの中心が陰に入っただけで最小 / 平均は 2〜3 割低く出る
+(warn_cell_average は平均しか見ない)。値は変えない。平均の警告 (warned) が出ていれば標準エラーには
+重ねない (勧める設定は同じ)。
+*/
+static void warn_cell_extremes(ppfd_t *p, const target_t *t, const double *dq, int warned)
+{
+	const int ncell = t->nx * t->ny;
+	double s[2] = {0.0, 0.0}, lo[2] = {0.0, 0.0}, hi[2] = {0.0, 0.0}, u[2], h[2];
+	char   adv[80];
+	int    ic, k;
+
+	for (ic = 0; ic < ncell; ic++) {
+		const double q = calc_ppfd(p, &t->E[(size_t)ic * p->nlam]);
+		const double v[2] = {q, (q + dq[ic] > 0.0) ? (q + dq[ic]) : 0.0};
+		for (k = 0; k < 2; k++) {
+			s[k] += v[k];
+			if ((ic == 0) || (v[k] < lo[k])) lo[k] = v[k];
+			if ((ic == 0) || (v[k] > hi[k])) hi[k] = v[k];
+		}
+	}
+	if ((s[0] <= 0.0) || (s[1] <= 0.0)) return;
+	for (k = 0; k < 2; k++) {
+		u[k] = lo[k] * ncell / s[k];
+		h[k] = hi[k] * ncell / s[k];
+	}
+	if ((fabs(u[1] - u[0]) <= 0.1 * ((u[0] > u[1]) ? u[0] : u[1])) || (fabs(u[1] - u[0]) <= 0.01)) u[1] = u[0];
+	if (fabs(h[1] - h[0]) <= 0.1 * h[0]) h[1] = h[0];
+	if ((u[1] == u[0]) && (h[1] == h[0])) return;
+	if (p->targetsub > 21) sprintf(adv, "more cells");
+	else sprintf(adv, "targetsub = %d or more cells", (p->targetsub > 1) ? (3 * p->targetsub) : 4);
+	if (u[1] != u[0]) {
+		plog(p, "* WARNING : target \"%s\" : min / average is %.3f but about %.3f with the light averaged %sinside each cell "
+			"(use %s)\n", t->name, u[0], u[1], (p->targetsub > 1) ? "more finely " : "", adv);
+		if (!warned) {
+			fprintf(stderr, "*** warning : target \"%s\" : min / average (uniformity) is %.3f but about %.3f when the light is "
+				"averaged inside each cell (try %s)\n", t->name, u[0], u[1], adv);
+		}
+	}
+	if (h[1] != h[0]) {
+		plog(p, "* WARNING : target \"%s\" : max / average is %.3f but about %.3f with the light averaged %sinside each cell "
+			"(use %s)\n", t->name, h[0], h[1], (p->targetsub > 1) ? "more finely " : "", adv);
+		if (!warned) {
+			fprintf(stderr, "*** warning : target \"%s\" : max / average is %.3f but about %.3f when the light is "
+				"averaged inside each cell (try %s)\n", t->name, h[0], h[1], adv);
+		}
+	}
 }
 
 /*
@@ -1667,24 +1734,25 @@ static void gather_target(ppfd_t *p)
 				? v_add(t->org, v_add(v_scale(t->eu, (ix + 0.5) / t->nx), v_scale(t->ev, (iy + 0.5) / t->ny)))
 				: v_make(t->x0 + ((ix + 0.5) * dx), t->y0 + ((iy + 0.5) * dy), t->z);
 			double *E = &t->E[(size_t)ic * nl];
-			int crossed;
+			/* 物体が横切るマスは、細い板に当たる点が 4 x 4 では 1 点しか無いことがある (直接光だけ細かく見る) */
+			const int crossed = cell_crossed(p, t, ix, iy);
+			const int nd = (crossed && (nmore < 8)) ? 8 : nmore;
 
 			if (p->targetsub > 1) {
 				double *Es = (double *)xmalloc((size_t)nl * sizeof(double));
 				direct_cell(p, t, ix, iy, p->targetsub, E);
-				direct_cell(p, t, ix, iy, nmore, Es);
+				direct_cell(p, t, ix, iy, nd, Es);
 				dq[ic] = calc_ppfd(p, Es) - calc_ppfd(p, E);
 				free(Es);
 			}
 			else {
 				double *Es = (double *)xmalloc((size_t)nl * sizeof(double));
 				direct_point(p, x, nz, E);
-				direct_cell(p, t, ix, iy, nchk, Es);
+				direct_cell(p, t, ix, iy, crossed ? 8 : nchk, Es);
 				dq[ic] = calc_ppfd(p, Es) - calc_ppfd(p, E);
 				free(Es);
 			}
 
-			crossed = cell_crossed(p, t, ix, iy);
 			if (p->targetsub > 1) {
 				const double qd = calc_ppfd(p, E);
 				indirect_average(p, t, ix, iy, x, str, nstr, kext, E);
@@ -1710,7 +1778,6 @@ static void gather_target(ppfd_t *p)
 			}
 		}
 		ecell = warn_cell_average(p, t, dq, indirect_spread(p, t, str, nstr, kext), &warned);
-		free(dq);
 		if (p->targetsub > 1) {
 			plog(p, "target \"%s\" : light averaged inside each cell (direct %d x %d points)\n",
 				t->name, p->targetsub, p->targetsub);
@@ -1727,7 +1794,10 @@ static void gather_target(ppfd_t *p)
 				t->name, 100.0 * ecell, 100.0 * epat, adv);
 			fprintf(stderr, "*** warning : target \"%s\" : the average PPFD is off by about %.1f %% because cells and wall "
 				"patches are coarse (try %s)\n", t->name, fabs(100.0 * (ecell + epat)), adv);
+			warned = 1;
 		}
+		warn_cell_extremes(p, t, dq, warned);
+		free(dq);
 	}
 
 	warn_leaf_off(p, str, nstr, kext);
