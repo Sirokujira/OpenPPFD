@@ -20,7 +20,7 @@ V(λ) ではなく McCree 作用曲線、lm ではなく µmol/m²/s。この 2 
 cmake -B build -DCMAKE_BUILD_TYPE=Release
 cmake --build build -j"$(nproc)"
 
-# 検証 : 解析解・SI 定義値との比較 (全 577 判定)
+# 検証 : 解析解・SI 定義値との比較 (全 590 判定)
 sh data/sample/ppfd_check.sh bin/oppfd /tmp/ppfd-check
 # 節を 4 個ずつ同時に流す (判定は同じ。3 OS の CI はこちら)
 sh data/sample/ppfd_check_par.sh bin/oppfd /tmp/ppfd-check 4
@@ -562,6 +562,9 @@ sh data/sample/ppfd_check_par.sh bin/oppfd /tmp/ppfd-check 4
   一様でも遠赤が片寄り、葉の返す光の R:FR がずれる (左右で灯具が違う部屋で -16%、警告なし)。むらの確認は面全体の
   平均でなく面を 4 分割して比べる : 平均では明暗のずれが打ち消し合い、4 分割で 28% ずれる配置でも 4% に見える。
   判定 (bl) が縛る。
+- **上向きの光が一様でも、全方向の光でむらを見直す** (`warn_leaf_band` の `all`)。葉が受けて散乱するのは全方向の
+  光なので、上からの光が一様でも横からの補光が片寄れば葉の返す光は片寄る (群落の下の R:FR が左右で +17% / -25%、
+  警告なし)。このときは 4 分割で 5% 以内に収まり 8 分割でも良くならないので、4 分割以上では警告を続けない。判定 (bn) が縛る。
 - **`leafscatter` を付けない計算は、葉が返す光の大きさを測定面ごとに知らせる**
   (`warn_leaf_off`)。葉は遠赤色の 8 割を散乱するので、返る分を捨てると PPFD は数 % でも
   R:FR が 10〜50% 高く出る。既定の値は変えず、面に届く光 × 有限の厚さの拡散層の反射率を

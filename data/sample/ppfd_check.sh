@@ -3590,6 +3590,50 @@ warned "too many pieces: not split, warned" bmn.ppfd 'lit unevenly' 1
 if grep -q 'NOT split automatically' "$WORK/ppfd.log"; then echo "too many pieces: logged -> OK"
 else echo "too many pieces: logged -> NG" >&2; status=1; fi
 
+echo "== (bn) even light from above + a lamp at the side of a leafscatter canopy =="
+# 上からの光が一様だと、上向きの光だけの判定では横からの補光の片寄りが見えず、割らずに黙っていた
+# (群落の下の R:FR が左右で +17% / -29%)。葉が受けるのは全方向の光なので 6 方向の和でも見る
+cat > "$WORK/bn.ppfd" <<EOT
+OpenPPFD 1 0
+wavelength = 660 730 70
+chamber = 1.8 1.0 1.4
+patchdiv = 6 6
+targetsub = 2
+leafscatter = on
+material = d gray 0.3
+material = leaf table 660:0.06:0.03 730:0.45:0.42
+spectrum = s table 660:1 730:0.5
+wall = all d
+led = 0.9 0.5 1.3 10 s size 0.8 1.4 4 6
+led = 0.1 0.5 0.45 5 s dir 1 0 0
+canopy = 0.6 0.3 3 0.5 leaf 0.3 1.5 0.2 0.8
+target = ml 0.45 6 6 0.3 0.9 0.2 0.8
+target = mr 0.45 6 6 0.9 1.5 0.2 0.8
+target = ll 0.299 6 6 0.3 0.9 0.2 0.8
+target = lr 0.299 6 6 0.9 1.5 0.2 0.8
+end
+EOT
+sed 's/^end/leafdiv = 1 1\nend/' "$WORK/bn.ppfd" > "$WORK/bn1.ppfd"
+sed 's/^end/leafdiv = 4 4\nend/' "$WORK/bn.ppfd" > "$WORK/bn4.ppfd"
+sed '/^led = 0.1/d' "$WORK/bn.ppfd" > "$WORK/bne.ppfd"
+sed 's/^end/montecarlo = 4000000 5\nend/' "$WORK/bn.ppfd" > "$WORK/bnm.ppfd"
+warned "side lamp: leafdiv = 1 1 warned" bn1.ppfd 'lit unevenly (all directions)' 1
+run bn4.ppfd
+for t in ml mr ll lr; do cp "$WORK/ppfd_map_$t.csv" "$WORK/map_bn$t.csv"; done
+warned "side lamp: split, no warning left" bn.ppfd 'lit unevenly' 0
+if grep -q 'chosen automatically' "$WORK/ppfd.log"; then echo "side lamp: split automatically -> OK"
+else echo "side lamp: split automatically -> NG" >&2; status=1; fi
+chkabs "side lamp: automatic == leafdiv = 4 4" "$(for t in ml mr ll lr; do maxdiff map_bn$t.csv ppfd_map_$t.csv; done | sort -g | tail -1)" 1e-12
+cp "$WORK/ppfd_summary.csv" "$WORK/bn.csv"
+run bnm.ppfd
+for t in ml mr ll lr; do
+	chk "side lamp: $t PPFD vs MC" "$(awk -F, -v n=$t '$1 == n {print $5}' "$WORK/bn.csv")" "$(sumrow $t 5)" 5e-2
+	chk "side lamp: $t R:FR vs MC" "$(awk -F, -v n=$t '$1 == n {print $15}' "$WORK/bn.csv")" "$(sumrow $t 15)" 6e-2
+done
+run bne.ppfd
+if grep -q 'chosen automatically' "$WORK/ppfd.log"; then echo "no side lamp: not split -> NG" >&2; status=1
+else echo "no side lamp: not split -> OK"; fi
+
 echo
 if [ "$status" -ne 0 ]; then
 	echo "*** PPFD validation FAILED" >&2
