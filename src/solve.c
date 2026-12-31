@@ -1204,17 +1204,25 @@ static void leaf_light(const ppfd_t *p, vec3_t x, int six, int refl, const stran
 	free(e);
 }
 
-static int warn_leaf_band(ppfd_t *p, const strans_t *str, int nstr, const double *kext, int band, int ask)
+/*
+all = 1 なら、上向きの光で判定した群落を 6 方向の直接光の和でも見直す。葉が受けて散乱
+するのは全方向の光なので、上から一様に照らしていても、横からの補光が片寄れば葉の返す光は
+片寄る (上 10 W + 左から 5 W で、群落の中と下の R:FR が左右で +9 / -13% ずれて黙っていた)。
+*/
+static int warn_leaf_band(ppfd_t *p, const strans_t *str, int nstr, const double *kext, int band, int all, int ask)
 {
 	enum {NG = 8};
 	const int split = (p->canopy.ndivx * p->canopy.ndivy) > 1;
 	double *E, *res;                        /* res[6 * j] : 平均、4 つの端の明るさ、下・横からの直接光か */
 	char   adv[64];
-	int j, it, sees = 0, side = 0, six = 0, refl = 0;
-	const char *col = (band == 0) ? "" : ((band == 1) ? " in the red" : " in the far red");
+	int j, it, sees = 0, side = 0, six = 0, refl = 0, seen = 0;
+	const char *col = all ? ((band == 0) ? " (all directions)" : ((band == 1) ? " in the red (all directions)" : " in the far red (all directions)"))
+	                      : ((band == 0) ? "" : ((band == 1) ? " in the red" : " in the far red"));
 	double worst = 1.0, skew = 1.0, chg = 0.0, red = 0.0, far = 0.0, par = 0.0;
 
 	if (!p->canopy.on || !p->canopy.scatter) return 0;
+	/* 上からの光が一様なら 4 分割で足りる (光子追跡と 5% 以内。8 分割でも良くならない) ので、勧めるものが無い */
+	if (all && (p->canopy.ndivx >= 4) && (p->canopy.ndivy >= 4)) return 0;
 	if (!split) sprintf(adv, "use leafdiv = 4 4 or more");
 	else if ((p->canopy.ndivx >= 16) && (p->canopy.ndivy >= 16)) sprintf(adv, "use montecarlo");
 	else {
@@ -1253,14 +1261,16 @@ static int warn_leaf_band(ppfd_t *p, const strans_t *str, int nstr, const double
 			if (q1 < 0.2 * q6) six = 1;
 			if (q6 < 0.2 * qr) six = refl = 1;
 			if (six) sees = 1;
+			seen = six;                             /* 6 方向で判定済み (all = 1 では見直さない) */
 		}
+		if (all && seen) continue;
 		for (iy = 0; iy < NG; iy++) {
 			for (ix = 0; ix < NG; ix++) {
 				/* 有理数の格子から少しずらす (影の縁に乗らないように) */
 				const vec3_t x = v_make(c->x0 + (((ix + 0.4871) / NG) * (c->x1 - c->x0)),
 				                        c->y0 + (((iy + 0.5113) / NG) * (c->y1 - c->y0)), 0.5 * (c->ztop + c->zbot));
 				double q;
-				leaf_light(p, x, six, refl, str, nstr, kext, E);
+				leaf_light(p, x, six || all, refl, str, nstr, kext, E);
 				q = leaf_band(p, E, band);
 				if (band > 0) {
 					par += leaf_band(p, E, 0);
@@ -1422,10 +1432,13 @@ static int warn_leaf_uniform(ppfd_t *p, const strans_t *str, int nstr, const dou
 {
 	int i, mixed = 0;
 
-	if (warn_leaf_band(p, str, nstr, kext, 0, ask)) return 1;
+	if (warn_leaf_band(p, str, nstr, kext, 0, 0, ask) || warn_leaf_band(p, str, nstr, kext, 0, 1, ask)) return 1;
 	for (i = 1; i < p->nemit; i++) mixed |= (p->emit[i].ispec != p->emit[0].ispec);
 	if (!mixed) return 0;
-	return warn_leaf_band(p, str, nstr, kext, 1, ask) || warn_leaf_band(p, str, nstr, kext, 2, ask);
+	for (i = 1; i <= 2; i++) {
+		if (warn_leaf_band(p, str, nstr, kext, i, 0, ask) || warn_leaf_band(p, str, nstr, kext, i, 1, ask)) return 1;
+	}
+	return 0;
 }
 
 /*
