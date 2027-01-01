@@ -131,7 +131,7 @@ static double warn_cell_average(ppfd_t *p, const target_t *t, const double *dq, 
 (warn_cell_average は平均しか見ない)。値は変えない。平均の警告 (warned) が出ていれば標準エラーには
 重ねない (勧める設定は同じ)。
 */
-static void warn_cell_extremes(ppfd_t *p, const target_t *t, const double *dq, int warned)
+static void warn_cell_extremes(ppfd_t *p, const target_t *t, const double *dq, double dind, int warned)
 {
 	const int ncell = t->nx * t->ny;
 	double s[2] = {0.0, 0.0}, lo[2] = {0.0, 0.0}, hi[2] = {0.0, 0.0}, u[2], h[2];
@@ -147,6 +147,7 @@ static void warn_cell_extremes(ppfd_t *p, const target_t *t, const double *dq, i
 			if ((ic == 0) || (v[k] > hi[k])) hi[k] = v[k];
 		}
 	}
+	s[1] += dind;       /* 反射光の差は抜き出したマスの合計しか分からないので、平均だけを直す */
 	if ((s[0] <= 0.0) || (s[1] <= 0.0)) return;
 	for (k = 0; k < 2; k++) {
 		u[k] = lo[k] * ncell / s[k];
@@ -1208,6 +1209,19 @@ static void warn_leaf_off(ppfd_t *p, const strans_t *str, int nstr, const double
 		memcpy(D, G, (size_t)nf * nl * sizeof(double));
 		leaf_spread(p, (pass == NPASS - 1) ? M : D, str, nstr, kext, e);
 	}
+	/* 葉が返した光は最後に壁が吸収する。残差で求めた群落の吸収は、その分だけ大きい */
+	{
+		double *w = (double *)xcalloc((size_t)nl, sizeof(double));
+		for (ip = 0; ip < n; ip++) {
+			const pmat_t *m = &p->mat[p->patch[ip].imat];
+			if (p->pcov[ip]) continue;
+			for (il = 0; il < nl; il++) w[il] += p->patch[ip].area * (1.0 - m->rho[il] - m->rhos) * e[((size_t)ip * nl) + il];
+		}
+		p->leafoff_w = 0.0;
+		for (il = 0; il < nl; il++) p->leafoff_w += w[il];
+		p->leafoff_ppf = calc_ppfd(p, w);
+		free(w);
+	}
 	/* D : 返る光だけ (抜ける光の損失を除いた正の分) */
 	for (jf = 0; jf < nf * nl; jf++) D[jf] = fmax(M[jf], 0.0);
 	ep = (double *)xcalloc((size_t)n * nl, sizeof(double));
@@ -1718,7 +1732,7 @@ static void gather_target(ppfd_t *p)
 		const double dy = (t->y1 - t->y0) / t->ny;
 		const int ncell = t->nx * t->ny;
 		double *dq = (double *)xcalloc((size_t)ncell, sizeof(double));
-		double ecell, epat;
+		double ecell, epat, dind;
 		int ic, warned = 0;
 
 #ifdef _OPENMP
@@ -1777,7 +1791,8 @@ static void gather_target(ppfd_t *p)
 				free(Em);
 			}
 		}
-		ecell = warn_cell_average(p, t, dq, indirect_spread(p, t, str, nstr, kext), &warned);
+		dind = indirect_spread(p, t, str, nstr, kext);
+		ecell = warn_cell_average(p, t, dq, dind, &warned);
 		if (p->targetsub > 1) {
 			plog(p, "target \"%s\" : light averaged inside each cell (direct %d x %d points)\n",
 				t->name, p->targetsub, p->targetsub);
@@ -1796,7 +1811,7 @@ static void gather_target(ppfd_t *p)
 				"patches are coarse (try %s)\n", t->name, fabs(100.0 * (ecell + epat)), adv);
 			warned = 1;
 		}
-		warn_cell_extremes(p, t, dq, warned);
+		warn_cell_extremes(p, t, dq, dind, warned);
 		free(dq);
 	}
 

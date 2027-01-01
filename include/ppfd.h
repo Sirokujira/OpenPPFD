@@ -382,6 +382,8 @@ typedef struct {
 	int       nwatt;                /* 消費電力を書いた光源の数 */
 	double    absorb_wall;          /* 壁が吸収した放射束 [W] */
 	double    absorb_canopy;        /* 群落が吸収した放射束 [W] = 収支の残り */
+	double    leafoff_w;            /* leafscatter なしで、葉が返す光を数えると群落の吸収から減る分 [W] の見積もり (warn_leaf_off) */
+	double    leafoff_ppf;          /* 同じく光量子 (400-700 nm) [µmol/s] */
 	double    spec_cut;             /* specbounce 段の先へ運ばれず消えた放射束 [W] (spec_cut_flux) */
 	double    ppf_cut;              /* 同、PPF [µmol/s] */
 	double    ppf_wall;             /* 壁が吸収した PPF [µmol/s] */

@@ -3788,6 +3788,31 @@ run br8.ppfd
 chk "uniformity: targetsub = 8 vs MC" "$(sumrow crop 8)" "$um" 3e-2
 if grep -q 'min / average is' "$WORK/ppfd.log"; then echo "uniformity: quiet with targetsub = 8 -> NG" >&2; status=1
 else echo "uniformity: quiet with targetsub = 8 -> OK"; fi
+# 平均が反射光でもずれるとき (2 つのベッドの下の面) : 平均に反射光の差を足さないと 1 割を超えず、
+# 均斉度が 14% 高いまま黙っていた
+cat > "$WORK/br5.ppfd" <<EOT
+OpenPPFD 1 0
+wavelength = 400 750 10
+chamber = 2.32 0.94 1.46
+patchdiv = 6 6
+material = w gray 0.65
+material = f gray 0.42
+material = leaf table 400:0.05:0.02 550:0.12:0.1 660:0.06:0.03 700:0.15:0.15 730:0.42:0.4 750:0.45:0.45
+spectrum = a sum 450 20 0.3 660 20 1 730 25 0.15
+wall = all w
+wall = floor f
+led = 1.16 0.47 1.36 10 a size 0.56 1.62 4 6 beam 2
+led = 0.6 0.4 1.16 4 a dir 0.03 0.2 -1
+canopy = 0.49 0.19 5.61 0.5 leaf 0.21 1.1 0.11 0.8
+canopy = 0.49 0.19 3.01 0.5 leaf 1.26 2.15 0.11 0.8
+target = lo 0.16 8 8 0.21 2.15 0.11 0.8
+end
+EOT
+sed 's/^end/montecarlo = 4000000 5\nend/' "$WORK/br5.ppfd" > "$WORK/br5m.ppfd"
+run br5.ppfd
+est=$(sed -n 's/.*"lo" : min . average is .* but about \([0-9.]*\) with.*/\1/p' "$WORK/ppfd.log")
+run br5m.ppfd
+chk "uniformity: reflected light counted in the average" "${est:-999}" "$(sumrow lo 8)" 8e-2
 # マスの端 4% だけにかかる明部 : 以前の点の並びでは 4 x 4 でも 5 x 5 でも全部のマスで見逃した。
 # 遠くの細いビームは平行光とみなせ、x < 0.9906 が板 (縁 0.9953) の陰
 cat > "$WORK/br4.ppfd" <<EOT
@@ -3809,6 +3834,46 @@ run br5.ppfd
 e32=$(sumrow edge 5)
 run br4.ppfd
 chk "bright sliver at a cell edge: 4 vs 32" "$(sumrow edge 5)" "$e32" 2e-2
+
+echo "== (bs) light absorbed by the canopy without leafscatter =="
+# 群落の吸収は残差なので、捨てた散乱光 (最後は壁が吸収する) まで入り、光量子 2〜4%・放射束 3〜15% 大きい。
+# ログに書く補正値 (葉が返す光で壁の吸収が増える分を引く) を光子追跡と比べる
+cat > "$WORK/bs.ppfd" <<EOT
+OpenPPFD 1 0
+wavelength = 400 750 10
+chamber = 1.5 1.1 1.5
+patchdiv = 6 6
+material = w gray 0.75
+material = f gray 0.3
+material = m gray 0.05 specular 0.8
+material = leaf table 400:0.05:0.02 550:0.12:0.1 660:0.06:0.03 700:0.15:0.15 730:0.42:0.4 750:0.45:0.45
+spectrum = a sum 450 20 0.3 660 20 1 730 25 0.5
+wall = all w
+wall = floor f
+led = 0.75 0.55 1.4 10 a size 0.7 1.0 4 6
+canopy = 0.5 0.2 2.5 0.5 leaf 0.2 1.3 0.15 0.95
+target = up 0.55 4 4
+end
+EOT
+sed 's/^led/wall = xmin m\nspecbounce = 6\nled/' "$WORK/bs.ppfd" > "$WORK/bsx.ppfd"
+logval() { sed -n "s/^$1 *= *\\([0-9.e+-]*\\).*/\\1/p" "$WORK/ppfd.log"; }
+for v in bs bsx; do
+	sed 's/^end/montecarlo = 3000000 5\nend/' "$WORK/$v.ppfd" > "$WORK/${v}m.ppfd"
+	run $v.ppfd
+	raw=$(logval 'absorbed by canopy')
+	cw=$(sed -n 's/.*by the leaves : about \([0-9.e+-]*\) W, .*/\1/p' "$WORK/ppfd.log")
+	cq=$(sed -n 's/.*by the leaves : about .* W, \([0-9.e+-]*\) umol.*/\1/p' "$WORK/ppfd.log")
+	run ${v}m.ppfd
+	mw=$(logval 'absorbed by canopy')
+	chk "canopy absorption: $v corrected W vs MC" "${cw:-999}" "$mw" 6e-2
+	chk "canopy absorption: $v corrected PPF vs MC" "${cq:-999}" "$(logval 'canopy PPF capture')" 2e-2
+	if awk -v a="$raw" -v b="$mw" 'BEGIN {exit !(a > 1.06 * b)}'; then echo "canopy absorption: $v residual is too large -> OK"
+	else echo "canopy absorption: $v residual is too large -> NG ($raw $mw)" >&2; status=1; fi
+done
+sed 's/^material = leaf .*/material = leaf gray 0 0/' "$WORK/bs.ppfd" > "$WORK/bsk.ppfd"
+run bsk.ppfd
+if grep -q 'scattered back by the leaves' "$WORK/ppfd.log"; then echo "canopy absorption: no correction for black leaves -> NG" >&2; status=1
+else echo "canopy absorption: no correction for black leaves -> OK"; fi
 
 echo
 if [ "$status" -ne 0 ]; then
