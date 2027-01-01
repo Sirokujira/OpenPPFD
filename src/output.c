@@ -486,6 +486,12 @@ void output_log(ppfd_t *p)
 				: " (residual; scattering discarded)"));
 		plog(p, "canopy PPF capture= %12.6g umol/s (%.2f %% of PPF)\n",
 			p->canopy_abs, (p->ppf_total > 0.0) ? (100.0 * p->canopy_abs / p->ppf_total) : 0.0);
+		if (!p->canopy.scatter && (fabs(p->leafoff_w) > 0.0)) {
+			/* 残差なので、葉が返して壁が吸収した光まで群落の吸収に入っている */
+			const double w = p->absorb_canopy - p->leafoff_w, q = p->canopy_abs - p->leafoff_ppf;
+			plog(p, "  counting the light scattered back by the leaves : about %.4g W, %.4g umol/s (%.2f %% of PPF)\n",
+				w, q, (p->ppf_total > 0.0) ? (100.0 * q / p->ppf_total) : 0.0);
+		}
 		if (p->canopy.scatter) {
 			plog(p, "canopy scattered  = %12.6g W (returned to the cavity)\n", p->cscat_out);
 			/* 群落の吸収を実計算しているので収支は独立に閉じるはず */
