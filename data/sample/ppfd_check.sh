@@ -3875,6 +3875,46 @@ run bsk.ppfd
 if grep -q 'scattered back by the leaves' "$WORK/ppfd.log"; then echo "canopy absorption: no correction for black leaves -> NG" >&2; status=1
 else echo "canopy absorption: no correction for black leaves -> OK"; fi
 
+echo "== (bt) R:FR : a narrow far-red beam between the cell centers =="
+# 遠赤色の灯具だけが細いビームだと、マスの中心がビームを外して R:FR が 3 倍になる。PPFD は 1% も
+# 変わらないので、以前は黙っていた。書いた値 = マスの中を平均した光子追跡の値
+cat > "$WORK/bt.ppfd" <<EOT
+OpenPPFD 1 0
+wavelength = 400 750 10
+chamber = 2 1.4 1.2
+patchdiv = 4 4
+material = w gray 0.3
+spectrum = a sum 450 20 0.3 660 20 1
+spectrum = fr gauss 730 30
+wall = all w
+array = 0.3 0.25 1.1 4 3 0.47 0.45 6 a
+led = 1.0 0.7 0.7 2 fr beam 40
+target = crop 0.2 6 6
+end
+EOT
+sed 's/^end/montecarlo = 4000000 5\nend/' "$WORK/bt.ppfd" > "$WORK/btm.ppfd"
+sed 's/^end/targetsub = 8\nend/' "$WORK/bt.ppfd" > "$WORK/bt8.ppfd"
+# 同じ灯具を広い配光にすると、中心の値で足りる
+sed 's/beam 40/beam 1/' "$WORK/bt.ppfd" > "$WORK/btw.ppfd"
+run bt.ppfd 2> "$WORK/bt.err"
+a0=$(sumrow crop 5); r0=$(sumrow crop 15)
+est=$(sed -n 's/.*"crop" : R:FR is .* but about \([0-9.]*\) with.*/\1/p' "$WORK/ppfd.log")
+if grep -q '"crop" : R:FR is' "$WORK/bt.err"; then echo "R:FR in the cells: warned -> OK"
+else echo "R:FR in the cells: warned -> NG" >&2; status=1; fi
+run btm.ppfd
+rm=$(sumrow crop 15)
+chk "R:FR in the cells: warned value vs MC" "${est:-999}" "$rm" 4e-2
+chk "R:FR in the cells: average PPFD is fine" "$a0" "$(sumrow crop 5)" 1e-2
+if awk -v a="$r0" -v b="$rm" 'BEGIN {exit !(a > 2 * b)}'; then echo "R:FR in the cells: cell centers are off -> OK"
+else echo "R:FR in the cells: cell centers are off -> NG ($r0 $rm)" >&2; status=1; fi
+run bt8.ppfd
+chk "R:FR in the cells: targetsub = 8 vs MC" "$(sumrow crop 15)" "$rm" 2e-2
+if grep -q 'light averaged inside each cell, because' "$WORK/ppfd.log"; then echo "R:FR in the cells: quiet with targetsub = 8 -> NG" >&2; status=1
+else echo "R:FR in the cells: quiet with targetsub = 8 -> OK"; fi
+run btw.ppfd
+if grep -q 'light averaged inside each cell, because' "$WORK/ppfd.log"; then echo "R:FR in the cells: quiet for a wide beam -> NG" >&2; status=1
+else echo "R:FR in the cells: quiet for a wide beam -> OK"; fi
+
 echo
 if [ "$status" -ne 0 ]; then
 	echo "*** PPFD validation FAILED" >&2
