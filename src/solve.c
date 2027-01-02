@@ -125,6 +125,46 @@ static double warn_cell_average(ppfd_t *p, const target_t *t, const double *dq, 
 	return 0.0;
 }
 
+/* 光量子 q[0] : PPFD、q[1] : 赤 (655-665 nm)、q[2] : 遠赤 (725-735 nm) を a 倍して足す */
+static void add_bands(const ppfd_t *p, const double *E, double a, double *q)
+{
+	q[0] += a * calc_ppfd(p, E);
+	q[1] += a * calc_bandppf(p, E, 655.0, 665.0);
+	q[2] += a * calc_bandppf(p, E, 725.0, 735.0);
+}
+
+/*
+面の R:FR がマスの中の平均で 5% を超えて変わるなら知らせる (値は変えない)。遠赤色の灯具だけが細い
+ビームだったり、その影の縁がマスをまたいだりすると、PPFD はほとんど変わらないので warn_cell_average は
+黙る (6 x 6 マスの面で R:FR 54、マスの中を平均すると 17.5 だった)。db : 全部のマスの差の合計。
+*/
+static void warn_cell_rfr(ppfd_t *p, const target_t *t, const double *db)
+{
+	double b[3] = {0.0, 0.0, 0.0}, r1, f1, x0 = 0.0, x1;
+	char   was[32], adv[48];
+	int    ic;
+
+	for (ic = 0; ic < t->nx * t->ny; ic++) add_bands(p, &t->E[(size_t)ic * p->nlam], 1.0, b);
+	r1 = b[1] + db[1];
+	f1 = b[2] + db[2];
+	if ((r1 <= 0.0) || (f1 <= 0.0)) return;
+	x1 = r1 / f1;
+	if (b[2] > 0.0) {
+		x0 = b[1] / b[2];
+		if (fabs(x1 - x0) <= 0.05 * x0) return;
+		snprintf(was, sizeof(was), "%.3g", x0);
+	}
+	else {
+		snprintf(was, sizeof(was), "undefined");        /* どのマスの中心にも遠赤色が届かない */
+	}
+	snprintf(adv, sizeof(adv), "targetsub = %d or more cells",
+		(p->targetsub <= 1) ? 8 : ((p->targetsub < 21) ? (3 * p->targetsub) : 64));
+	plog(p, "* WARNING : target \"%s\" : R:FR is %s but about %.3g with the light averaged inside each cell, because the red or "
+		"far-red light varies inside the cells (use %s)\n", t->name, was, x1, adv);
+	fprintf(stderr, "*** warning : target \"%s\" : R:FR is %s but about %.3g with the red and far-red light averaged "
+		"inside each cell (try %s)\n", t->name, was, x1, adv);
+}
+
 /*
 均斉度 (最小 / 平均) と最大がマスの中の平均で変わるなら知らせる。明るい所と暗い所が打ち消し合うと、
 平均は 0.5% しか変わらなくても、影の縁のマスの中心が陰に入っただけで最小 / 平均は 2〜3 割低く出る
@@ -689,7 +729,7 @@ static int indirect_average(const ppfd_t *p, const target_t *t, int ix, int iy, 
 /*
 マスの中の間接光の明暗を見積もる : targetsub を付けないときは 2 x 2 点の平均と中心の値の
 差を、付けたときは 1 辺の点を 1 つ増やした平均との差 (2 x 2 点で足りると判断したマスは 0)
-を、物体が横切らないマスについて合計する。
+を、物体が横切らないマスについて合計する。total : PPFD・赤・遠赤の差 (add_bands の順)。
 
 群落や床のすぐ近くの下向きの面では、壁ぎわのマスの中だけで壁からの光が何倍も
 変わる (幅 3 m・10 x 10 マス・群落の 5 cm 上で、面の平均が -7%)。全部のマスで
@@ -699,7 +739,7 @@ static int indirect_average(const ppfd_t *p, const target_t *t, int ix, int iy, 
 */
 #define NSPREAD 128
 
-static double indirect_spread(const ppfd_t *p, const target_t *t, const strans_t *str, int nstr, const double *kext)
+static void indirect_spread(const ppfd_t *p, const target_t *t, const strans_t *str, int nstr, const double *kext, double *total)
 {
 	const int nl = p->nlam, ncell = t->nx * t->ny;
 	const vec3_t org = t->sensor ? t->org : v_make(t->x0, t->y0, t->z);
@@ -708,11 +748,11 @@ static double indirect_spread(const ppfd_t *p, const target_t *t, const strans_t
 	int    *list = (int *)xmalloc((size_t)ncell * sizeof(int));
 	const double cost = (double)p->npatch * (1 + nstr);       /* 1 点の計算が足し合わせる面の数 */
 	const int nmax = (cost <= 600.0) ? NSPREAD : ((cost >= 2400.0) ? (NSPREAD / 4) : (int)((600.0 * NSPREAD) / cost));
-	double  total = 0.0;
 	int     part;
 
+	total[0] = total[1] = total[2] = 0.0;
 	for (part = 0; part < 2; part++) {      /* 0 : 縁のマス、1 : 内側 */
-		double q[NSPREAD], sum = 0.0;
+		double q[NSPREAD][3], sum[3] = {0.0, 0.0, 0.0};
 		int    n = 0, ns, ic, k;
 
 		for (ic = 0; ic < ncell; ic++) {
@@ -739,23 +779,23 @@ static double indirect_spread(const ppfd_t *p, const target_t *t, const strans_t
 			else {
 				gather_indirect(p, x, t->n, str, nstr, kext, Ec);
 			}
-			if ((p->targetsub > 2) && (m == 2)) {
-				q[k] = 0.0;
-			}
-			else {
-				indirect_cell(p, t, ix, iy, m + 1, str, nstr, kext, Em);
-				q[k] = calc_ppfd(p, Em) - calc_ppfd(p, Ec);
+			q[k][0] = q[k][1] = q[k][2] = 0.0;
+			if ((p->targetsub <= 2) || (m != 2)) {
 				/* 中点則の誤差は 1/m^2 で減るので、残りは 1 点増やした差の m/2 倍ほどある */
-				if (m > 2) q[k] *= 0.5 * m;
+				const double a = (m > 2) ? (0.5 * m) : 1.0;
+				indirect_cell(p, t, ix, iy, m + 1, str, nstr, kext, Em);
+				add_bands(p, Em, a, q[k]);
+				add_bands(p, Ec, -a, q[k]);
 			}
 			free(Ec);
 			free(Em);
 		}
-		for (k = 0; k < ns; k++) sum += q[k];
-		total += (sum * n) / ns;
+		for (k = 0; k < ns; k++) {
+			for (ic = 0; ic < 3; ic++) sum[ic] += q[k][ic];
+		}
+		for (ic = 0; ic < 3; ic++) total[ic] += (sum[ic] * n) / ns;
 	}
 	free(list);
-	return total;
 }
 
 /*
@@ -1732,7 +1772,8 @@ static void gather_target(ppfd_t *p)
 		const double dy = (t->y1 - t->y0) / t->ny;
 		const int ncell = t->nx * t->ny;
 		double *dq = (double *)xcalloc((size_t)ncell, sizeof(double));
-		double ecell, epat, dind;
+		double *db = (double *)xcalloc((size_t)ncell * 3, sizeof(double));     /* マスごとの差 (add_bands の順) */
+		double ecell, epat, dind[3];
 		int ic, warned = 0;
 
 #ifdef _OPENMP
@@ -1756,25 +1797,31 @@ static void gather_target(ppfd_t *p)
 				double *Es = (double *)xmalloc((size_t)nl * sizeof(double));
 				direct_cell(p, t, ix, iy, p->targetsub, E);
 				direct_cell(p, t, ix, iy, nd, Es);
-				dq[ic] = calc_ppfd(p, Es) - calc_ppfd(p, E);
+				add_bands(p, Es, 1.0, &db[3 * ic]);
+				add_bands(p, E, -1.0, &db[3 * ic]);
 				free(Es);
 			}
 			else {
 				double *Es = (double *)xmalloc((size_t)nl * sizeof(double));
 				direct_point(p, x, nz, E);
 				direct_cell(p, t, ix, iy, crossed ? 8 : nchk, Es);
-				dq[ic] = calc_ppfd(p, Es) - calc_ppfd(p, E);
+				add_bands(p, Es, 1.0, &db[3 * ic]);
+				add_bands(p, E, -1.0, &db[3 * ic]);
 				free(Es);
 			}
 
 			if (p->targetsub > 1) {
-				const double qd = calc_ppfd(p, E);
+				double qd[3] = {0.0, 0.0, 0.0};
+				add_bands(p, E, 1.0, qd);
 				indirect_average(p, t, ix, iy, x, str, nstr, kext, E);
 				if (crossed && (p->targetsub <= 4)) {
 					/* 物体が横切るマスは間接光も途切れる (indirect_spread は横切らないマスだけを見る) */
 					double *Em = (double *)xcalloc((size_t)nl, sizeof(double));
+					int k;
 					indirect_cell(p, t, ix, iy, nmore, str, nstr, kext, Em);
-					dq[ic] += calc_ppfd(p, Em) - (calc_ppfd(p, E) - qd);
+					add_bands(p, Em, 1.0, &db[3 * ic]);
+					add_bands(p, E, -1.0, &db[3 * ic]);
+					for (k = 0; k < 3; k++) db[(3 * ic) + k] += qd[k];
 					free(Em);
 				}
 			}
@@ -1786,13 +1833,19 @@ static void gather_target(ppfd_t *p)
 				double *Em = (double *)xcalloc((size_t)nl, sizeof(double));
 				gather_indirect(p, x, nz, str, nstr, kext, Ec);
 				indirect_cell(p, t, ix, iy, 4, str, nstr, kext, Em);
-				dq[ic] += calc_ppfd(p, Em) - calc_ppfd(p, Ec);
+				add_bands(p, Em, 1.0, &db[3 * ic]);
+				add_bands(p, Ec, -1.0, &db[3 * ic]);
 				free(Ec);
 				free(Em);
 			}
 		}
-		dind = indirect_spread(p, t, str, nstr, kext);
-		ecell = warn_cell_average(p, t, dq, dind, &warned);
+		indirect_spread(p, t, str, nstr, kext, dind);
+		for (ic = 0; ic < ncell; ic++) {
+			dq[ic] = db[3 * ic];
+			for (i = 1; i < 3; i++) dind[i] += db[(3 * ic) + i];      /* 赤と遠赤は合計だけを使う */
+		}
+		ecell = warn_cell_average(p, t, dq, dind[0], &warned);
+		warn_cell_rfr(p, t, dind);
 		if (p->targetsub > 1) {
 			plog(p, "target \"%s\" : light averaged inside each cell (direct %d x %d points)\n",
 				t->name, p->targetsub, p->targetsub);
@@ -1811,8 +1864,9 @@ static void gather_target(ppfd_t *p)
 				"patches are coarse (try %s)\n", t->name, fabs(100.0 * (ecell + epat)), adv);
 			warned = 1;
 		}
-		warn_cell_extremes(p, t, dq, dind, warned);
+		warn_cell_extremes(p, t, dq, dind[0], warned);
 		free(dq);
+		free(db);
 	}
 
 	warn_leaf_off(p, str, nstr, kext);
